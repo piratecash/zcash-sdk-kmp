@@ -14,7 +14,7 @@ exclude-dev = true
 version = 2
 ignore = [
     # Re-evaluate on an arti upgrade or if the SDK ever acts as a Tor relay.
-    { id = "RUSTSEC-2023-0071", reason = "rsa via tor-llcrypto: client verifies public-key signatures only, no private-key timing; no patch exists" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa via tor-llcrypto: client verifies public-key signatures only, no private-key timing; re-checked for arti 0.49; no patch exists" },
 
     # Unmaintained, no known vulnerability. Re-evaluate on any advisory against them or when a replacement lands upstream.
     { id = "RUSTSEC-2024-0436", reason = "paste: proc-macro through arti, compile time only" },

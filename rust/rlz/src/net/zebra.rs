@@ -35,7 +35,7 @@ const COMPACT_NOTE_SIZE: usize = 52;
 use crate::{
     api::coin::Network,
     lwd::*,
-    net::{forward_stream, BroadcastOutcome, LwdServer},
+    net::{forward_stream, BroadcastOutcome, LwdServer, TRANSPORT_2_UNSUPPORTED},
     Client, IntoAnyhow,
 };
 
@@ -54,6 +54,9 @@ pub struct ZebraClient {
 
 impl ZebraClient {
     pub fn new(network: &Network, url: &str, transport: u8, proxy: &str) -> Result<Self> {
+        if transport == 2 {
+            anyhow::bail!(TRANSPORT_2_UNSUPPORTED);
+        }
         // Direct/proxy Zebra JSON-RPC uses reqwest; the proxy applies only
         // when the Proxy transport (3) is selected.
         // reqwest natively supports socks5/socks5h/http/https proxy URLs.
@@ -124,23 +127,16 @@ impl ZebraClient {
     {
         let method = req["method"].as_str().unwrap_or("?").to_string();
         let rep = match self.transport {
-            // Tor and Nym hand a raw stream to post_stream; Direct and
-            // Proxy keep the reqwest path.
+            // Tor hands a raw stream to post_stream; Direct and Proxy keep
+            // the reqwest path.
             1 => {
-                let tor_client = crate::api::coin::get_tor_client().await.lock().await;
+                let tor_client = crate::api::coin::get_tor_client().await?;
                 let stream = tor_client.connect((self.host.clone(), self.port)).await?;
-                drop(tor_client);
-                self.post_stream(Box::pin(stream), req).await?
-            }
-            #[cfg(feature = "nym")]
-            2 => {
-                let stream = crate::net::nym::nym_connect(&self.host, self.port).await?;
                 self.post_stream(Box::pin(stream), req).await?
             }
             // Never remove: without this arm transport 2 falls into `_` and goes
             // out over plain reqwest.
-            #[cfg(not(feature = "nym"))]
-            2 => anyhow::bail!("nym feature disabled: transport 2 is unavailable"),
+            2 => anyhow::bail!(TRANSPORT_2_UNSUPPORTED),
             _ => {
                 // The URL may carry credentials; keep it out of every error.
                 let response = self
@@ -509,7 +505,7 @@ pub fn read_compact_u32<R: Read>(mut reader: R) -> Result<u32> {
     anyhow::bail!("Invalid compact u32 type: {tpe}");
 }
 
-#[cfg(all(test, not(feature = "nym")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::coin::Network;
@@ -523,13 +519,27 @@ mod tests {
         // library init installs it.
         let _ = rustls::crypto::ring::default_provider().install_default();
 
-        let client = ZebraClient::new(&Network::Main, "https://203.0.113.1:8232", 2, "")
+        let mut client = ZebraClient::new(&Network::Main, "https://203.0.113.1:8232", 0, "")
             .expect("constructing the client must not need the network");
+        // `new` rejects 2, so only a field write reaches the inner arm.
+        client.transport = 2;
         let err = client
             .jsonrpc_impl::<serde_json::Value>(serde_json::json!({}))
             .await
             .unwrap_err()
             .to_string();
+        assert!(err.contains("nym"), "{err}");
+        assert!(err.contains("transport 2"), "{err}");
+    }
+
+    #[test]
+    fn new_rejects_transport_2() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let Err(err) = ZebraClient::new(&Network::Main, "https://203.0.113.1:8232", 2, "") else {
+            panic!("constructor returned Ok for transport 2");
+        };
+        let err = err.to_string();
         assert!(err.contains("nym"), "{err}");
         assert!(err.contains("transport 2"), "{err}");
     }

@@ -12,13 +12,10 @@ use tonic::async_trait;
 use crate::{api::coin::Network, lwd::*, Client, Hash32};
 
 pub mod lwd;
-#[cfg(feature = "nym")]
-pub mod nym;
-#[cfg(feature = "nym")]
-pub mod nym_service;
 pub mod zebra;
 
 pub const NYM_URL_SCHEME: &str = "nym://";
+pub(crate) const TRANSPORT_2_UNSUPPORTED: &str = "transport 2 (nym) is not supported";
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const UNARY_DEADLINE: Duration = Duration::from_secs(60);
@@ -147,9 +144,8 @@ pub(crate) async fn forward_stream_with_idle<T>(
     }
 }
 
-/// True when `url` names a mixnet-native server. Lives here, ungated, because the
-/// classification must also exist with `nym` off — otherwise a `nym://` URL would
-/// reach tonic and connect in the clear.
+/// True when `url` names a nym mixnet server. Kept after nym's removal: without it a
+/// `nym://` URL would reach tonic and connect in the clear.
 pub fn is_nym_url(url: &str) -> bool {
     url.trim_start()
         .as_bytes()
