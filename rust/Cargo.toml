@@ -18,18 +18,6 @@ debug = 1
 debug = 0
 
 [patch.crates-io]
-# nym pins sqlx ^0.8.6, which cannot coexist with libsqlite3-sys 0.35.
-# nymtech/nym#7164 moves it to 0.9; drop when that merges and publishes.
-nym-smolmix = { git = "https://github.com/nymtech/nym.git", rev = "88f21f017710f5e832b1489fcb273bd81e1e0786" }
-nym-sdk = { git = "https://github.com/nymtech/nym.git", rev = "88f21f017710f5e832b1489fcb273bd81e1e0786" }
-nym-network-defaults = { git = "https://github.com/nymtech/nym.git", rev = "88f21f017710f5e832b1489fcb273bd81e1e0786" }
-# -- Nym transport --
-# jwt-simple <=0.12.15 pins rand =0.8.5, which conflicts with the nym
-# crates (rand ^0.8.6); >=0.12.16 conflicts with the librustzcash fork's
-# crypto-common =0.2.0-rc.1 pin via superboring/ml-dsa. Fork of 0.12.12
-# with the rand pin relaxed to ^0.8.5.
-jwt-simple = { git = "https://github.com/rachyandco/rust-jwt-simple", rev = "e8177eab707d27d7ea94b6799204e48e11b65e19" }
-
 # -- ZSA support branches --
 orchard = { git = "https://github.com/zcash-shielded-assets/orchard.git", rev = "60697dd60ecbc14c7d8953316cea479944e605b8" }
 sapling-crypto = { git = "https://github.com/zcash-shielded-assets/sapling-crypto.git", rev = "8f2e47e0d7a3db15507825f4c49a540779c6082e" }
