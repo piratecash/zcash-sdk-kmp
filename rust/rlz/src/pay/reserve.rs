@@ -8,6 +8,8 @@ use zcash_protocol::consensus::BranchId;
 
 use crate::api::{coin::Network, pay::DEFAULT_CONFIRMATIONS};
 use crate::db::get_sync_height;
+use crate::pay::delivery::{self, SendSummary};
+use crate::pay::zip320;
 use crate::{net::BroadcastOutcome, Client};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +22,10 @@ pub(crate) struct ParsedTransaction {
 }
 
 pub(crate) fn parse_transaction(raw: &[u8]) -> Result<ParsedTransaction> {
+    read_transaction(raw).map(parsed_transaction)
+}
+
+pub(crate) fn read_transaction(raw: &[u8]) -> Result<Transaction> {
     for branch in [
         BranchId::Zsa,
         BranchId::Nu7,
@@ -31,7 +37,7 @@ pub(crate) fn parse_transaction(raw: &[u8]) -> Result<ParsedTransaction> {
         let mut remaining = raw;
         if let Ok(tx) = Transaction::read(&mut remaining, branch) {
             if remaining.is_empty() {
-                return Ok(parsed_transaction(tx));
+                return Ok(tx);
             }
         }
     }
@@ -132,17 +138,38 @@ pub async fn reserve_and_send(
         client.latest_height().await
     })
     .await?;
+    send_reserved(network, connection, client, account, height, raw, true).await
+}
+
+/// Sends a reserved transaction; a definitive refusal releases its inputs. `record_failure` keeps a
+/// delivered send as a failed record, for a refusal the user does not see at Send.
+pub(crate) async fn send_reserved(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    height: u32,
+    raw: &[u8],
+    record_failure: bool,
+) -> Result<BroadcastOutcome> {
+    let parsed = parse_transaction(raw)?;
     // An `Err` here is not a verdict: the bytes may have reached the node, so the inputs stay held.
     let mut outcome = crate::pay::send(client, height, raw).await?;
     if outcome.error_code != 0 && cannot_be_mined(network, client, &parsed, &outcome.message).await
     {
-        outcome.inputs_released = release_reservation(connection, account, &parsed.txid).await;
+        outcome.inputs_released =
+            release_reservation(connection, account, &parsed.txid, record_failure).await;
     }
     Ok(outcome)
 }
 
-async fn release_reservation(connection: &mut SqliteConnection, account: u32, txid: &[u8]) -> bool {
-    delete_reservation(connection, account, txid)
+pub(crate) async fn release_reservation(
+    connection: &mut SqliteConnection,
+    account: u32,
+    txid: &[u8],
+    record_failure: bool,
+) -> bool {
+    delete_reservation(connection, account, txid, record_failure)
         .await
         .unwrap_or_else(|error| {
             tracing::warn!(account, "Reserved inputs not released: {error:#}");
@@ -154,20 +181,27 @@ async fn delete_reservation(
     connection: &mut SqliteConnection,
     account: u32,
     txid: &[u8],
+    record_failure: bool,
 ) -> Result<bool> {
     let mut transaction = connection.begin().await?;
-    let released =
-        sqlx::query("DELETE FROM pending_spend_inputs WHERE account = ?1 AND owner_txid = ?2")
+    let mut released = 0;
+    for txid in zip320::fail_payment(&mut transaction, account, txid).await? {
+        if record_failure {
+            delivery::record_failure(&mut transaction, account, &txid).await?;
+        }
+        released +=
+            sqlx::query("DELETE FROM pending_spend_inputs WHERE account = ?1 AND owner_txid = ?2")
+                .bind(account)
+                .bind(&txid)
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected();
+        sqlx::query("DELETE FROM pending_txs WHERE account = ?1 AND txid = ?2")
             .bind(account)
-            .bind(txid)
+            .bind(&txid)
             .execute(&mut *transaction)
-            .await?
-            .rows_affected();
-    sqlx::query("DELETE FROM pending_txs WHERE account = ?1 AND txid = ?2")
-        .bind(account)
-        .bind(txid)
-        .execute(&mut *transaction)
-        .await?;
+            .await?;
+    }
     transaction.commit().await?;
     Ok(released > 0)
 }
@@ -218,13 +252,12 @@ fn hold_until(expiry_height: u32, reference: u32) -> u32 {
     }
 }
 
-async fn reserve_parsed_transaction(
+/// The account's scanned height, refusing a transaction that has expired below it.
+async fn unexpired_scanned_height(
     connection: &mut SqliteConnection,
     account: u32,
     parsed: &ParsedTransaction,
-    own_inputs: OwnInputs,
-    chain_tip: impl AsyncFnOnce() -> Result<u32>,
-) -> Result<()> {
+) -> Result<Option<u32>> {
     let scanned_height = get_sync_height(&mut *connection, account).await?;
     if let Some(height) = scanned_height {
         ensure!(
@@ -232,6 +265,21 @@ async fn reserve_parsed_transaction(
             "Transaction expired at height {}",
             parsed.expiry_height
         );
+    }
+    Ok(scanned_height)
+}
+
+pub(crate) async fn reserve_parsed_transaction(
+    connection: &mut SqliteConnection,
+    account: u32,
+    parsed: &ParsedTransaction,
+    own_inputs: OwnInputs,
+    chain_tip: impl AsyncFnOnce() -> Result<u32>,
+) -> Result<()> {
+    let scanned_height = unexpired_scanned_height(connection, account, parsed).await?;
+    // A delivered send keeps the claim and hold it was reserved with.
+    if delivery::is_delivered(connection, account, &parsed.txid).await? {
+        return Ok(());
     }
 
     // The tip is read between the two transactions: a network round-trip must not hold one open.
@@ -267,6 +315,52 @@ async fn reserve_parsed_transaction(
         "Reserved transaction inputs"
     );
     Ok(())
+}
+
+/// Reserves a send to deliver: the inputs are held until the signed expiry, no tip is read, and
+/// the raw and `summary` are kept in the same transaction. A delivered send is left as it is.
+pub(crate) async fn reserve_for_delivery(
+    connection: &mut SqliteConnection,
+    account: u32,
+    raw: &[u8],
+    parsed: &ParsedTransaction,
+    summary: Option<&SendSummary>,
+    time: u32,
+) -> Result<()> {
+    let mut transaction = connection.begin().await?;
+    if delivery::is_delivered(&mut transaction, account, &parsed.txid).await? {
+        return Ok(());
+    }
+    let Some(owned_inputs) =
+        owned_inputs_or_settle(&mut transaction, account, parsed, OwnInputs::Required).await?
+    else {
+        return Ok(());
+    };
+    claim_inputs(
+        &mut transaction,
+        account,
+        parsed,
+        owned_inputs,
+        parsed.expiry_height,
+    )
+    .await?;
+    keep_for_delivery(&mut transaction, account, raw, parsed, summary, time).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// Keeps a send to deliver without claiming its inputs.
+pub(crate) async fn keep_for_delivery(
+    connection: &mut SqliteConnection,
+    account: u32,
+    raw: &[u8],
+    parsed: &ParsedTransaction,
+    summary: Option<&SendSummary>,
+    time: u32,
+) -> Result<()> {
+    let scanned_height = unexpired_scanned_height(connection, account, parsed).await?;
+    record_pending_tx(connection, account, parsed, scanned_height).await?;
+    delivery::store(connection, account, &parsed.txid, raw, summary, time).await
 }
 
 /// The account's inputs `parsed` spends, or `None` once a transaction spending none is settled.
@@ -392,7 +486,7 @@ async fn claim_inputs(
 }
 
 async fn record_pending_tx(
-    transaction: &mut SqliteTransaction<'_, Sqlite>,
+    connection: &mut SqliteConnection,
     account: u32,
     parsed: &ParsedTransaction,
     scanned_height: Option<u32>,
@@ -408,7 +502,7 @@ async fn record_pending_tx(
     .bind(&parsed.txid)
     .bind(scanned_height.unwrap_or_default())
     .bind(parsed.expiry_height)
-    .execute(&mut **transaction)
+    .execute(connection)
     .await
     .context("record pending transaction")?;
     Ok(())
@@ -438,7 +532,7 @@ pub(crate) mod tests {
         components::{orchard::testing as orchard_testing, sapling::testing as sapling_testing},
         TxVersion,
     };
-    use zcash_protocol::value::Zatoshis;
+    use zcash_protocol::value::{ZatBalance, Zatoshis};
     use zcash_transparent::{
         address::Script,
         bundle::{Authorized as TransparentAuthorized, Bundle, OutPoint, TxIn},
@@ -448,11 +542,15 @@ pub(crate) mod tests {
     /// The chain tip most tests reserve against: the height they sync the account to.
     const TIP: u32 = 100;
 
-    fn at_tip(height: u32) -> impl AsyncFnOnce() -> Result<u32> {
+    pub(crate) fn at_tip(height: u32) -> impl AsyncFnOnce() -> Result<u32> {
         async move || Ok(height)
     }
 
-    async fn set_sync_height(connection: &mut SqliteConnection, account: u32, height: u32) {
+    pub(crate) async fn set_sync_height(
+        connection: &mut SqliteConnection,
+        account: u32,
+        height: u32,
+    ) {
         for pool in 0..NUM_POOLS as u8 {
             set_pool_sync_height_for_account(connection, account, pool, height).await;
         }
@@ -465,14 +563,26 @@ pub(crate) mod tests {
         value: u64,
         height: u32,
     ) {
+        insert_note_in_pool(connection, account, nullifier, value, height, 1).await;
+    }
+
+    pub(crate) async fn insert_note_in_pool(
+        connection: &mut SqliteConnection,
+        account: u32,
+        nullifier: &[u8],
+        value: u64,
+        height: u32,
+        pool: u8,
+    ) {
         sqlx::query(
             "INSERT INTO notes(height, account, pool, scope, nullifier, tx, value)
-            VALUES (?1, ?2, 1, 0, ?3, 0, ?4)",
+            VALUES (?1, ?2, ?5, 0, ?3, 0, ?4)",
         )
         .bind(height)
         .bind(account)
         .bind(nullifier)
         .bind(value as i64)
+        .bind(pool)
         .execute(connection)
         .await
         .expect("note");
@@ -487,7 +597,10 @@ pub(crate) mod tests {
             .expect("rewind");
     }
 
-    async fn pending_row_counts(connection: &mut SqliteConnection, account: u32) -> (i64, i64) {
+    pub(crate) async fn pending_row_counts(
+        connection: &mut SqliteConnection,
+        account: u32,
+    ) -> (i64, i64) {
         let inputs =
             sqlx::query_scalar("SELECT COUNT(*) FROM pending_spend_inputs WHERE account = ?1")
                 .bind(account)
@@ -522,41 +635,131 @@ pub(crate) mod tests {
         bytes
     }
 
-    fn transparent_spend() -> (Bundle<TransparentAuthorized>, Vec<u8>) {
+    /// Spends output 0 of transaction `[prevout; 32]` for each entry; returns the serialized outpoints.
+    fn transparent_spend_of(prevouts: &[u8]) -> (Bundle<TransparentAuthorized>, Vec<Vec<u8>>) {
         let bundle = Bundle {
-            vin: vec![TxIn::from_parts(
-                OutPoint::new([1; 32], 0),
-                Script::default(),
-                u32::MAX,
-            )],
+            vin: prevouts
+                .iter()
+                .map(|prevout| {
+                    TxIn::from_parts(
+                        OutPoint::new([*prevout; 32], 0),
+                        Script::default(),
+                        u32::MAX,
+                    )
+                })
+                .collect(),
             vout: vec![],
             authorization: TransparentAuthorized,
         };
-        let mut input = Vec::new();
-        bundle.vin[0]
-            .prevout()
-            .write(&mut input)
-            .expect("serialize outpoint");
-        (bundle, input)
+        let inputs = bundle
+            .vin
+            .iter()
+            .map(|input| {
+                let mut outpoint = Vec::new();
+                input
+                    .prevout()
+                    .write(&mut outpoint)
+                    .expect("serialize outpoint");
+                outpoint
+            })
+            .collect();
+        (bundle, inputs)
+    }
+
+    fn transparent_spend() -> (Bundle<TransparentAuthorized>, Vec<u8>) {
+        let (bundle, mut inputs) = transparent_spend_of(&[1]);
+        (bundle, inputs.remove(0))
+    }
+
+    fn v6_transaction(
+        branch: BranchId,
+        expiry_height: u32,
+        bundle: Bundle<TransparentAuthorized>,
+    ) -> Vec<u8> {
+        v6_transaction_with_sapling(branch, expiry_height, bundle, None)
+    }
+
+    fn v6_transaction_with_sapling(
+        branch: BranchId,
+        expiry_height: u32,
+        bundle: Bundle<TransparentAuthorized>,
+        sapling: Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>>,
+    ) -> Vec<u8> {
+        serialize(TransactionData::<Authorized>::from_parts_v6(
+            branch,
+            0,
+            expiry_height.into(),
+            Zatoshis::ZERO,
+            Some(bundle),
+            sapling,
+            None,
+            None,
+        ))
+    }
+
+    /// An NU6.3 transaction expiring at `expiry_height` carrying `bundle` and, with `shielded`,
+    /// an arbitrary Sapling bundle.
+    pub(crate) fn nu6_3_transaction(
+        expiry_height: u32,
+        bundle: Bundle<TransparentAuthorized>,
+        shielded: bool,
+    ) -> Vec<u8> {
+        let mut runner = TestRunner::deterministic();
+        let strategy = sapling_testing::arb_bundle_for_version(TxVersion::V6);
+        let sapling = shielded.then(|| loop {
+            if let Some(bundle) = draw(&strategy, &mut runner) {
+                break bundle;
+            }
+        });
+        v6_transaction_with_sapling(BranchId::Nu6_3, expiry_height, bundle, sapling)
     }
 
     fn transparent_v6_transaction(branch: BranchId) -> (Vec<u8>, Vec<u8>) {
         let (bundle, input) = transparent_spend();
-        let raw = serialize(TransactionData::<Authorized>::from_parts_v6(
-            branch,
-            0,
-            0u32.into(),
-            Zatoshis::ZERO,
-            Some(bundle),
-            None,
-            None,
-            None,
-        ));
-        (raw, input)
+        (v6_transaction(branch, 0, bundle), input)
     }
 
     pub(crate) fn transparent_transaction() -> (Vec<u8>, Vec<u8>) {
         transparent_v6_transaction(BranchId::Nu6_3)
+    }
+
+    /// An NU6.3 transaction expiring at `expiry_height` spending outpoint `[prevout; 32]:0` and the
+    /// notes of an Orchard bundle no wallet owns, as a padded bundle's dummy spends are.
+    pub(crate) fn padded_spend_transaction(prevout: u8, expiry_height: u32) -> (Vec<u8>, Vec<u8>) {
+        let (bundle, mut inputs) = transparent_spend_of(&[prevout]);
+        let mut runner = TestRunner::deterministic();
+        let strategy = orchard_testing::arb_bundle_for_branch(TxVersion::V6, BranchId::Nu6_3);
+        let orchard = loop {
+            match draw(&strategy, &mut runner) {
+                Some(OrchardBundle::OrchardVanilla(bundle)) if bundle.flags().spends_enabled() => {
+                    break bundle;
+                }
+                _ => {}
+            }
+        };
+        let raw = serialize(TransactionData::<Authorized>::from_parts_v6(
+            BranchId::Nu6_3,
+            0,
+            expiry_height.into(),
+            Zatoshis::ZERO,
+            Some(bundle),
+            None,
+            Some(orchard),
+            None,
+        ));
+        (raw, inputs.remove(0))
+    }
+
+    /// An NU6.3 transaction expiring at `expiry_height` that spends one outpoint per `prevouts` entry.
+    pub(crate) fn spend_transaction(
+        prevouts: &[u8],
+        expiry_height: u32,
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let (bundle, inputs) = transparent_spend_of(prevouts);
+        (
+            v6_transaction(BranchId::Nu6_3, expiry_height, bundle),
+            inputs,
+        )
     }
 
     #[test]
@@ -1382,7 +1585,7 @@ pub(crate) mod tests {
     }
 
     /// The first tip at which NU6.3 is over by the whole reorg margin for the next block.
-    const BRANCH_OVER_TIP: u32 = NU7_ACTIVATION + REORG_MARGIN - 1;
+    pub(crate) const BRANCH_OVER_TIP: u32 = NU7_ACTIVATION + REORG_MARGIN - 1;
 
     /// An NU6.3 transaction with that branch over.
     async fn send_own_transaction(
@@ -1495,7 +1698,8 @@ pub(crate) mod tests {
         );
     }
 
-    const BRANCH_ID_REJECTION: &str = "failed to validate tx: WtxId(\"private\"), error: \
+    pub(crate) const BRANCH_ID_REJECTION: &str =
+        "failed to validate tx: WtxId(\"private\"), error: \
         transaction did not pass consensus validation: \
         transaction uses an incorrect consensus branch id";
 

@@ -33,11 +33,11 @@ use crate::{
     api::{
         coin::{network_from_coin, Coin},
         pay::SigningEvent,
-        sync::locked_connection,
+        sync::{locked_connection, PoolBalanceBreakdown},
     },
     db::{
-        clear_transparent_coverage, get_account_dindex, get_account_hw, read_transparent_coverage,
-        TransparentCoverage,
+        calculate_balance_breakdown, clear_transparent_coverage, get_account_dindex,
+        get_account_hw, read_transparent_coverage, transparent_groups, TransparentCoverage,
     },
     io::{decrypt, encrypt},
     ledger::HWAPI,
@@ -444,6 +444,20 @@ pub async fn transparent_address_balance(c: &Coin, address: &str) -> Result<u64>
     crate::db::transparent_address_balance(&mut connection, c.account, address).await
 }
 
+/// The per-pool balance and how many transparent linkability groups hold available ZEC, read
+/// from one snapshot.
+pub async fn balance_and_transparent_groups(
+    confirmations: u32,
+    c: &Coin,
+) -> Result<(PoolBalanceBreakdown, u32)> {
+    let mut connection = c.get_connection().await?;
+    let mut transaction = connection.begin().await?;
+    let balance = calculate_balance_breakdown(&mut transaction, c.account, confirmations).await?;
+    let groups = transparent_groups(&mut transaction, c.account, confirmations).await?;
+    transaction.commit().await?;
+    Ok((balance, groups))
+}
+
 /// Receive-scope derivation index of `address` when it is one of the account's own addresses.
 pub async fn transparent_receive_index(c: &Coin, address: &str) -> Result<Option<u32>> {
     let mut connection = c.get_connection().await?;
@@ -543,6 +557,8 @@ pub struct Tx {
     pub recipient: Option<String>,
     /// Net ZEC per pool this account touched here, ordered by pool; sums to `value`.
     pub pool_values: Vec<(u8, i64)>,
+    /// A kept send proven never mined: nothing left the wallet.
+    pub failed: bool,
 }
 
 pub struct TAddressTxCount {

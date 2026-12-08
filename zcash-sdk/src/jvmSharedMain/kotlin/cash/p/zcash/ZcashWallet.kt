@@ -575,7 +575,10 @@ public class ZcashWallet private constructor(
         )
     }
 
-    /** The final wire-format transaction bytes, ready for [broadcast]. */
+    /**
+     * The final wire-format transaction bytes, ready for [broadcast]. A payment to a TEX address
+     * from a shielded pool is two transactions and is refused here: broadcast its package instead.
+     */
     public suspend fun extract(transaction: PreparedTransaction): ByteArray =
         withNative { ZcashJni.extractTransaction(transaction.bytes) }
 
@@ -692,6 +695,43 @@ public class ZcashWallet private constructor(
         withNative { ZcashJni.rememberSentAddresses(handle, account, rawTransaction, encodeAddresses(addresses)) }
     }
 
+    /**
+     * Reserves [signedPackage]'s inputs and returns its txid. With a [summary] the reservation makes
+     * no network call, and the wallet keeps the send and resends it until it is mined or proven never
+     * mined. Reserving the same package again changes nothing. A payment to a TEX address is two
+     * transactions, both always kept; its txid is the second one's.
+     */
+    public suspend fun reserveForBroadcast(
+        account: Int,
+        signedPackage: PreparedTransaction,
+        summary: SendSummary? = null,
+    ): String {
+        requireSignedPackage(signedPackage)
+        return withNative {
+            ZcashJni.reservePackageForBroadcast(handle, account, signedPackage.bytes, encodeSendSummary(summary))
+        }
+    }
+
+    /**
+     * Reserves [signedPackage] as the package [reserveForBroadcast] does and broadcasts it, both
+     * transactions of a payment to a TEX address. A kept send the node has not accepted yet is
+     * [BroadcastStatus.QUEUED], which is sent, not failed, unless the node refused it for good.
+     */
+    public suspend fun broadcast(
+        account: Int,
+        signedPackage: PreparedTransaction,
+        height: Int,
+        summary: SendSummary? = null,
+    ): BroadcastResult {
+        requireSignedPackage(signedPackage)
+        require(height > 0) { "Height must be positive: $height" }
+        return withNative {
+            parseBroadcastResult(
+                ZcashJni.broadcastPackage(handle, account, height, signedPackage.bytes, encodeSendSummary(summary)),
+            )
+        }
+    }
+
     /** Hands [rawTransaction] to the node and reports its verdict without interpreting it. */
     public suspend fun broadcast(
         account: Int,
@@ -705,8 +745,8 @@ public class ZcashWallet private constructor(
     }
 
     /**
-     * The full send path: prepare, plan (for its height), sign, extract, broadcast. Returns
-     * the txid.
+     * The full send path: prepare, plan (for its height), sign, broadcast. Returns the txid, also
+     * when the send is queued: the wallet then resends it until it is mined or proven never mined.
      *
      * [spendingKey] must cover every pool [account] holds a viewing key for: a key from
      * another seed or account index, and a partial key missing one of the account's pools,
@@ -719,11 +759,12 @@ public class ZcashWallet private constructor(
         spendingKey: ByteArray,
         options: PaymentOptions = PaymentOptions(),
     ): String {
-        val prepared = prepare(account, recipients, options)
-        val height = plan(prepared).height
+        // The caller may change its list while signing suspends: prepare and the summary read one copy.
+        val payees = recipients.toList()
+        val prepared = prepare(account, payees, options)
+        val plan = plan(prepared)
         val signed = sign(account, prepared, spendingKey)
-        val raw = extract(signed)
-        val result = broadcast(account, raw, height)
+        val result = broadcast(account, signed, plan.height, signedSummary(payees, plan, options))
         if (!result.accepted) {
             throw ZcashException("Broadcast rejected (${result.errorCode}): ${result.message}")
         }
@@ -825,6 +866,10 @@ public class ZcashWallet private constructor(
         }
     }
 
+    private fun requireSignedPackage(signedPackage: PreparedTransaction) {
+        require(signedPackage.bytes.isNotEmpty()) { "Signed package must not be empty" }
+    }
+
     /** The height every synced account has reached, so [SyncState.Synced] reports the real tip. */
     private suspend fun syncedHeight(accountIds: List<Int>): Int? =
         accounts().filter { it.id in accountIds }.minOfOrNull { it.height }
@@ -866,4 +911,22 @@ public class ZcashWallet private constructor(
             ZcashWallet(handle, network)
         }
     }
+}
+
+/**
+ * What [recipients] receive once signed: a recipient-paid fee comes off the requested total. A smart
+ * transparent send pays its first recipient whatever its inputs leave after the fee.
+ */
+internal fun signedSummary(
+    recipients: List<Recipient>,
+    plan: TransactionPlan,
+    options: PaymentOptions,
+): SendSummary {
+    if (options.smartTransparent) {
+        // Its inputs are transparent, whose amounts the plan always carries.
+        val inputs = plan.inputs.sumOf { checkNotNull(it.amount) }
+        return SendSummary(listOf(recipients.first().address), inputs - plan.fee)
+    }
+    val fee = if (options.recipientPaysFee) plan.fee else 0L
+    return SendSummary(recipients.map(Recipient::address), recipients.sumOf(Recipient::amount) - fee)
 }

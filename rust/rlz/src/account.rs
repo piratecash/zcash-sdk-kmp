@@ -7,10 +7,11 @@ use crate::{
     },
     bip38,
     db::{
-        highest_stored_dindex, init_account_orchard, init_account_sapling,
-        init_account_transparent, read_transparent_coverage, store_account_orchard_vk,
-        store_account_sapling_vk, store_account_seed_fingerprint, store_account_transparent_addr,
-        store_account_transparent_vk, transparent_address_is_used, update_dindex,
+        ephemeral_gap_end, ephemeral_high_water, highest_stored_dindex, init_account_orchard,
+        init_account_sapling, init_account_transparent, mark_ephemeral_addresses_used,
+        read_transparent_coverage, store_account_orchard_vk, store_account_sapling_vk,
+        store_account_seed_fingerprint, store_account_transparent_addr,
+        store_account_transparent_vk, transparent_address_is_used, update_dindex, EPHEMERAL_SCOPE,
     },
     key::{
         is_account_xprv, is_sapling_esk, is_valid_phrase, is_valid_sapling_key,
@@ -443,8 +444,55 @@ pub async fn new_account(
     } else {
         anyhow::bail!("Unsupported key");
     }
+    ensure_ephemeral_addresses(network, &mut db_tx, account).await?;
     db_tx.commit().await?;
     Ok(account)
+}
+
+/// Stores every ephemeral address up to the gap past the last used one. An account without a
+/// transparent key has none.
+async fn ensure_ephemeral_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    let (xsk, xvk) = get_transparent_keys(connection, account).await?;
+    let Some(tvk) = xvk else {
+        return Ok(());
+    };
+    let (last_used, _) = ephemeral_high_water(connection, account).await?;
+    let first = highest_stored_dindex(connection, account, EPHEMERAL_SCOPE)
+        .await?
+        .map_or(0, |dindex| dindex + 1);
+    for dindex in first..=ephemeral_gap_end(last_used) {
+        let (pk, address) = derive_transparent_address(&tvk, EPHEMERAL_SCOPE, dindex, false)?;
+        store_derived_transparent_address(
+            connection,
+            account,
+            xsk.as_ref(),
+            EPHEMERAL_SCOPE,
+            dindex,
+            &pk,
+            &address.encode(network),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Marks the ephemeral addresses the stored history reached, growing the gap until a pass marks
+/// nothing new: an address past the old gap is only marked once the rows below it are used.
+pub(crate) async fn refresh_ephemeral_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    loop {
+        ensure_ephemeral_addresses(network, connection, account).await?;
+        if !mark_ephemeral_addresses_used(connection, account).await? {
+            return Ok(());
+        }
+    }
 }
 
 pub fn derive_transparent_sk(tsk: &AccountPrivKey, scope: u32, dindex: u32) -> Result<Vec<u8>> {
@@ -462,10 +510,11 @@ pub fn derive_transparent_address(
     dindex: u32,
     uncompressed: bool,
 ) -> Result<(Vec<u8>, TransparentAddress)> {
-    let sindex = TransparentKeyScope::custom(scope).unwrap();
-    let pk = tvk
-        .derive_address_pubkey(sindex, NonHardenedChildIndex::from_index(dindex).unwrap())
-        .unwrap();
+    let sindex =
+        TransparentKeyScope::custom(scope).ok_or_else(|| anyhow!("invalid key scope {scope}"))?;
+    let dindex = NonHardenedChildIndex::from_index(dindex)
+        .ok_or_else(|| anyhow!("hardened address index {dindex}"))?;
+    let pk = tvk.derive_address_pubkey(sindex, dindex)?;
     let tpk = if uncompressed {
         pk.serialize_uncompressed().to_vec()
     } else {
@@ -1617,6 +1666,145 @@ pub(crate) mod tests {
         };
 
         new_account(&Network::Main, connection, &na).await
+    }
+
+    fn ephemeral_address(dindex: u32) -> String {
+        let tvk = test_usk(0).transparent().to_account_pubkey();
+        let (_, address) = derive_transparent_address(&tvk, 2, dindex, false).expect("derive");
+        address.encode(&Network::Main)
+    }
+
+    async fn stored_ephemeral_addresses(
+        connection: &mut SqliteConnection,
+        account: u32,
+    ) -> Vec<(u32, String)> {
+        sqlx::query_as(
+            "SELECT dindex, address FROM transparent_address_accounts
+            WHERE account = ? AND scope = 2 ORDER BY dindex",
+        )
+        .bind(account)
+        .fetch_all(connection)
+        .await
+        .expect("ephemeral rows")
+    }
+
+    /// An own transaction with one transparent output to `address`, as its details store it.
+    async fn own_output_to(
+        connection: &mut SqliteConnection,
+        account: u32,
+        txid: u8,
+        address: &str,
+    ) {
+        let id_tx: u32 = sqlx::query_scalar(
+            "INSERT INTO transactions(txid, height, account) VALUES (?, 100, ?) RETURNING id_tx",
+        )
+        .bind(vec![txid])
+        .bind(account)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("transaction");
+        sqlx::query(
+            "INSERT INTO outputs(account, height, tx, pool, vout, value, address)
+            VALUES (?, 100, ?, 0, 0, 1000, ?)",
+        )
+        .bind(account)
+        .bind(id_tx)
+        .bind(address)
+        .execute(connection)
+        .await
+        .expect("output");
+    }
+
+    #[tokio::test]
+    async fn new_account_phrase_account_stores_ten_ephemeral_addresses() {
+        let mut connection = memory_db().await;
+
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+
+        let expected: Vec<_> = (0..10).map(|d| (d, ephemeral_address(d))).collect();
+        assert_eq!(
+            stored_ephemeral_addresses(&mut connection, account).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn new_account_without_transparent_pool_stores_no_ephemeral_address() {
+        let mut connection = memory_db().await;
+
+        let account = restore(&mut connection, TEST_PHRASE, 0, Some(6))
+            .await
+            .expect("restore");
+
+        assert!(stored_ephemeral_addresses(&mut connection, account)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_ephemeral_addresses_index_eleven_seen_first_is_marked_once_the_gap_reaches_it()
+    {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        own_output_to(&mut connection, account, 1, &ephemeral_address(11)).await;
+
+        refresh_ephemeral_addresses(&Network::Main, &mut connection, account)
+            .await
+            .expect("refresh");
+        let before = ephemeral_high_water(&mut connection, account)
+            .await
+            .unwrap();
+        for dindex in 0..=10 {
+            own_output_to(
+                &mut connection,
+                account,
+                dindex as u8 + 2,
+                &ephemeral_address(dindex),
+            )
+            .await;
+        }
+        refresh_ephemeral_addresses(&Network::Main, &mut connection, account)
+            .await
+            .expect("refresh");
+
+        assert_eq!(before, (None, None));
+        assert_eq!(
+            ephemeral_high_water(&mut connection, account)
+                .await
+                .unwrap(),
+            (Some(11), Some(11))
+        );
+        assert_eq!(
+            highest_stored_dindex(&mut connection, account, 2)
+                .await
+                .unwrap(),
+            Some(21)
+        );
+    }
+
+    #[test]
+    fn derive_transparent_sk_ephemeral_scope_matches_the_ephemeral_address() {
+        let tsk = test_usk(0).transparent().clone();
+
+        let sk: [u8; 32] = derive_transparent_sk(&tsk, 2, 3)
+            .expect("secret key")
+            .try_into()
+            .expect("32 bytes");
+        let (pk, _) =
+            derive_transparent_address(&tsk.to_account_pubkey(), 2, 3, false).expect("address");
+
+        let sk = SecretKey::from_bytes(&sk).expect("valid key");
+        assert_eq!(PublicKey::from_secret_key(&sk).serialize().to_vec(), pk);
+    }
+
+    #[test]
+    fn derive_transparent_address_hardened_index_is_an_error() {
+        let pubkey = test_usk(0).transparent().to_account_pubkey();
+        assert!(derive_transparent_address(&pubkey, 2, 1 << 31, false).is_err());
     }
 
     pub(crate) fn test_usk(aindex: u32) -> UnifiedSpendingKey {

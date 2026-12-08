@@ -161,6 +161,40 @@ pub struct BroadcastOutcome {
     pub message: String,
     /// The rejection freed this transaction's reserved inputs: they are spendable again.
     pub inputs_released: bool,
+    pub status: BroadcastStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BroadcastStatus {
+    Accepted,
+    /// Not accepted yet, but kept: the wallet resends it until it is mined or proven unmineable.
+    /// `message` is the txid.
+    Queued,
+    Rejected,
+}
+
+impl BroadcastOutcome {
+    /// The node's answer: accepted when `error_code` is 0, rejected otherwise.
+    pub fn verdict(error_code: i32, message: String) -> Self {
+        let status = if error_code == 0 {
+            BroadcastStatus::Accepted
+        } else {
+            BroadcastStatus::Rejected
+        };
+        BroadcastOutcome {
+            error_code,
+            message,
+            inputs_released: false,
+            status,
+        }
+    }
+
+    pub(crate) fn queued(txid: String) -> Self {
+        BroadcastOutcome {
+            status: BroadcastStatus::Queued,
+            ..Self::verdict(0, txid)
+        }
+    }
 }
 
 #[async_trait]

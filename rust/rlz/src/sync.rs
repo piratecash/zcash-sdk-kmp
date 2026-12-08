@@ -8,6 +8,7 @@ use tokio::sync::MutexGuard;
 use tracing::debug;
 use zcash_transparent::address::TransparentAddress;
 
+use crate::account::refresh_ephemeral_addresses;
 use crate::api::account::get_ledger;
 use crate::api::coin::{acquire_with_retry, Coin, Network, DB_STATS};
 use crate::api::sync::{CANCEL_SYNC, SYNCING};
@@ -21,12 +22,15 @@ use crate::db::{
 };
 use crate::io::SyncHeight;
 use crate::net::{is_nym_url, STREAM_STATS};
+use crate::pay::delivery::deliver_kept_sends;
 use crate::warp::sync::{fetch_subtree_roots, ScanWait};
 use crate::{Client, Sink};
 use fetch::{block_stream, fetch_config, BlockDownload, ClientFactory, FetchPlan};
+use rand::{rngs::StdRng, seq::SliceRandom as _, Rng, RngExt as _, SeedableRng as _};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::HashSet, mem, time::Duration};
 
 use crate::{
@@ -177,9 +181,31 @@ pub async fn synchronize_with<S: Sink<SyncProgress> + Send + 'static>(
         )
         .await?;
 
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         for account in accounts.iter() {
             merge_pending_txs(&mut connection, *account, current_height).await?;
+            deliver_kept_sends(
+                &network,
+                &mut connection,
+                &mut client,
+                *account,
+                current_height,
+                now,
+            )
+            .await?;
         }
+
+        let mut rng = StdRng::from_rng(&mut rand::rng());
+        run_ephemeral_checks(
+            &network,
+            &mut connection,
+            &mut client,
+            &accounts,
+            now,
+            &mut rng,
+            &mut tx_cancel.subscribe(),
+        )
+        .await?;
 
         Ok::<_, anyhow::Error>(())
     };
@@ -431,12 +457,12 @@ async fn sync_height_ranges_once(
 /// One address's window, decoded and ready to write. Nothing is read from the server while the
 /// ingest transaction is open, so a caller that drops the walk cannot take a report down with it.
 #[derive(Default)]
-struct WindowRows {
-    transactions: Vec<(Vec<u8>, u32)>,
+pub(crate) struct WindowRows {
+    pub(crate) transactions: Vec<(Vec<u8>, u32)>,
     /// Transaction, height, nullifier, value.
-    notes: Vec<(Vec<u8>, u32, Vec<u8>, i64)>,
+    pub(crate) notes: Vec<(Vec<u8>, u32, Vec<u8>, i64)>,
     /// Transaction, height, the outpoint a transparent input spends.
-    vins: Vec<(Vec<u8>, u32, Vec<u8>)>,
+    pub(crate) vins: Vec<(Vec<u8>, u32, Vec<u8>)>,
 }
 
 impl WindowRows {
@@ -812,6 +838,201 @@ async fn chain_anchor(
             anchor.map_err(|_| anyhow::anyhow!("chain anchor read at {height} timed out after {WINDOW_TIMEOUT:?}"))?
         }
     }
+}
+
+/// Every ephemeral address is checked about once in this many seconds.
+const EPHEMERAL_CHECK_PERIOD: f64 = 24.0 * 60.0 * 60.0;
+/// A check missed by more than this many seconds is rescheduled rather than run late.
+const EPHEMERAL_CHECK_GRACE: i64 = 60 * 60;
+
+/// Ephemeral addresses stay out of the bulk scan, which would link them to each other and to the
+/// account: each is checked alone at a random time instead, at most one per pass.
+pub(crate) async fn run_ephemeral_checks<R: Rng + ?Sized>(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    now: i64,
+    rng: &mut R,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    if let Some(due) = next_due_ephemeral_check(connection, accounts, now).await? {
+        check_ephemeral_address(network, connection, client, due, rx_cancel).await?;
+    }
+    let mut rows = vec![];
+    for &account in accounts {
+        refresh_ephemeral_addresses(network, connection, account).await?;
+        let times: Vec<(u32, Option<i64>)> = sqlx::query_as(
+            "SELECT id_taddress, next_check_time FROM transparent_address_accounts
+            WHERE account = ? AND scope = 2 ORDER BY id_taddress",
+        )
+        .bind(account)
+        .fetch_all(&mut *connection)
+        .await?;
+        rows.extend(times);
+    }
+    schedule_ephemeral_checks(connection, rows, now, rng).await
+}
+
+/// `(account, id_taddress, address)` of the earliest check due within the grace period. An address
+/// an unexpired transaction touches is skipped: its funds are still passing through.
+async fn next_due_ephemeral_check(
+    connection: &mut SqliteConnection,
+    accounts: &[u32],
+    now: i64,
+) -> Result<Option<(u32, u32, String)>> {
+    let mut due: Option<(i64, u32, u32, String)> = None;
+    for &account in accounts {
+        let tip = account_seam(connection, account).await?;
+        let row: Option<(i64, u32, String)> = sqlx::query_as(
+            "SELECT ta.next_check_time, ta.id_taddress, ta.address
+            FROM transparent_address_accounts ta
+            WHERE ta.account = ?1 AND ta.scope = 2
+                AND ta.next_check_time <= ?2 AND ta.next_check_time > ?2 - ?3
+                AND NOT EXISTS (SELECT 1 FROM transactions t
+                    WHERE t.account = ?1 AND t.expiry_height > ?4
+                        AND (t.id_tx IN (SELECT o.tx FROM outputs o WHERE o.address = ta.address)
+                            OR t.id_tx IN (SELECT n.tx FROM notes n WHERE n.taddress = ta.id_taddress)))
+            ORDER BY ta.next_check_time LIMIT 1",
+        )
+        .bind(account)
+        .bind(now)
+        .bind(EPHEMERAL_CHECK_GRACE)
+        .bind(tip)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if let Some((time, id_taddress, address)) = row {
+            if due.as_ref().is_none_or(|earliest| time < earliest.0) {
+                due = Some((time, account, id_taddress, address));
+            }
+        }
+    }
+    Ok(due.map(|(_, account, id_taddress, address)| (account, id_taddress, address)))
+}
+
+/// Walks one ephemeral address from its first known activity to the seam.
+async fn check_ephemeral_address(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    (account, id_taddress, address): (u32, u32, String),
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    let seam = account_seam(connection, account).await?;
+    let first_activity: Option<u32> = sqlx::query_scalar(
+        "SELECT MIN(height) FROM (
+            SELECT height FROM outputs WHERE account = ?1 AND address = ?2
+            UNION ALL SELECT height FROM notes WHERE taddress = ?3)",
+    )
+    .bind(account)
+    .bind(&address)
+    .bind(id_taddress)
+    .fetch_one(&mut *connection)
+    .await?;
+    let before = ephemeral_address_txs(connection, id_taddress).await?;
+    let anchor = chain_anchor(client, seam, rx_cancel).await?;
+    let my_address = TransparentAddress::decode(network, &address)?;
+    sync_address_range(
+        network,
+        connection,
+        client,
+        account,
+        &(id_taddress, address),
+        &my_address,
+        None,
+        first_activity.unwrap_or_default(),
+        seam,
+        &anchor,
+        rx_cancel,
+    )
+    .await?;
+    // A late note or spend changes the summary the transaction's details produced.
+    for id_tx in ephemeral_address_txs(connection, id_taddress).await? {
+        if !before.contains(&id_tx) {
+            sqlx::query("UPDATE transactions SET details = FALSE WHERE id_tx = ?")
+                .bind(id_tx)
+                .execute(&mut *connection)
+                .await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET checked_height = ?, next_check_time = NULL
+        WHERE id_taddress = ?",
+    )
+    .bind(seam)
+    .bind(id_taddress)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Writes what a check of an ephemeral address would find, already known from a payment, and has
+/// the summaries of the transactions it touches redone.
+pub(crate) async fn write_ephemeral_rows(
+    connection: &mut SqliteConnection,
+    account: u32,
+    address_row: &(u32, String),
+    rows: &WindowRows,
+) -> Result<()> {
+    let mut db_tx = connection.begin().await?;
+    write_transparent_window(&mut db_tx, account, address_row, rows, true).await?;
+    for (txid, _) in &rows.transactions {
+        sqlx::query("UPDATE transactions SET details = FALSE WHERE account = ? AND txid = ?")
+            .bind(account)
+            .bind(txid)
+            .execute(&mut *db_tx)
+            .await?;
+    }
+    db_tx.commit().await?;
+    Ok(())
+}
+
+/// Transactions that pay or spend a note of the address.
+async fn ephemeral_address_txs(
+    connection: &mut SqliteConnection,
+    id_taddress: u32,
+) -> Result<Vec<u32>> {
+    let txs = sqlx::query_scalar(
+        "SELECT tx FROM notes WHERE taddress = ?1
+        UNION SELECT s.tx FROM spends s JOIN notes n ON n.id_note = s.id_note WHERE n.taddress = ?1",
+    )
+    .bind(id_taddress)
+    .fetch_all(connection)
+    .await?;
+    Ok(txs)
+}
+
+/// Gives every unscheduled or long-missed address a time, in random order, each an exponential
+/// delay after the previous one: on average every address once per `EPHEMERAL_CHECK_PERIOD`.
+async fn schedule_ephemeral_checks<R: Rng + ?Sized>(
+    connection: &mut SqliteConnection,
+    mut rows: Vec<(u32, Option<i64>)>,
+    now: i64,
+    rng: &mut R,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let interval = EPHEMERAL_CHECK_PERIOD / rows.len() as f64;
+    let mut check_time = rows
+        .iter()
+        .filter_map(|(_, time)| *time)
+        .fold(now, i64::max);
+    rows.shuffle(rng);
+    for (id_taddress, time) in rows {
+        if time.is_some_and(|time| time > now - EPHEMERAL_CHECK_GRACE) {
+            continue;
+        }
+        check_time += (-(1.0 - rng.random::<f64>()).ln() * interval).round() as i64;
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = ? WHERE id_taddress = ?",
+        )
+        .bind(check_time)
+        .bind(id_taddress)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn transparent_sync(
@@ -1454,6 +1675,24 @@ pub async fn trim_sync_data(
     .execute(&mut *db_tx)
     .await?;
     trimmed |= clamp.rows_affected() > 0;
+    // A check of an ephemeral address proves nothing past the trim: that chain may be gone.
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET checked_height = ?1
+        WHERE account = ?2 AND checked_height > ?1",
+    )
+    .bind(height)
+    .bind(account)
+    .execute(&mut *db_tx)
+    .await?;
+    // A TEX child pays an external address no rescan sees: only its lookup finds it again.
+    sqlx::query(
+        "UPDATE zip320_payments SET state = 'pending'
+        WHERE account = ?1 AND state = 'delivered' AND NOT EXISTS (SELECT 1 FROM transactions t
+            WHERE t.account = ?1 AND t.txid = child_txid)",
+    )
+    .bind(account)
+    .execute(&mut *db_tx)
+    .await?;
 
     if trimmed {
         sqlx::query(
@@ -7967,7 +8206,7 @@ mod tests {
     async fn stored_rows(connection: &mut SqliteConnection, account: u32) -> Vec<(u32, u32)> {
         sqlx::query_as(
             "SELECT scope, dindex FROM transparent_address_accounts
-            WHERE account = ? ORDER BY scope, dindex",
+            WHERE account = ? AND scope < 2 ORDER BY scope, dindex",
         )
         .bind(account)
         .fetch_all(connection)
@@ -9087,7 +9326,7 @@ mod tests {
         let bar = seam.max(2_000_100);
         let markers: Vec<(u32, u32, Option<u32>)> = sqlx::query(
             "SELECT scope, dindex, backfilled_height FROM transparent_address_accounts
-            WHERE account = ? ORDER BY scope, dindex",
+            WHERE account = ? AND scope < 2 ORDER BY scope, dindex",
         )
         .bind(account)
         .map(|row: SqliteRow| (row.get(0), row.get(1), row.get(2)))
@@ -12000,5 +12239,286 @@ mod tests {
     #[test]
     fn more_clients_direct_lightwalletd_returns_a_factory() {
         assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 0)).is_some());
+    }
+
+    const NOW: i64 = 1_800_000_000;
+    const BIRTH: u32 = 2_000_000;
+    const SEAM: u32 = BIRTH + 200;
+
+    /// A restored account synced to `SEAM`, its ephemeral rows stored and none scheduled.
+    async fn ephemeral_account(connection: &mut SqliteConnection) -> u32 {
+        let account = restore(connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        synced_to(connection, account, SEAM).await;
+        account
+    }
+
+    async fn ephemeral_row(connection: &mut SqliteConnection, dindex: u32) -> (u32, String) {
+        sqlx::query_as(
+            "SELECT id_taddress, address FROM transparent_address_accounts
+            WHERE scope = 2 AND dindex = ?",
+        )
+        .bind(dindex)
+        .fetch_one(connection)
+        .await
+        .expect("ephemeral row")
+    }
+
+    async fn schedule_at(connection: &mut SqliteConnection, dindex: u32, time: i64) -> String {
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = ?
+            WHERE scope = 2 AND dindex = ?",
+        )
+        .bind(time)
+        .bind(dindex)
+        .execute(&mut *connection)
+        .await
+        .expect("schedule");
+        ephemeral_row(connection, dindex).await.1
+    }
+
+    /// `(dindex, next_check_time, checked_height)` of every ephemeral row.
+    async fn check_state(
+        connection: &mut SqliteConnection,
+    ) -> Vec<(u32, Option<i64>, Option<u32>)> {
+        sqlx::query_as(
+            "SELECT dindex, next_check_time, checked_height FROM transparent_address_accounts
+            WHERE scope = 2 ORDER BY dindex",
+        )
+        .fetch_all(connection)
+        .await
+        .expect("check state")
+    }
+
+    async fn run_checks(connection: &mut SqliteConnection, client: &mut Client, account: u32) {
+        let (_cancel, mut rx_cancel) = broadcast::channel(1);
+        run_ephemeral_checks(
+            &Network::Main,
+            connection,
+            client,
+            &[account],
+            NOW,
+            &mut StdRng::seed_from_u64(7),
+            &mut rx_cancel,
+        )
+        .await
+        .expect("ephemeral checks");
+    }
+
+    /// An own transaction at `BIRTH + 100`, expiring at `expiry`, that spends an own shielded note
+    /// and pays `paying`'s first output. Returns its id.
+    async fn own_parent(
+        connection: &mut SqliteConnection,
+        account: u32,
+        paying: &Transaction,
+        expiry: u32,
+    ) -> u32 {
+        let id_tx: u32 = sqlx::query_scalar(
+            "INSERT INTO transactions(account, txid, height, time, details, expiry_height)
+            VALUES (?, ?, ?, 1, TRUE, ?) RETURNING id_tx",
+        )
+        .bind(account)
+        .bind(paying.txid().as_ref().to_vec())
+        .bind(BIRTH + 100)
+        .bind(expiry)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("parent");
+        let address = ephemeral_row(connection, 0).await.1;
+        for statement in [
+            "INSERT INTO notes(id_note, account, height, pool, tx, nullifier, value)
+            VALUES (100, ?1, ?2, 2, 0, x'01', 200000)",
+            "INSERT INTO spends(id_note, account, height, pool, tx, value)
+            VALUES (100, ?1, ?2, 2, ?3, -200000)",
+            "INSERT INTO outputs(account, height, tx, pool, vout, value, address)
+            VALUES (?1, ?2, ?3, 0, 0, 1000, ?4)",
+        ] {
+            sqlx::query(statement)
+                .bind(account)
+                .bind(BIRTH + 100)
+                .bind(id_tx)
+                .bind(&address)
+                .execute(&mut *connection)
+                .await
+                .expect("own input and ephemeral output");
+        }
+        id_tx
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_due_address_is_checked_alone_from_birth_to_the_seam() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let address = schedule_at(&mut connection, 3, NOW - 10).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert_eq!(server.addresses(), vec![address.clone()]);
+        assert_eq!(server.ranges_for(&address), vec![(BIRTH, SEAM)]);
+        let (_, next, checked) = check_state(&mut connection).await[3];
+        assert_eq!(checked, Some(SEAM));
+        assert!(next.is_some_and(|time| time > NOW), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_two_due_addresses_checks_only_the_earliest() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 1, NOW - 10).await;
+        let earliest = schedule_at(&mut connection, 2, NOW - 20).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert_eq!(server.addresses(), vec![earliest]);
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_missed_by_over_an_hour_reschedules_instead_of_checking() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 4, NOW - 3_601).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert!(server.requests().is_empty());
+        let (_, next, checked) = check_state(&mut connection).await[4];
+        assert_eq!(checked, None);
+        assert!(next.is_some_and(|time| time > NOW), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_address_of_an_unexpired_transaction_is_not_checked() {
+        for (expiry, checked) in [(SEAM + 1, false), (SEAM, true)] {
+            let mut connection = memory_db().await;
+            let account = ephemeral_account(&mut connection).await;
+            let address = schedule_at(&mut connection, 0, NOW - 10).await;
+            own_parent(
+                &mut connection,
+                account,
+                &transaction_paying(&address, 1_000),
+                expiry,
+            )
+            .await;
+            let server = ScriptedServer::default();
+            let mut client: Client = Box::new(server.clone());
+
+            run_checks(&mut connection, &mut client, account).await;
+
+            assert_eq!(!server.requests().is_empty(), checked, "expiry {expiry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_fresh_account_spreads_the_checks_over_a_day() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let mut client: Client = Box::new(ScriptedServer::default());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let mut times: Vec<i64> = check_state(&mut connection)
+            .await
+            .into_iter()
+            .map(|(_, next, _)| next.expect("scheduled"))
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        assert_eq!(times.len(), 10, "{times:?}");
+        assert!(times[0] > NOW, "{times:?}");
+        assert!(times[9] - NOW > 3_600, "{times:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_scheduled_time_is_kept_and_new_ones_follow_it() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 5, NOW + 50_000).await;
+        let mut client: Client = Box::new(ScriptedServer::default());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        for (dindex, next, _) in check_state(&mut connection).await {
+            let next = next.expect("scheduled");
+            if dindex == 5 {
+                assert_eq!(next, NOW + 50_000);
+            } else {
+                assert!(next >= NOW + 50_000, "{dindex}: {next}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_restored_pair_records_the_note_and_its_child_spend() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let (id_taddress, address) = ephemeral_row(&mut connection, 0).await;
+        schedule_at(&mut connection, 0, NOW - 10).await;
+        let parent = transaction_paying(&address, 1_000);
+        let parent_txid = parent.txid().as_ref().to_vec();
+        let id_parent = own_parent(&mut connection, account, &parent, BIRTH + 150).await;
+        let child = transaction_spending(&parent_txid, 0);
+        let mut client: Client = Box::new(FixedTxs {
+            stall_block: None,
+            items: vec![(BIRTH + 100, parent, 0), (BIRTH + 101, child, 0)],
+            block_time: Some(12345),
+            fail_block: false,
+        });
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let (note_tx, spend_tx): (u32, Option<u32>) = sqlx::query_as(
+            "SELECT n.tx, s.tx FROM notes n LEFT JOIN spends s ON s.id_note = n.id_note
+            WHERE n.taddress = ?",
+        )
+        .bind(id_taddress)
+        .fetch_one(&mut connection)
+        .await
+        .expect("ephemeral note");
+        assert_eq!(note_tx, id_parent);
+        assert!(spend_tx.is_some_and(|tx| tx != id_parent), "{spend_tx:?}");
+        let details: Vec<bool> =
+            sqlx::query_scalar("SELECT details FROM transactions WHERE account = ? ORDER BY id_tx")
+                .bind(account)
+                .fetch_all(&mut connection)
+                .await
+                .expect("details");
+        assert_eq!(details, vec![false, false], "both summaries are redone");
+        let used: bool = sqlx::query_scalar(
+            "SELECT seen_used FROM transparent_address_accounts WHERE id_taddress = ?",
+        )
+        .bind(id_taddress)
+        .fetch_one(&mut connection)
+        .await
+        .expect("used");
+        assert!(used);
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_refund_left_after_expiry_becomes_spendable() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let address = schedule_at(&mut connection, 0, NOW - 10).await;
+        let parent = transaction_paying(&address, 1_000);
+        own_parent(&mut connection, account, &parent, BIRTH + 150).await;
+        let mut client: Client = Box::new(FixedTxs {
+            stall_block: None,
+            items: vec![(BIRTH + 100, parent, 0)],
+            block_time: Some(12345),
+            fail_block: false,
+        });
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let spendable = crate::db::max_spendable(&mut connection, account)
+            .await
+            .expect("max");
+        assert_eq!(spendable, 1_000);
     }
 }

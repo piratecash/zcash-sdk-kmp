@@ -30,6 +30,7 @@
     <string name="transactions_empty">No transactions yet — run a sync.</string>
     <string name="transaction_block">block %1$s · %2$s…</string>
     <string name="transaction_in_mempool">in mempool</string>
+    <string name="transaction_failed">failed</string>
 
     <string name="receive_not_loaded">Addresses are not loaded yet.</string>
     <string name="address_unified">Unified</string>

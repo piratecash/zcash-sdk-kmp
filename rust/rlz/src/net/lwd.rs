@@ -115,11 +115,7 @@ impl LwdServer for GRPCClient {
         } else {
             rep.error_message
         };
-        Ok(BroadcastOutcome {
-            error_code: rep.error_code,
-            message,
-            inputs_released: false,
-        })
+        Ok(BroadcastOutcome::verdict(rep.error_code, message))
     }
 
     type TransactionStream = ReceiverStream<Result<(u32, Transaction, usize)>>;

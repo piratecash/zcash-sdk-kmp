@@ -277,6 +277,17 @@ internal object ZcashJni {
 
     external fun rememberSentAddresses(handle: Long, account: Int, tx: ByteArray, addressesJson: String)
 
+    /** Returns the txid. [summaryJson] `null` reserves without keeping the send for delivery. */
+    external fun reservePackageForBroadcast(handle: Long, account: Int, pkg: ByteArray, summaryJson: String?): String
+
+    external fun broadcastPackage(
+        handle: Long,
+        account: Int,
+        height: Int,
+        pkg: ByteArray,
+        summaryJson: String?,
+    ): String
+
     external fun broadcastTransaction(
         handle: Long,
         account: Int,

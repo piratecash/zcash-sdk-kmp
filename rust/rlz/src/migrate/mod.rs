@@ -784,22 +784,14 @@ mod tests {
 
     #[test]
     fn broadcast_txid_returns_the_txid_when_the_node_accepted_the_transaction() {
-        let outcome = BroadcastOutcome {
-            error_code: 0,
-            message: "9f3c".to_string(),
-            inputs_released: false,
-        };
+        let outcome = BroadcastOutcome::verdict(0, "9f3c".to_string());
 
         assert_eq!("9f3c", broadcast_txid(outcome).unwrap());
     }
 
     #[test]
     fn broadcast_txid_fails_when_the_node_rejected_the_transaction() {
-        let outcome = BroadcastOutcome {
-            error_code: -25,
-            message: "missing inputs".to_string(),
-            inputs_released: false,
-        };
+        let outcome = BroadcastOutcome::verdict(-25, "missing inputs".to_string());
 
         let error = broadcast_txid(outcome).unwrap_err().to_string();
         assert!(error.contains("-25"), "{error}");

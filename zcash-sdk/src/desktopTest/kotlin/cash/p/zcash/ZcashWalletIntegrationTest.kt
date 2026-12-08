@@ -107,6 +107,9 @@ private const val FOREIGN_TRANSACTION_HEX =
     "0600008098b684d85b16a537000000000000000001010101010101010101010101010101" +
         "01010101010101010101010101010101010000000000ffffffff0000000000"
 
+/** The mainnet TEX address of the P2PKH hash `04` × 20; nobody holds its key. */
+private const val TEX_ADDRESS = "tex1qszqgpqyqszqgpqyqszqgpqyqszqgpqyqjdl25"
+
 private fun String.hexToBytes(): ByteArray =
     chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
@@ -1385,6 +1388,53 @@ class ZcashWalletIntegrationTest {
                 failure.message.orEmpty().contains("does not spend an input owned"),
                 failure.message,
             )
+        }
+
+    @Test
+    fun broadcast_packageEmptyOrWithoutHeight_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val empty = PreparedTransaction(ByteArray(0))
+        val fixture = PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes())
+
+        assertFailsWith<IllegalArgumentException> { wallet.broadcast(0, empty, BIRTH_HEIGHT) }
+        assertFailsWith<IllegalArgumentException> { wallet.broadcast(0, fixture, 0) }
+        assertFailsWith<IllegalArgumentException> { wallet.reserveForBroadcast(0, empty) }
+    }
+
+    // An unlinked or mismatched entry would throw UnsatisfiedLinkError, which is not a ZcashException.
+    @Test
+    fun broadcast_unsignedPackageWithSummary_isRefusedByTheNativeSide() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val unsigned = PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes())
+        val summary = SendSummary(listOf(TEX_ADDRESS), 20_000)
+
+        assertFailsWith<ZcashException> { wallet.reserveForBroadcast(account, unsigned, summary) }
+        assertFailsWith<ZcashException> { wallet.broadcast(account, unsigned, BIRTH_HEIGHT, summary) }
+    }
+
+    @Test
+    fun transactionPlan_legacyPackage_isOneStep() = withWallet { wallet ->
+        val plan = wallet.plan(PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes()))
+
+        assertEquals(1, plan.steps)
+    }
+
+    @Test
+    fun prepare_texFromShieldedPoolsForADevice_isTheTypedTexRefusal() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account =
+                    wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+                val refusal = assertFailsWith<ZcashException> {
+                    wallet.prepare(
+                        account,
+                        listOf(Recipient(TEX_ADDRESS, 20_000)),
+                        PaymentOptions(hardwareSigning = true),
+                    )
+                }
+
+                assertEquals(TexRefusal.SOFTWARE_SIGNING, refusal.texRefusal)
+            }
         }
 
     @Test

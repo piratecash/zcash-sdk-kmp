@@ -231,11 +231,7 @@ impl LwdServer for ZebraClient {
         let tx_hex = hex::encode(tx);
         let rep = jsonrpc!(self, "sendrawtransaction", [tx_hex], String)?;
         // A rejection surfaces as a JSON-RPC error, so reaching here means the node accepted it.
-        Ok(BroadcastOutcome {
-            error_code: 0,
-            message: rep,
-            inputs_released: false,
-        })
+        Ok(BroadcastOutcome::verdict(0, rep))
     }
 
     async fn transaction(&mut self, network: &Network, txid: &[u8]) -> Result<(u32, Transaction)> {
@@ -720,11 +716,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            BroadcastOutcome {
-                error_code: 0,
-                message: TxId::from_bytes(local).to_string(),
-                inputs_released: false,
-            }
+            BroadcastOutcome::verdict(0, TxId::from_bytes(local).to_string())
         );
     }
 

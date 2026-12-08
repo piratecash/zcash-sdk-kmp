@@ -3,6 +3,8 @@ use serde_json::Value;
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use std::time::Duration;
 
+use crate::api::pay::DEFAULT_CONFIRMATIONS;
+
 fn coingecko_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("zkool/1.0")
@@ -157,12 +159,18 @@ pub async fn merge_pending_txs(
     .execute(&mut *connection)
     .await?;
     // delete pending txs that could not be merged for more than 100 blocks
-    // they were probably never mined
-    sqlx::query("DELETE FROM pending_txs WHERE account = ?1 AND height < ?2")
-        .bind(account)
-        .bind(height.saturating_sub(100))
-        .execute(&mut *connection)
-        .await?;
+    // they were probably never mined; a send kept for delivery leaves only once mined deep enough
+    sqlx::query(
+        "DELETE FROM pending_txs WHERE account = ?1 AND height < ?2
+        AND (NOT deliver OR EXISTS (SELECT 1 FROM transactions t
+            WHERE t.account = ?1 AND t.txid = pending_txs.txid AND t.height + ?4 <= ?3 + 1))",
+    )
+    .bind(account)
+    .bind(height.saturating_sub(100))
+    .bind(height)
+    .bind(DEFAULT_CONFIRMATIONS)
+    .execute(&mut *connection)
+    .await?;
     Ok(())
 }
 

@@ -24,13 +24,19 @@ public class ZcashException(
 
     /** Set when the native side refused a plan the external signing device cannot sign. */
     public val externalSigningRefusal: ExternalSigningRefusal?
-        get() {
-            val code = EXTERNAL_SIGNING_MARKER.find(message.orEmpty())?.groupValues?.get(1)
-            return ExternalSigningRefusal.entries.firstOrNull { it.code == code }
+        get() = refusalCode(EXTERNAL_SIGNING_MARKER)?.let { code ->
+            ExternalSigningRefusal.entries.firstOrNull { it.code == code }
         }
+
+    /** Set when the native side refused a payment to a TEX address. */
+    public val texRefusal: TexRefusal?
+        get() = refusalCode(TEX_MARKER)?.let { code -> TexRefusal.entries.firstOrNull { it.code == code } }
+
+    private fun refusalCode(marker: Regex): String? = marker.find(message.orEmpty())?.groupValues?.get(1)
 }
 
 private val EXTERNAL_SIGNING_MARKER = Regex("""\[external-signing:([a-z-]+)]""")
+private val TEX_MARKER = Regex("""\[tex:([a-z-]+)]""")
 
 /** Starts the tail the native side appends to a database error. */
 private const val SQLITE_LOG_MARKER = " [sqlite: "

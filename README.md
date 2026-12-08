@@ -42,8 +42,13 @@ Rust triples: `aarch64-linux-android` + `armv7-linux-androideabi` (matching pcas
 
 The Kotlin surface is in place: opening a wallet, restoring and deleting accounts, per-pool
 balances, addresses, transaction history, a sync flow over `rlz`'s one-shot calls, and the
-PCZT send path (prepare → plan → sign → extract → broadcast). Sapling parameters are
-downloaded and verified by the Rust side on demand.
+PCZT send path (prepare → plan → sign → broadcast(package, height, summary)). Sapling
+parameters are downloaded and verified by the Rust side on demand.
+
+Broadcast the signed package, not extracted bytes: a payment to a TEX address from a shielded
+pool is two transactions (ZIP 320, `TransactionPlan.steps == 2`), and `extract` refuses it. With
+a `SendSummary` the wallet keeps the send and resends it until it is mined or proven never mined;
+`BroadcastStatus.QUEUED` means sent, not failed.
 
 The demo app below exercises all of it on Android and desktop. What is left is rewriting
 pcash's own ZEC layer against this SDK.

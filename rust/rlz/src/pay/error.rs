@@ -10,6 +10,8 @@ pub enum Error {
     NoSigningKey,
     #[error("No feasible note selection found")]
     NoFeasibleSelection,
+    #[error("The proposal included a payment to a TEX address and a spend from a shielded input in the same step.")]
+    PaysTexFromShielded,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]

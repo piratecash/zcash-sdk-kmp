@@ -15,6 +15,7 @@ use zcash_primitives::transaction::TxId;
 use zcash_protocol::consensus::BranchId;
 use zcash_transparent::address::TransparentAddress;
 
+pub mod delivery;
 pub mod error;
 pub mod external;
 pub mod fee;
@@ -27,6 +28,7 @@ pub mod reserve;
 pub mod select;
 pub mod signing_key;
 pub mod solve;
+pub mod zip320;
 
 #[derive(Clone, Default, Debug)]
 pub struct Recipient {
@@ -94,12 +96,27 @@ pub struct InputNote {
     pub id_asset: Option<u32>,
     pub asset_base: Vec<u8>,
     pub taddress: Option<u32>,
+    pub ephemeral: bool,
 }
 
 impl InputNote {
     pub fn is_used(&self) -> bool {
         self.remaining != self.amount
     }
+
+    /// The note's ephemeral address, `None` for any other: inputs never mix the two.
+    fn linkability_group(&self) -> Option<u32> {
+        self.taddress.filter(|_| self.ephemeral)
+    }
+}
+
+/// Keeps the transparent notes of one linkability group, the most valuable one.
+pub(crate) fn keep_one_linkability_group(input_pools: &mut [Vec<InputNote>]) {
+    crate::db::keep_largest_transparent_group(
+        &mut input_pools[0],
+        InputNote::linkability_group,
+        |note| note.amount,
+    );
 }
 
 use zcash_address::unified::Receiver;
@@ -134,6 +151,8 @@ pub struct TxPlan {
     pub fee: u64,
     pub can_sign: bool,
     pub can_broadcast: bool,
+    /// 2 for a payment to a TEX address sent through an ephemeral address, else 1.
+    pub steps: u8,
 }
 
 fn orchard_asset_name(proprietary: &BTreeMap<String, Vec<u8>>, asset: Option<AssetBase>) -> String {
@@ -293,14 +312,34 @@ impl TxPlan {
             })
             .unwrap();
 
-        Ok(TxPlan {
+        let mut plan = TxPlan {
             height,
             inputs,
             outputs,
             fee: fee as u64,
             can_sign: package.can_sign,
             can_broadcast: package.can_broadcast,
-        })
+            steps: 1,
+        };
+        if let Some(follow_up) = &package.follow_up {
+            plan.pay_through(follow_up);
+        }
+        Ok(plan)
+    }
+
+    /// Shows a two-step payment as one: the TEX recipient in place of the ephemeral output, which
+    /// also carries the child's fee.
+    fn pay_through(&mut self, follow_up: &zip320::FollowUp) {
+        let ephemeral = self
+            .outputs
+            .iter_mut()
+            .find(|output| output.pool == 0 && output.address == follow_up.ephemeral_address);
+        if let Some(output) = ephemeral {
+            output.address = follow_up.tex.clone();
+            output.amount = follow_up.amount;
+        }
+        self.fee += follow_up.fee;
+        self.steps = 2;
     }
 }
 

@@ -11,8 +11,8 @@ mod sqlite_log;
 
 use dto::{
     AccountDto, AddressesDto, BroadcastResultDto, DatabaseStatsDto, MaxSendableDto,
-    MigrationStatusDto, MigrationStepDto, NetworkStatsDto, RecipientDto, ServerProbeDto, TxDto,
-    TxPlanDto,
+    MigrationStatusDto, MigrationStepDto, NetworkStatsDto, RecipientDto, SendSummaryDto,
+    ServerProbeDto, TxDto, TxPlanDto,
 };
 use jni::errors::ErrorPolicy;
 use jni::objects::{JByteArray, JIntArray, JLongArray, JObject, JObjectArray, JString};
@@ -20,13 +20,13 @@ use jni::refs::Reference;
 use jni::sys::{jboolean, jbyte, jint, jlong};
 use jni::{Env, EnvUnowned};
 use rlz::api::account::{
-    address_kind, address_receivers, addresses_from_key, delete_account, derive_unified_address,
-    generate_next_receive_address, get_account_pools, get_account_ufvk,
-    highest_stored_receive_index, highest_used_receive_index, list_accounts, list_tx_history,
-    new_account, next_unused_receive_address, orchard_only_address, receivers_from_ua,
-    receivers_of, reserve_receive_addresses_through, transparent_address_balance,
-    transparent_address_of_tex, transparent_coverage, transparent_receive_index, ua_from_ufvk,
-    unified_address, AddressKind, NewAccount,
+    address_kind, address_receivers, addresses_from_key, balance_and_transparent_groups,
+    delete_account, derive_unified_address, generate_next_receive_address, get_account_pools,
+    get_account_ufvk, highest_stored_receive_index, highest_used_receive_index, list_accounts,
+    list_tx_history, new_account, next_unused_receive_address, orchard_only_address,
+    receivers_from_ua, receivers_of, reserve_receive_addresses_through,
+    transparent_address_balance, transparent_address_of_tex, transparent_coverage,
+    transparent_receive_index, ua_from_ufvk, unified_address, AddressKind, NewAccount,
 };
 use rlz::api::coin::{database_stats, init_datadir, Coin};
 use rlz::api::key::{
@@ -36,17 +36,18 @@ use rlz::api::key::{
 use rlz::api::migrate::{migration_status, migration_step};
 use rlz::api::network::{get_current_height, probe_server};
 use rlz::api::pay::{
-    apply_external_signatures, apply_transparent_signatures, broadcast, external_signing_view,
-    extract_transaction, fee_per_action, max_sendable, pack_transaction, prepare,
-    prove_transaction, remember_sent_addresses, reserve_for_broadcast, sign_transaction_with_key,
-    to_plan, transaction_id, transparent_signing_request, unpack_transaction, PaymentOptions,
-    PcztPackage,
+    apply_external_signatures, apply_transparent_signatures, broadcast, broadcast_package,
+    external_signing_view, extract_transaction, fee_per_action, max_sendable, pack_transaction,
+    prepare, prove_transaction, remember_sent_addresses, reserve_for_broadcast,
+    reserve_package_for_broadcast, sign_transaction_with_key, to_plan, transaction_id,
+    transparent_signing_request, unpack_transaction, PaymentOptions, PcztPackage,
 };
 use rlz::api::sapling::set_legacy_params_dir;
 use rlz::api::sqlite_log::{describe, record};
 use rlz::api::sweep::{discover_transparent_address_range, discover_transparent_addresses};
-use rlz::api::sync::{balance_breakdown, cancel_sync, max_spendable_from_pools};
+use rlz::api::sync::{cancel_sync, max_spendable_from_pools};
 use rlz::net::network_stats;
+use rlz::pay::delivery::SendSummary;
 use rlz::pay::pool::ALL_POOLS;
 use rlz::pay::reserve::OwnInputs;
 use rlz::pay::Recipient;
@@ -1039,8 +1040,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_importSpendingKey<'local>(
         .resolve::<ThrowNativeError>()
 }
 
-/// Four longs per pool — available, locked, change pending, value pending — from a single snapshot,
-/// so the split can never be read across two different sync states.
+/// Four longs per pool — available, locked, change pending, value pending — then the count of
+/// transparent linkability groups with funds, from a single snapshot, so the split can never be
+/// read across two different sync states.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_balance<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1053,8 +1055,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_balance<'local>(
         .with_env(|env| -> Result<JLongArray<'local>, BridgeError> {
             let coin = wallet_account(handle, account)?;
             let confirmations = confirmations.max(0) as u32;
-            let pools = runtime().block_on(balance_breakdown(confirmations, &coin))?;
-            let pools: Vec<i64> = pools
+            let (pools, groups) =
+                runtime().block_on(balance_and_transparent_groups(confirmations, &coin))?;
+            let mut pools: Vec<i64> = pools
                 .0
                 .into_iter()
                 .flat_map(|b| {
@@ -1066,6 +1069,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_balance<'local>(
                     ]
                 })
                 .collect();
+            pools.push(groups.into());
 
             let array = env.new_long_array(pools.len())?;
             array.set_region(env, 0, &pools)?;
@@ -1644,6 +1648,62 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_reserveForBroadcast<'local>(
                 own_inputs(require_own_inputs),
             ))?;
             Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// `null` means the host gives no summary: the send is not kept for delivery.
+fn optional_summary(
+    summary_json: &JString<'_>,
+    env: &Env<'_>,
+) -> Result<Option<SendSummary>, BridgeError> {
+    let Some(json) = optional_string(summary_json, env)? else {
+        return Ok(None);
+    };
+    let dto: SendSummaryDto = serde_json::from_str(&json)?;
+    Ok(Some(dto.into()))
+}
+
+/// Returns the txid; a payment to a TEX address is identified by its second transaction.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_reservePackageForBroadcast<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    pkg: JByteArray<'local>,
+    summary_json: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'local>, BridgeError> {
+            let package = unpack_package(env, &pkg)?;
+            let summary = optional_summary(&summary_json, env)?;
+            let coin = wallet_account(handle, account)?;
+            let txid =
+                runtime().block_on(reserve_package_for_broadcast(&package, summary, &coin))?;
+            Ok(env.new_string(txid)?)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_broadcastPackage<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    height: jint,
+    pkg: JByteArray<'local>,
+    summary_json: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'local>, BridgeError> {
+            let package = unpack_package(env, &pkg)?;
+            let summary = optional_summary(&summary_json, env)?;
+            let coin = wallet_account(handle, account)?;
+            let outcome =
+                runtime().block_on(broadcast_package(height as u32, &package, summary, &coin))?;
+            to_json(env, &BroadcastResultDto::from(outcome))
         })
         .resolve::<ThrowNativeError>()
 }

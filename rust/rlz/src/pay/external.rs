@@ -23,6 +23,7 @@ use crate::pay::plan::{
     parse_transparent_signature, prove, repackage,
 };
 use crate::pay::pool::ALL_POOLS;
+use crate::pay::zip320;
 
 /// Every pool but Sapling, which the device can neither spend nor pay.
 pub const USABLE_POOLS: u8 = ALL_POOLS & !(1 << 1);
@@ -87,6 +88,10 @@ pub(super) fn check_device_limits(pczt: &Pczt) -> std::result::Result<(), Extern
 
 /// Adds the proofs a device-signed PCZT needs; no spending key is involved.
 pub async fn prove_transaction(package: &PcztPackage) -> Result<PcztPackage> {
+    zip320::ensure_one_step(
+        package,
+        "plan it with externalPcztSigning to sign on a device",
+    )?;
     let pczt = parse(package)?;
     let orchard_pk = get_orchard_pk(*pczt.global().consensus_branch_id())?;
     let pczt = prove(pczt, orchard_pk).await?;
@@ -871,6 +876,7 @@ pub(crate) mod tests {
             price: None,
             category: None,
             is_issuance: false,
+            follow_up: None,
             pczt: pczt.serialize().expect("serialize"),
         }
     }
