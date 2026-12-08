@@ -80,6 +80,7 @@ pub(crate) struct ScriptedServer {
     ironwood_tree: Vec<u8>,
     posted: Arc<Mutex<Vec<Vec<u8>>>>,
     lookups: Arc<Mutex<HashMap<Vec<u8>, LookupReply>>>,
+    block_times: Arc<Mutex<HashMap<u32, u32>>>,
 }
 
 impl ScriptedServer {
@@ -96,6 +97,7 @@ impl ScriptedServer {
             ironwood_tree: vec![],
             posted: Arc::default(),
             lookups: Arc::default(),
+            block_times: Arc::default(),
         }
     }
 
@@ -108,6 +110,11 @@ impl ScriptedServer {
     /// Answers lookups of `txid` (internal byte order) with `reply` from now on.
     pub(crate) fn answer_lookup(&self, txid: &[u8], reply: LookupReply) {
         self.lookups.lock().unwrap().insert(txid.to_vec(), reply);
+    }
+
+    /// Serves the block at `height` with `time` from now on; any other block is a failure.
+    pub(crate) fn answer_block(&self, height: u32, time: u32) {
+        self.block_times.lock().unwrap().insert(height, time);
     }
 
     fn with_ironwood_tree(self, ironwood_tree: Vec<u8>) -> Self {
@@ -144,8 +151,14 @@ impl LwdServer for ScriptedServer {
             .ok_or_else(|| anyhow::anyhow!("height unavailable"))
     }
 
-    async fn block(&mut self, _network: &Network, _height: u32) -> Result<CompactBlock> {
-        unimplemented!()
+    async fn block(&mut self, _network: &Network, height: u32) -> Result<CompactBlock> {
+        let time = self.block_times.lock().unwrap().get(&height).copied();
+        let time = time.ok_or_else(|| anyhow::anyhow!("block unavailable"))?;
+        Ok(CompactBlock {
+            height: height.into(),
+            time,
+            ..CompactBlock::default()
+        })
     }
 
     type CompactBlockStream = ReceiverStream<Result<CompactBlock>>;

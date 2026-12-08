@@ -1841,7 +1841,7 @@ pub async fn get_db_height(connection: &mut SqliteConnection, account: u32) -> R
 /// is one answer carrying more transactions, inputs or outputs than a single window may buffer,
 /// which narrowing is the only thing that fixes; `Cancelled` is the caller's cancellation token firing mid-ingest, which the
 /// walk turns into a clean stop rather than an error.
-enum BackfillError {
+pub(crate) enum BackfillError {
     Fetch(anyhow::Error),
     Db(anyhow::Error),
     Timeout { lo: u32, hi: u32 },
@@ -2741,7 +2741,7 @@ async fn heights_of_transactions_without_time(
 /// one DB transaction per height so a height is either fully enriched or left untouched — the
 /// network fetch itself stays outside any transaction so this never holds a write lock across a
 /// whole loop of round-trips.
-async fn fill_missing_block_times(
+pub(crate) async fn fill_missing_block_times(
     connection: &mut SqliteConnection,
     client: &mut Client,
     network: &Network,

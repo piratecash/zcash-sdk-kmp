@@ -1,5 +1,5 @@
 //! ZIP 320 payments to TEX addresses: a shielded source pays an ephemeral address first.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{anyhow, ensure, Result};
 use bincode::{Decode, Encode};
@@ -56,7 +56,7 @@ use crate::{
         signing_key::SigningKey,
         Recipient, TxPlan,
     },
-    sync::{write_ephemeral_rows, WindowRows},
+    sync::{fill_missing_block_times, write_ephemeral_rows, BackfillError, WindowRows},
     Client,
 };
 
@@ -370,6 +370,7 @@ pub(crate) async fn track_payments(
             _ => {}
         }
     }
+    date_children(network, connection, client, account).await?;
     if stored {
         // Pending details are fetched again by the next sync pass.
         if let Err(error) = fetch_tx_details(network, connection, client, account).await {
@@ -506,6 +507,32 @@ async fn store_mined_child(
     .bind(height)
     .execute(connection)
     .await?;
+    Ok(())
+}
+
+/// The pass dates its blocks before tracking stores a child, so an undated child is dated here,
+/// again on every pass until its block is fetched.
+async fn date_children(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+) -> Result<()> {
+    let heights: HashSet<u32> = sqlx::query_scalar(
+        "SELECT DISTINCT t.height FROM transactions t
+        JOIN zip320_payments z ON z.account = t.account AND z.child_txid = t.txid
+        WHERE t.account = ? AND t.time = 0 AND t.height > 0",
+    )
+    .bind(account)
+    .fetch_all(&mut *connection)
+    .await?
+    .into_iter()
+    .collect();
+    match fill_missing_block_times(connection, client, network, heights).await {
+        Err(BackfillError::Db(error)) => return Err(error),
+        Err(_) => tracing::debug!(account, "TEX child block not fetched yet"),
+        Ok(()) => {}
+    }
     Ok(())
 }
 
@@ -1726,17 +1753,12 @@ mod payment_tests {
     async fn deliver_kept_sends_child_found_in_the_main_chain_is_stored_and_merged_at_once() {
         let child_height = PARENT_HEIGHT + 1;
         let synced = SCANNED + 10;
-        let (mut connection, pair) = mined_parent_payment(synced).await;
+        let (mut connection, pair, server) = mined_child(child_height, synced).await;
         sqlx::query("INSERT INTO headers(height, hash, time) VALUES (?, x'00', 12345)")
             .bind(child_height)
             .execute(&mut connection)
             .await
             .expect("header");
-        let server = server(BUSY);
-        server.answer_lookup(
-            &txid(pair.child()),
-            LookupReply::Found(child_height, pair.child().to_vec()),
-        );
 
         pass(&mut connection, &server, synced).await;
 
@@ -1749,17 +1771,71 @@ mod payment_tests {
                 Some(txid(pair.child()))
             )]
         );
-        let child: (u32, u32) =
-            sqlx::query_as("SELECT height, time FROM transactions WHERE txid = ?")
-                .bind(txid(pair.child()))
-                .fetch_one(&mut connection)
-                .await
-                .expect("child stored");
-        assert_eq!(child, (child_height, 12345));
+        assert_eq!(
+            child_row(&mut connection, &pair).await,
+            Some((child_height, 12345))
+        );
         assert_eq!(
             payments(&mut connection).await,
             vec![("pending".to_string(), true, false)]
         );
+    }
+
+    #[tokio::test]
+    async fn deliver_kept_sends_child_in_a_block_without_header_is_dated_from_the_block() {
+        let child_height = PARENT_HEIGHT + 1;
+        let synced = SCANNED + 10;
+        let (mut connection, pair, server) = mined_child(child_height, synced).await;
+        server.answer_block(child_height, 54321);
+
+        pass(&mut connection, &server, synced).await;
+
+        assert_eq!(
+            child_row(&mut connection, &pair).await,
+            Some((child_height, 54321))
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_kept_sends_child_block_not_fetched_is_dated_by_a_later_pass() {
+        let child_height = PARENT_HEIGHT + 1;
+        let synced = SCANNED + 10;
+        let (mut connection, pair, server) = mined_child(child_height, synced).await;
+
+        pass(&mut connection, &server, synced).await;
+        assert_eq!(
+            child_row(&mut connection, &pair).await,
+            Some((child_height, 0))
+        );
+
+        server.answer_block(child_height, 54321);
+        pass(&mut connection, &server, synced).await;
+        assert_eq!(
+            child_row(&mut connection, &pair).await,
+            Some((child_height, 54321))
+        );
+    }
+
+    /// A payment whose parent was mined and whose child the node reports mined at `child_height`.
+    async fn mined_child(
+        child_height: u32,
+        synced: u32,
+    ) -> (SqliteConnection, Pair, ScriptedServer) {
+        let (connection, pair) = mined_parent_payment(synced).await;
+        let server = server(BUSY);
+        server.answer_lookup(
+            &txid(pair.child()),
+            LookupReply::Found(child_height, pair.child().to_vec()),
+        );
+        (connection, pair, server)
+    }
+
+    async fn child_row(connection: &mut SqliteConnection, pair: &Pair) -> Option<(u32, u32)> {
+        sqlx::query_as("SELECT height, time FROM transactions WHERE txid = ?")
+            .bind(txid(pair.child()))
+            .fetch_optional(connection)
+            .await
+            .expect("child row")
     }
 
     #[tokio::test]
