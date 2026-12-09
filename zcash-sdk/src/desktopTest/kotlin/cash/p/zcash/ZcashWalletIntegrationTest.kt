@@ -10,6 +10,7 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.absolutePathString
 import kotlin.test.Test
@@ -22,6 +23,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -522,6 +524,52 @@ class ZcashWalletIntegrationTest {
         val stats = ZcashSdk.databaseStats()
         assertTrue(stats.pools.any { it.path == path }, stats.pools.toString())
         assertTrue(stats.lastSeq >= 0L)
+    }
+
+    @Test
+    fun releaseDatabase_afterClose_letsTheDatabaseFilesBeDeleted() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        openWallet(path, dbKey = ByteArray(32) { 7 }).apply { accounts() }.close()
+
+        assertTrue(ZcashWallet.releaseDatabase(path, 10.seconds))
+
+        // Windows refuses to delete a file SQLite still holds; Unix would unlink it anyway.
+        listOf("", "-wal", "-shm", "-journal").forEach { suffix -> Files.deleteIfExists(Path.of(path + suffix)) }
+        assertFalse(Files.exists(Path.of(path)))
+    }
+
+    @Test
+    fun releaseDatabase_walletStillOpen_refusesAndTheWalletKeepsWorking() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        val wallet = openWallet(path)
+        try {
+            assertFalse(ZcashWallet.releaseDatabase(path, 10.seconds))
+            wallet.accounts()
+        } finally {
+            wallet.close()
+        }
+
+        assertTrue(ZcashWallet.releaseDatabase(path, 10.seconds))
+    }
+
+    @Test
+    fun releaseDatabase_inAFreshProcess_returnsTrueWithoutLoadingTheLibrary() {
+        val path = Path.of(System.getProperty("java.io.tmpdir"), "never-opened-wallet.db").toString()
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        // The child's output never enters the report: the JVM may echo inherited options, credentials included.
+        // A file, not a pipe: verbose inherited JVM logging would fill a pipe and block the child.
+        val output = Files.createTempFile("zcash-release-child", ".txt").toFile()
+        try {
+            val process = ProcessBuilder(
+                java, "-cp", System.getProperty("java.class.path"), "cash.p.zcash.ReleaseDatabaseInFreshProcessKt", path,
+            ).redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(output).start()
+
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the child JVM did not finish")
+            val result = output.readLines().lastOrNull()
+            assertTrue(result == "released=true loaded=false", "child exit code ${process.exitValue()}")
+        } finally {
+            output.delete()
+        }
     }
 
     @Test

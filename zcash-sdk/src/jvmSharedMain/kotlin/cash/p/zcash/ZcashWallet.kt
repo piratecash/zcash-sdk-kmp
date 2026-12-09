@@ -2,6 +2,7 @@ package cash.p.zcash
 
 import co.touchlab.kermit.Logger
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -250,7 +251,7 @@ private fun parseTransparentCoverage(marshalled: String): TransparentCoverage {
  *
  * Opening the same path twice shares a single native connection pool, so a second wallet on
  * the same file is not a second wallet — keep one instance per path. [close] releases this
- * object; the pool itself lives until the process ends.
+ * object; the pool stays open for the next open until [releaseDatabase].
  */
 public class ZcashWallet private constructor(
     private val handle: Long,
@@ -909,6 +910,22 @@ public class ZcashWallet private constructor(
                 )
             }
             ZcashWallet(handle, network)
+        }
+
+        /**
+         * Releases the database at [dbPath] so its files can be deleted. Call it after every wallet on
+         * that path is closed and its calls have returned. False while a wallet on the path is still
+         * open, or when connections were still in use after [timeout]: the files may then still be
+         * held. A non-positive [timeout] does not wait.
+         */
+        public suspend fun releaseDatabase(dbPath: String, timeout: Duration): Boolean {
+            // Nothing opened a wallet in this process, so no pool holds the files.
+            if (!NativeLibrary.isLoaded) return true
+            return withContext(Dispatchers.IO) {
+                mapNativeError {
+                    ZcashJni.releaseDatabase(dbPath, timeout.inWholeMilliseconds.coerceAtLeast(0))
+                }
+            }
         }
     }
 }

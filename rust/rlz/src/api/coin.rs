@@ -321,7 +321,10 @@ impl Coin {
 
     pub(crate) fn get_pool(&self) -> Result<SqlitePool> {
         let pools = POOLS.lock().unwrap();
-        let entry = pools.get(&self.db_filepath).expect("Database not opened");
+        // Never panic here: the guard would poison `POOLS` for every wallet.
+        let entry = pools
+            .get(&self.db_filepath)
+            .ok_or_else(|| anyhow::anyhow!("Database not opened"))?;
         Ok(entry.pool.clone())
     }
 
@@ -883,6 +886,21 @@ pub fn close_pool(db_filepath: &str) {
     // Dropping the SqlitePool closes all connections, releasing file handles
 }
 
+/// Closes the pool of `db_filepath` so its files can be deleted; false when connections were still in
+/// use after `timeout`. The entry stays: a late call finds a closed pool and fails, and the next open
+/// replaces it.
+pub async fn release_pool(db_filepath: &str, timeout: Duration) -> bool {
+    let Some(pool) = POOLS
+        .lock()
+        .unwrap()
+        .get(db_filepath)
+        .map(|entry| entry.pool.clone())
+    else {
+        return true;
+    };
+    tokio::time::timeout(timeout, pool.close()).await.is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1265,6 +1283,62 @@ mod tests {
 
         assert!(first.is_some());
         assert_ne!(first, pool_id(&path));
+    }
+
+    #[tokio::test]
+    async fn get_pool_without_entry_returns_an_error() {
+        let path = unique_db_path("no-entry");
+        let coin = open_with_key(&path, 1).await.expect("open");
+
+        close_pool(&path);
+
+        assert!(coin.get_pool().is_err());
+    }
+
+    #[tokio::test]
+    async fn release_pool_unknown_path_reports_released() {
+        let path = unique_db_path("never-opened");
+
+        assert!(release_pool(&path, Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn release_pool_open_database_closes_in_place_and_late_calls_fail_without_panic() {
+        let path = unique_db_path("release");
+        let coin = open_with_key(&path, 1).await.expect("open");
+        let first = pool_id(&path);
+
+        assert!(release_pool(&path, Duration::from_secs(5)).await);
+
+        assert_eq!(
+            first,
+            pool_id(&path),
+            "the entry stays, so late calls find a closed pool"
+        );
+        assert!(coin.get_connection().await.is_err());
+        let reopened = open_with_key(&path, 1).await.expect("reopen");
+        assert_ne!(first, pool_id(&path));
+        reopened
+            .get_connection()
+            .await
+            .expect("the new pool serves the file");
+    }
+
+    #[tokio::test]
+    async fn release_pool_connection_in_use_reports_not_released_after_the_timeout() {
+        let path = unique_db_path("release-busy");
+        let coin = open_with_key(&path, 1).await.expect("open");
+        let held = coin.get_connection().await.expect("acquire");
+
+        assert!(!release_pool(&path, Duration::from_millis(100)).await);
+        assert!(!release_pool(&path, Duration::ZERO).await);
+
+        drop(held);
+        let reopened = open_with_key(&path, 1).await.expect("reopen");
+        reopened
+            .get_connection()
+            .await
+            .expect("the new pool serves the file");
     }
 
     #[tokio::test]

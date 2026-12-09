@@ -28,7 +28,7 @@ use rlz::api::account::{
     transparent_address_balance, transparent_address_of_tex, transparent_coverage,
     transparent_receive_index, ua_from_ufvk, unified_address, AddressKind, NewAccount,
 };
-use rlz::api::coin::{database_stats, init_datadir, Coin};
+use rlz::api::coin::{database_stats, init_datadir, release_pool, Coin};
 use rlz::api::key::{
     derive_sapling_viewing_key, derive_spending_key, derive_transparent_account_key, derive_ufvk,
     generate_seed, get_key_pools, import_spending_key, is_spending_key,
@@ -423,8 +423,8 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_probeServer<'local>(
         .resolve::<ThrowNativeError>()
 }
 
-/// Idempotent, and deliberately does not call `close_pool`: rlz `expect`s the pool on 36 paths, so
-/// dropping it under an in-flight call would abort the process instead of failing the call.
+/// Idempotent, and leaves the pool open: a later open of the same path reuses it. Erasing the files
+/// takes [Java_cash_p_zcash_ZcashJni_releaseDatabase] afterwards.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_close<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -435,6 +435,27 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_close<'local>(
         .with_env(|_env| -> Result<(), BridgeError> {
             registry::remove(handle);
             Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Needs no open wallet, and refuses while one on `db_path` is still open: closing the pool under it
+/// would leave that wallet failing every call.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_releaseDatabase<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    db_path: JString<'local>,
+    timeout_ms: jlong,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> Result<jboolean, BridgeError> {
+            let db_path = db_path.try_to_string(env)?;
+            if registry::holds_path(&db_path) {
+                return Ok(false);
+            }
+            let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
+            Ok(runtime().block_on(release_pool(&db_path, timeout)))
         })
         .resolve::<ThrowNativeError>()
 }

@@ -37,6 +37,8 @@ internal object ZcashJni {
 
     external fun close(handle: Long)
 
+    external fun releaseDatabase(dbPath: String, timeoutMs: Long): Boolean
+
     external fun newAccount(
         handle: Long,
         name: String,
