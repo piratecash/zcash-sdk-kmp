@@ -8,19 +8,29 @@ use tokio::sync::MutexGuard;
 use tracing::debug;
 use zcash_transparent::address::TransparentAddress;
 
+use crate::account::refresh_ephemeral_addresses;
 use crate::api::account::get_ledger;
 use crate::api::coin::{acquire_with_retry, Coin, Network, DB_STATS};
 use crate::api::sync::{CANCEL_SYNC, SYNCING};
 use crate::budget::merge_pending_txs;
 
 use crate::db::{
-    advance_backfilled_height, highest_stored_dindex, raise_catch_up_debt, store_block_header,
-    taddress_scope_dindex, transparent_address_is_used, transparent_address_row,
-    transparent_addresses_to_scan, transparent_backfilled_height, transparent_incarnation,
-    transparent_trim_counter, write_transparent_coverage,
+    advance_backfilled_height, count_used_transparent_addresses, highest_stored_dindex,
+    raise_catch_up_debt, store_block_header, taddress_scope_dindex, transparent_address_is_used,
+    transparent_address_row, transparent_addresses_to_scan, transparent_backfilled_height,
+    transparent_incarnation, transparent_trim_counter, write_transparent_coverage,
 };
 use crate::io::SyncHeight;
+use crate::net::{is_nym_url, STREAM_STATS};
+use crate::pay::delivery::deliver_kept_sends;
+use crate::warp::sync::{fetch_subtree_roots, ScanWait};
 use crate::{Client, Sink};
+use fetch::{block_stream, fetch_config, BlockDownload, ClientFactory, FetchPlan};
+use rand::{rngs::StdRng, seq::SliceRandom as _, Rng, RngExt as _, SeedableRng as _};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::HashSet, mem, time::Duration};
 
 use crate::{
@@ -42,6 +52,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use zcash_keys::encoding::AddressCodec;
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+
+pub mod fetch;
 
 pub const DEFAULT_ACTIONS_PER_SYNC: u32 = 10000u32;
 pub const DEFAULT_TRANSPARENT_LIMIT: u32 = 100u32;
@@ -90,6 +102,33 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
     noskip_details: bool,
     c: &Coin,
 ) -> Result<u32> {
+    synchronize_with(
+        progress,
+        accounts,
+        current_height,
+        actions_per_sync,
+        transparent_limit,
+        checkpoint_age,
+        noskip_details,
+        c,
+        BlockDownload::default(),
+    )
+    .await
+}
+
+/// [`synchronize_impl`] with the caller's limits on the compact-block download.
+#[allow(clippy::too_many_arguments)]
+pub async fn synchronize_with<S: Sink<SyncProgress> + Send + 'static>(
+    progress: S,
+    accounts: Vec<u32>,
+    current_height: u32,
+    actions_per_sync: u32,
+    transparent_limit: u32,
+    checkpoint_age: u32,
+    noskip_details: bool,
+    c: &Coin,
+    download: BlockDownload,
+) -> Result<u32> {
     if accounts.is_empty() {
         return Ok(current_height);
     }
@@ -122,6 +161,10 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
         });
         let pool = c.get_pool()?;
         let mut client = c.client().await?;
+        let fetch = more_clients(c).map(|factory| FetchPlan {
+            factory,
+            config: fetch_config(&download),
+        });
         sync_height_ranges(
             &network,
             &pool,
@@ -134,12 +177,35 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
             noskip_details,
             &tx_progress,
             &tx_cancel,
+            fetch.as_ref(),
         )
         .await?;
 
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         for account in accounts.iter() {
             merge_pending_txs(&mut connection, *account, current_height).await?;
+            deliver_kept_sends(
+                &network,
+                &mut connection,
+                &mut client,
+                *account,
+                current_height,
+                now,
+            )
+            .await?;
         }
+
+        let mut rng = StdRng::from_rng(&mut rand::rng());
+        run_ephemeral_checks(
+            &network,
+            &mut connection,
+            &mut client,
+            &accounts,
+            now,
+            &mut rng,
+            &mut tx_cancel.subscribe(),
+        )
+        .await?;
 
         Ok::<_, anyhow::Error>(())
     };
@@ -160,8 +226,27 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
     Ok(current_height)
 }
 
+/// More connections for the block download: only a direct lightwalletd gets them. Each one is a
+/// new connection to this pass's server.
+fn more_clients(coin: &Coin) -> Option<ClientFactory> {
+    let eligible = coin.server_type == 0 && coin.transport == 0 && !is_nym_url(&coin.url);
+    eligible.then(|| {
+        let coin = coin.clone();
+        Arc::new(move || {
+            let coin = coin.clone();
+            Box::pin(async move { coin.client().await })
+                as Pin<Box<dyn Future<Output = Result<Client>> + Send>>
+        }) as ClientFactory
+    })
+}
+
+/// A reorg is rewound and committed before its error surfaces, so another pass resumes below the
+/// fork. Only a reorg that keeps recurring reaches the caller.
+const REORG_RETRIES: u32 = 2;
+
 /// One sync cycle: recovery, then every height range the accounts need, transparent pass before
-/// shielded pass. Separate from `synchronize_impl` so the cycle can run against any `LwdServer`.
+/// shielded pass, run again after a reorg. Separate from `synchronize_impl` so the cycle can run
+/// against any `LwdServer`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_height_ranges(
     network: &Network,
@@ -175,6 +260,68 @@ pub(crate) async fn sync_height_ranges(
     noskip_details: bool,
     tx_progress: &Sender<SyncProgress>,
     tx_cancel: &broadcast::Sender<()>,
+    fetch: Option<&FetchPlan>,
+) -> Result<()> {
+    let mut rx_cancel = tx_cancel.subscribe();
+    let mut retries = 0;
+    loop {
+        match sync_height_ranges_once(
+            network,
+            pool,
+            &mut *connection,
+            &mut *client,
+            accounts,
+            current_height,
+            actions_per_sync,
+            transparent_limit,
+            noskip_details,
+            tx_progress,
+            tx_cancel,
+            fetch,
+        )
+        .await
+        {
+            Err(error) if retry_after_reorg(&error, &mut retries, &mut rx_cancel) => {
+                debug!("Syncing again after {error:#}");
+            }
+            result => return result,
+        }
+    }
+}
+
+fn retry_after_reorg(
+    error: &anyhow::Error,
+    retries: &mut u32,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> bool {
+    let reorg = error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref(), Some(SyncError::Reorg(_))));
+    let cancelled = !matches!(
+        rx_cancel.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    );
+    if !reorg || cancelled || *retries >= REORG_RETRIES {
+        return false;
+    }
+    *retries += 1;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_height_ranges_once(
+    network: &Network,
+    pool: &SqlitePool,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    current_height: u32,
+    actions_per_sync: u32,
+    transparent_limit: u32,
+    noskip_details: bool,
+    tx_progress: &Sender<SyncProgress>,
+    tx_cancel: &broadcast::Sender<()>,
+    fetch: Option<&FetchPlan>,
 ) -> Result<()> {
     recover_from_partial_sync(&mut *connection, accounts).await?;
 
@@ -277,6 +424,7 @@ pub(crate) async fn sync_height_ranges(
             actions_per_sync,
             tx_progress.clone(),
             tx_cancel.subscribe(),
+            fetch.cloned(),
         )
         .await?;
 
@@ -309,12 +457,12 @@ pub(crate) async fn sync_height_ranges(
 /// One address's window, decoded and ready to write. Nothing is read from the server while the
 /// ingest transaction is open, so a caller that drops the walk cannot take a report down with it.
 #[derive(Default)]
-struct WindowRows {
-    transactions: Vec<(Vec<u8>, u32)>,
+pub(crate) struct WindowRows {
+    pub(crate) transactions: Vec<(Vec<u8>, u32)>,
     /// Transaction, height, nullifier, value.
-    notes: Vec<(Vec<u8>, u32, Vec<u8>, i64)>,
+    pub(crate) notes: Vec<(Vec<u8>, u32, Vec<u8>, i64)>,
     /// Transaction, height, the outpoint a transparent input spends.
-    vins: Vec<(Vec<u8>, u32, Vec<u8>)>,
+    pub(crate) vins: Vec<(Vec<u8>, u32, Vec<u8>)>,
 }
 
 impl WindowRows {
@@ -692,6 +840,201 @@ async fn chain_anchor(
     }
 }
 
+/// Every ephemeral address is checked about once in this many seconds.
+const EPHEMERAL_CHECK_PERIOD: f64 = 24.0 * 60.0 * 60.0;
+/// A check missed by more than this many seconds is rescheduled rather than run late.
+const EPHEMERAL_CHECK_GRACE: i64 = 60 * 60;
+
+/// Ephemeral addresses stay out of the bulk scan, which would link them to each other and to the
+/// account: each is checked alone at a random time instead, at most one per pass.
+pub(crate) async fn run_ephemeral_checks<R: Rng + ?Sized>(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    now: i64,
+    rng: &mut R,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    if let Some(due) = next_due_ephemeral_check(connection, accounts, now).await? {
+        check_ephemeral_address(network, connection, client, due, rx_cancel).await?;
+    }
+    let mut rows = vec![];
+    for &account in accounts {
+        refresh_ephemeral_addresses(network, connection, account).await?;
+        let times: Vec<(u32, Option<i64>)> = sqlx::query_as(
+            "SELECT id_taddress, next_check_time FROM transparent_address_accounts
+            WHERE account = ? AND scope = 2 ORDER BY id_taddress",
+        )
+        .bind(account)
+        .fetch_all(&mut *connection)
+        .await?;
+        rows.extend(times);
+    }
+    schedule_ephemeral_checks(connection, rows, now, rng).await
+}
+
+/// `(account, id_taddress, address)` of the earliest check due within the grace period. An address
+/// an unexpired transaction touches is skipped: its funds are still passing through.
+async fn next_due_ephemeral_check(
+    connection: &mut SqliteConnection,
+    accounts: &[u32],
+    now: i64,
+) -> Result<Option<(u32, u32, String)>> {
+    let mut due: Option<(i64, u32, u32, String)> = None;
+    for &account in accounts {
+        let tip = account_seam(connection, account).await?;
+        let row: Option<(i64, u32, String)> = sqlx::query_as(
+            "SELECT ta.next_check_time, ta.id_taddress, ta.address
+            FROM transparent_address_accounts ta
+            WHERE ta.account = ?1 AND ta.scope = 2
+                AND ta.next_check_time <= ?2 AND ta.next_check_time > ?2 - ?3
+                AND NOT EXISTS (SELECT 1 FROM transactions t
+                    WHERE t.account = ?1 AND t.expiry_height > ?4
+                        AND (t.id_tx IN (SELECT o.tx FROM outputs o WHERE o.address = ta.address)
+                            OR t.id_tx IN (SELECT n.tx FROM notes n WHERE n.taddress = ta.id_taddress)))
+            ORDER BY ta.next_check_time LIMIT 1",
+        )
+        .bind(account)
+        .bind(now)
+        .bind(EPHEMERAL_CHECK_GRACE)
+        .bind(tip)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if let Some((time, id_taddress, address)) = row {
+            if due.as_ref().is_none_or(|earliest| time < earliest.0) {
+                due = Some((time, account, id_taddress, address));
+            }
+        }
+    }
+    Ok(due.map(|(_, account, id_taddress, address)| (account, id_taddress, address)))
+}
+
+/// Walks one ephemeral address from its first known activity to the seam.
+async fn check_ephemeral_address(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    (account, id_taddress, address): (u32, u32, String),
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    let seam = account_seam(connection, account).await?;
+    let first_activity: Option<u32> = sqlx::query_scalar(
+        "SELECT MIN(height) FROM (
+            SELECT height FROM outputs WHERE account = ?1 AND address = ?2
+            UNION ALL SELECT height FROM notes WHERE taddress = ?3)",
+    )
+    .bind(account)
+    .bind(&address)
+    .bind(id_taddress)
+    .fetch_one(&mut *connection)
+    .await?;
+    let before = ephemeral_address_txs(connection, id_taddress).await?;
+    let anchor = chain_anchor(client, seam, rx_cancel).await?;
+    let my_address = TransparentAddress::decode(network, &address)?;
+    sync_address_range(
+        network,
+        connection,
+        client,
+        account,
+        &(id_taddress, address),
+        &my_address,
+        None,
+        first_activity.unwrap_or_default(),
+        seam,
+        &anchor,
+        rx_cancel,
+    )
+    .await?;
+    // A late note or spend changes the summary the transaction's details produced.
+    for id_tx in ephemeral_address_txs(connection, id_taddress).await? {
+        if !before.contains(&id_tx) {
+            sqlx::query("UPDATE transactions SET details = FALSE WHERE id_tx = ?")
+                .bind(id_tx)
+                .execute(&mut *connection)
+                .await?;
+        }
+    }
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET checked_height = ?, next_check_time = NULL
+        WHERE id_taddress = ?",
+    )
+    .bind(seam)
+    .bind(id_taddress)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Writes what a check of an ephemeral address would find, already known from a payment, and has
+/// the summaries of the transactions it touches redone.
+pub(crate) async fn write_ephemeral_rows(
+    connection: &mut SqliteConnection,
+    account: u32,
+    address_row: &(u32, String),
+    rows: &WindowRows,
+) -> Result<()> {
+    let mut db_tx = connection.begin().await?;
+    write_transparent_window(&mut db_tx, account, address_row, rows, true).await?;
+    for (txid, _) in &rows.transactions {
+        sqlx::query("UPDATE transactions SET details = FALSE WHERE account = ? AND txid = ?")
+            .bind(account)
+            .bind(txid)
+            .execute(&mut *db_tx)
+            .await?;
+    }
+    db_tx.commit().await?;
+    Ok(())
+}
+
+/// Transactions that pay or spend a note of the address.
+async fn ephemeral_address_txs(
+    connection: &mut SqliteConnection,
+    id_taddress: u32,
+) -> Result<Vec<u32>> {
+    let txs = sqlx::query_scalar(
+        "SELECT tx FROM notes WHERE taddress = ?1
+        UNION SELECT s.tx FROM spends s JOIN notes n ON n.id_note = s.id_note WHERE n.taddress = ?1",
+    )
+    .bind(id_taddress)
+    .fetch_all(connection)
+    .await?;
+    Ok(txs)
+}
+
+/// Gives every unscheduled or long-missed address a time, in random order, each an exponential
+/// delay after the previous one: on average every address once per `EPHEMERAL_CHECK_PERIOD`.
+async fn schedule_ephemeral_checks<R: Rng + ?Sized>(
+    connection: &mut SqliteConnection,
+    mut rows: Vec<(u32, Option<i64>)>,
+    now: i64,
+    rng: &mut R,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let interval = EPHEMERAL_CHECK_PERIOD / rows.len() as f64;
+    let mut check_time = rows
+        .iter()
+        .filter_map(|(_, time)| *time)
+        .fold(now, i64::max);
+    rows.shuffle(rng);
+    for (id_taddress, time) in rows {
+        if time.is_some_and(|time| time > now - EPHEMERAL_CHECK_GRACE) {
+            continue;
+        }
+        check_time += (-(1.0 - rng.random::<f64>()).ln() * interval).round() as i64;
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = ? WHERE id_taddress = ?",
+        )
+        .bind(check_time)
+        .bind(id_taddress)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn transparent_sync(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -964,6 +1307,7 @@ pub async fn shielded_sync(
     actions_per_sync: u32,
     tx_progress: Sender<SyncProgress>,
     rx_cancel: broadcast::Receiver<()>,
+    fetch: Option<FetchPlan>,
 ) -> Result<()> {
     let activation_height: u32 = network
         .activation_height(NetworkUpgrade::Sapling)
@@ -974,9 +1318,20 @@ pub async fn shielded_sync(
 
     let accounts = accounts.to_vec();
     let (s, o, i) = get_tree_state(network, client, start - 1).await?;
+    let subtree_roots = fetch_subtree_roots(client, [&s, &o, &i], end.saturating_sub(start)).await;
 
     debug!("get compact block range");
-    let blocks = get_compact_block_range(network, client, start, end).await?;
+    let scan_wait = ScanWait::new();
+    let blocks = block_stream(
+        network,
+        client,
+        start,
+        end,
+        fetch.as_ref(),
+        &STREAM_STATS,
+        Some(scan_wait.clone()),
+    )
+    .await?;
     debug!("got streaming blocks");
     let (tx_messages, rx_messages) = channel::<WarpSyncMessage>(100);
 
@@ -1006,8 +1361,11 @@ pub async fn shielded_sync(
             &s,
             &o,
             &i,
+            subtree_roots,
             tx_messages,
             rx_cancel,
+            fetch,
+            scan_wait,
         )
         .await
         {
@@ -1317,6 +1675,24 @@ pub async fn trim_sync_data(
     .execute(&mut *db_tx)
     .await?;
     trimmed |= clamp.rows_affected() > 0;
+    // A check of an ephemeral address proves nothing past the trim: that chain may be gone.
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET checked_height = ?1
+        WHERE account = ?2 AND checked_height > ?1",
+    )
+    .bind(height)
+    .bind(account)
+    .execute(&mut *db_tx)
+    .await?;
+    // A TEX child pays an external address no rescan sees: only its lookup finds it again.
+    sqlx::query(
+        "UPDATE zip320_payments SET state = 'pending'
+        WHERE account = ?1 AND state = 'delivered' AND NOT EXISTS (SELECT 1 FROM transactions t
+            WHERE t.account = ?1 AND t.txid = child_txid)",
+    )
+    .bind(account)
+    .execute(&mut *db_tx)
+    .await?;
 
     if trimmed {
         sqlx::query(
@@ -1465,7 +1841,7 @@ pub async fn get_db_height(connection: &mut SqliteConnection, account: u32) -> R
 /// is one answer carrying more transactions, inputs or outputs than a single window may buffer,
 /// which narrowing is the only thing that fixes; `Cancelled` is the caller's cancellation token firing mid-ingest, which the
 /// walk turns into a clean stop rather than an error.
-enum BackfillError {
+pub(crate) enum BackfillError {
     Fetch(anyhow::Error),
     Db(anyhow::Error),
     Timeout { lo: u32, hi: u32 },
@@ -1944,6 +2320,102 @@ pub async fn discover_transparent_addresses(
     progress_fn: impl Fn(String),
     cancellation_token: CancellationToken,
 ) -> Result<u32> {
+    walk_transparent_addresses(
+        network,
+        connection,
+        client,
+        account,
+        end_height,
+        WalkExtent::GapLimit(gap_limit),
+        concurrency,
+        progress_fn,
+        cancellation_token,
+    )
+    .await
+}
+
+/// [`discover_transparent_addresses`] over every index in `[from, to)` of both scopes, with no gap
+/// stop and no coverage record. Returns how many stored addresses in that range have history,
+/// read back after the walk, so a retry of a half-failed range reports everything it holds.
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_transparent_address_range(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    end_height: u32,
+    from: u32,
+    to: u32,
+    concurrency: u32,
+    cancellation_token: CancellationToken,
+) -> Result<u32> {
+    walk_transparent_addresses(
+        network,
+        connection,
+        client,
+        account,
+        end_height,
+        WalkExtent::Range { from, to },
+        concurrency,
+        |_| {},
+        cancellation_token,
+    )
+    .await?;
+    count_used_transparent_addresses(connection, account, from, to).await
+}
+
+/// Which indexes of each scope a discovery walk visits.
+#[derive(Clone, Copy)]
+enum WalkExtent {
+    /// From 0 until more than `gap_limit` never-stored indexes in a row, and through every stored
+    /// one. Only this walk certifies coverage: it is the one that starts at the bottom.
+    GapLimit(u32),
+    /// Every index in `[from, to)`.
+    Range { from: u32, to: u32 },
+}
+
+impl WalkExtent {
+    fn first(self) -> u32 {
+        match self {
+            WalkExtent::GapLimit(_) => 0,
+            WalkExtent::Range { from, .. } => from,
+        }
+    }
+
+    fn reaches(self, dindex: u32, gap: u32, stored_through: Option<u32>) -> bool {
+        match self {
+            // A wider earlier walk can have stored an address past where this gap would stop;
+            // leaving it unvisited would let the run certify coverage for history it never checked.
+            WalkExtent::GapLimit(gap_limit) => {
+                gap <= gap_limit || stored_through.is_some_and(|last| dindex <= last)
+            }
+            WalkExtent::Range { to, .. } => dindex < to,
+        }
+    }
+
+    /// How many indexes from `dindex` on the sequential walk is certain to reach.
+    fn certain(self, dindex: u32, gap: u32, stored_through: Option<u32>) -> u32 {
+        match self {
+            WalkExtent::GapLimit(gap_limit) => gap_limit.saturating_add(1).saturating_sub(gap).max(
+                stored_through.map_or(0, |last| last.saturating_add(1).saturating_sub(dindex)),
+            ),
+            WalkExtent::Range { to, .. } => to.saturating_sub(dindex),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn walk_transparent_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    end_height: u32,
+    extent: WalkExtent,
+    concurrency: u32,
+    progress_fn: impl Fn(String),
+    cancellation_token: CancellationToken,
+) -> Result<u32> {
     // The identity every later check compares against and the key material the walk derives from
     // must come from one guarded read: a delete plus a restore between them would leave the walk
     // deriving addresses from the old account's key while every check passes against the new one.
@@ -1985,21 +2457,19 @@ pub async fn discover_transparent_addresses(
     let mut width = concurrency.clamp(1, MAX_DISCOVERY_CONCURRENCY);
 
     for scope in 0..2 {
-        // A wider earlier walk can have stored an address past where this gap would stop; leaving
-        // it unvisited would let the run certify coverage for history it never checked.
         let stored_through = stored_through[scope as usize];
-        let mut dindex = 0;
+        let mut dindex = extent.first();
         let mut gap = 0;
-        while gap <= gap_limit || stored_through.is_some_and(|last| dindex <= last) {
+        while extent.reaches(dindex, gap, stored_through) {
             if cancellation_token.is_cancelled() {
                 anyhow::bail!("transparent discovery cancelled");
             }
 
             // Plan over the indexes the sequential walk is certain to reach from here, so a batch
             // never requests an address that walk would not have asked for.
-            let certain = gap_limit.saturating_add(1).saturating_sub(gap).max(
-                stored_through.map_or(0, |last| last.saturating_add(1).saturating_sub(dindex)),
-            );
+            let certain = extent.certain(dindex, gap, stored_through);
+            // An empty plan would never advance `dindex`: the walk would spin instead of ending.
+            debug_assert!(certain > 0, "a reached index must be planned");
             let mut batch: Vec<BatchEntry> = vec![];
             let mut requests = 0;
             while (batch.len() as u32) < certain && requests < width {
@@ -2202,7 +2672,9 @@ pub async fn discover_transparent_addresses(
     if transparent_trim_counter(connection, account).await? != trim_at_start {
         anyhow::bail!("coverage invalidated by a trim during the walk");
     }
-    write_transparent_coverage(&mut *connection, account, gap_limit).await?;
+    if let WalkExtent::GapLimit(gap_limit) = extent {
+        write_transparent_coverage(&mut *connection, account, gap_limit).await?;
+    }
 
     Ok(n_added)
 }
@@ -2269,7 +2741,7 @@ async fn heights_of_transactions_without_time(
 /// one DB transaction per height so a height is either fully enriched or left untouched — the
 /// network fetch itself stays outside any transaction so this never holds a write lock across a
 /// whole loop of round-trips.
-async fn fill_missing_block_times(
+pub(crate) async fn fill_missing_block_times(
     connection: &mut SqliteConnection,
     client: &mut Client,
     network: &Network,
@@ -2338,6 +2810,7 @@ mod tests {
         memory_db, set_pool_sync_height, set_pool_sync_height_for_account, ACCOUNT,
     };
     use crate::net::{BroadcastOutcome, LwdServer};
+    use crate::sync::fetch::tests::Fake;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -7708,6 +8181,144 @@ mod tests {
         );
     }
 
+    async fn discover_range_against(
+        connection: &mut SqliteConnection,
+        account: u32,
+        from: u32,
+        to: u32,
+        server: ScriptedServer,
+    ) -> Result<u32> {
+        let mut client: Client = Box::new(server);
+        discover_transparent_address_range(
+            &Network::Main,
+            connection,
+            &mut client,
+            account,
+            2_000_100,
+            from,
+            to,
+            MAX_DISCOVERY_CONCURRENCY,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn stored_rows(connection: &mut SqliteConnection, account: u32) -> Vec<(u32, u32)> {
+        sqlx::query_as(
+            "SELECT scope, dindex FROM transparent_address_accounts
+            WHERE account = ? AND scope < 2 ORDER BY scope, dindex",
+        )
+        .bind(account)
+        .fetch_all(connection)
+        .await
+        .expect("rows")
+    }
+
+    async fn funded_at_receive(
+        connection: &mut SqliteConnection,
+        account: u32,
+        dindex: u32,
+        server: &ScriptedServer,
+    ) {
+        let taddr = taddress_at(connection, account, 0, dindex).await;
+        server.always(
+            &taddr,
+            Reply::Funded {
+                height: 2_000_050,
+                after: Duration::ZERO,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_finds_an_address_past_what_the_gap_limit_reaches() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+        let server = ScriptedServer::default();
+        funded_at_receive(&mut connection, account, 1000, &server).await;
+
+        discover_against(&mut connection, account, 500, 32, server.clone())
+            .await
+            .expect("gap-limited discovery");
+        assert_eq!(stored_rows(&mut connection, account).await, vec![(0, 0)]);
+
+        let found = discover_range_against(&mut connection, account, 500, 1100, server)
+            .await
+            .expect("range discovery");
+
+        assert_eq!(found, 1);
+        assert_eq!(
+            stored_rows(&mut connection, account).await,
+            vec![(0, 0), (0, 1000)],
+            "nothing is stored for the empty indexes"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_probes_exactly_the_range_in_both_scopes() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+        let server = ScriptedServer::default();
+        let mut expected = vec![];
+        for scope in 0..2 {
+            for dindex in 5..8 {
+                expected.push(taddress_at(&mut connection, account, scope, dindex).await);
+            }
+        }
+
+        discover_range_against(&mut connection, account, 5, 8, server.clone())
+            .await
+            .expect("range discovery");
+
+        let mut probed = server.addresses();
+        probed.sort();
+        expected.sort();
+        assert_eq!(probed, expected);
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_certifies_no_coverage() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+
+        discover_range_against(&mut connection, account, 0, 30, ScriptedServer::default())
+            .await
+            .expect("range discovery");
+
+        let coverage = crate::db::read_transparent_coverage(&mut connection, account)
+            .await
+            .expect("coverage");
+        assert!(!coverage.certified);
+        assert_eq!(coverage.gap, 0);
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_retried_after_a_failure_reports_the_full_count() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+        let failing = ScriptedServer::default();
+        funded_at_receive(&mut connection, account, 1000, &failing).await;
+        let broken = taddress_at(&mut connection, account, 0, 1050).await;
+        failing.always(&broken, Reply::Fail);
+
+        discover_range_against(&mut connection, account, 990, 1100, failing)
+            .await
+            .expect_err("a probe that keeps failing fails the range");
+        assert_eq!(
+            stored_rows(&mut connection, account).await,
+            vec![(0, 0), (0, 1000)],
+            "the walk stored the find before it failed"
+        );
+
+        let healthy = ScriptedServer::default();
+        funded_at_receive(&mut connection, account, 1000, &healthy).await;
+        let found = discover_range_against(&mut connection, account, 990, 1100, healthy)
+            .await
+            .expect("retry");
+
+        assert_eq!(found, 1);
+    }
+
     /// The account's default address has no backfill marker and its only payment sits below any
     /// window `transparent_sync` would ever request — `transparent_sync` only ever scans
     /// `[start_height, end_height]` forward from the caller, never back to `birth_height`. One
@@ -8566,6 +9177,7 @@ mod tests {
             &mut connection,
             account,
             &[],
+            None,
         )
         .await
         .expect("selector")
@@ -8714,7 +9326,7 @@ mod tests {
         let bar = seam.max(2_000_100);
         let markers: Vec<(u32, u32, Option<u32>)> = sqlx::query(
             "SELECT scope, dindex, backfilled_height FROM transparent_address_accounts
-            WHERE account = ? ORDER BY scope, dindex",
+            WHERE account = ? AND scope < 2 ORDER BY scope, dindex",
         )
         .bind(account)
         .map(|row: SqliteRow| (row.get(0), row.get(1), row.get(2)))
@@ -10212,6 +10824,8 @@ mod tests {
         fail_anchor_read: Option<usize>,
         fail_stream_wider_than: Option<u32>,
         requests: Arc<Mutex<Vec<(String, u32, u32)>>>,
+        /// Serves the compact blocks and tree states instead of the empty defaults.
+        blocks: Option<Fake>,
     }
 
     impl AnchoredPayments {
@@ -10228,6 +10842,7 @@ mod tests {
                 fail_anchor_read: None,
                 fail_stream_wider_than: None,
                 requests: Arc::new(Mutex::new(vec![])),
+                blocks: None,
             }
         }
     }
@@ -10249,10 +10864,13 @@ mod tests {
         type CompactBlockStream = ReceiverStream<Result<CompactBlock>>;
         async fn block_range(
             &mut self,
-            _network: &Network,
-            _start: u32,
-            _end: u32,
+            network: &Network,
+            start: u32,
+            end: u32,
         ) -> Result<Self::CompactBlockStream> {
+            if let Some(blocks) = self.blocks.as_mut() {
+                return blocks.block_range(network, start, end).await;
+            }
             let (sender, receiver) = channel(1);
             drop(sender);
             Ok(ReceiverStream::new(receiver))
@@ -10315,8 +10933,11 @@ mod tests {
         }
 
         /// Empty trees: what a keyless account's shielded pass reads and then has no keys to use.
-        async fn tree_state(&mut self, _height: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-            Ok((vec![], vec![], vec![]))
+        async fn tree_state(&mut self, height: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+            match self.blocks.as_mut() {
+                Some(blocks) => blocks.tree_state(height).await,
+                None => Ok((vec![], vec![], vec![])),
+            }
         }
 
         async fn chain_anchor(&mut self, _height: u32) -> Result<Vec<u8>> {
@@ -11342,8 +11963,98 @@ mod tests {
             true,
             &tx_progress,
             &tx_cancel,
+            None,
         )
         .await
+    }
+
+    /// A keyed account born at 2_000_000 and a server whose block 2_000_100 forks off the chain
+    /// on its first `forking_streams` streams.
+    async fn reorging_cycle(forking_streams: u32) -> (Result<()>, Vec<(u32, u32)>, Vec<u32>) {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let blocks = Fake {
+            forks_at: Some(2_000_100),
+            forking_streams: Arc::new(AtomicU32::new(forking_streams)),
+            ..Fake::new(0, 100)
+        };
+        let asked = blocks.asked.clone();
+        let mut client: Client = Box::new(AnchoredPayments {
+            blocks: Some(blocks),
+            ..AnchoredPayments::paying(vec![])
+        });
+
+        let result = sync_cycle(&coin, &mut connection, &mut client, &[account], 2_000_200).await;
+
+        let asked = asked.lock().expect("lock").clone();
+        (result, asked, sync_heights(&mut connection).await)
+    }
+
+    #[tokio::test]
+    async fn sync_height_ranges_syncs_again_after_a_reorg() {
+        let (result, asked, heights) = reorging_cycle(1).await;
+
+        result.expect("the second pass syncs past the fork");
+        assert_eq!(asked, vec![(2_000_001, 2_000_200); 2]);
+        assert!(heights.iter().all(|h| *h == 2_000_200), "{heights:?}");
+    }
+
+    #[tokio::test]
+    async fn sync_height_ranges_returns_a_reorg_that_keeps_recurring() {
+        let (result, asked, _) = reorging_cycle(u32::MAX).await;
+
+        let error = result.expect_err("the reorg keeps recurring");
+        assert!(
+            error
+                .chain()
+                .any(|cause| matches!(cause.downcast_ref(), Some(SyncError::Reorg(_)))),
+            "{error:#}"
+        );
+        assert_eq!(asked.len(), 1 + REORG_RETRIES as usize);
+    }
+
+    #[test]
+    fn retry_after_reorg_sees_a_reorg_under_context() {
+        let (_tx, mut rx) = broadcast::channel(1);
+        let error = Err::<(), _>(SyncError::Reorg(5))
+            .context("shielded pass")
+            .unwrap_err();
+        let mut retries = 0;
+
+        assert!(retry_after_reorg(&error, &mut retries, &mut rx));
+        assert_eq!(retries, 1);
+    }
+
+    #[test]
+    fn retry_after_reorg_skips_other_errors() {
+        let (_tx, mut rx) = broadcast::channel(1);
+        let mut retries = 0;
+        for error in [
+            anyhow::Error::from(SyncError::Cancelled),
+            anyhow::Error::from(SyncError::Other(anyhow::anyhow!("stream died"))),
+            anyhow::anyhow!("stream died"),
+        ] {
+            assert!(!retry_after_reorg(&error, &mut retries, &mut rx), "{error}");
+        }
+        assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn retry_after_reorg_stops_once_cancel_is_requested() {
+        let (tx, mut rx) = broadcast::channel(1);
+        tx.send(()).expect("cancel");
+        let mut retries = 0;
+
+        assert!(!retry_after_reorg(
+            &anyhow::Error::from(SyncError::Reorg(5)),
+            &mut retries,
+            &mut rx
+        ));
+        assert_eq!(retries, 0);
     }
 
     /// Two keyless accounts at different heights, so the driver builds two ranges and the
@@ -11491,5 +12202,323 @@ mod tests {
             assert_eq!(sync_heights(&mut connection).await, vec![tip]);
         }
         assert_eq!(owed(&mut connection, 10).await, None);
+    }
+
+    fn coin_on(url: &str, server_type: u8, transport: u8) -> Coin {
+        Coin {
+            coin: 0,
+            account: 0,
+            db_filepath: String::new(),
+            url: url.to_string(),
+            server_type,
+            transport,
+            proxy: String::new(),
+        }
+    }
+
+    #[test]
+    fn more_clients_tor_returns_none() {
+        assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 1)).is_none());
+    }
+
+    #[test]
+    fn more_clients_proxy_returns_none() {
+        assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 3)).is_none());
+    }
+
+    #[test]
+    fn more_clients_zebra_returns_none() {
+        assert!(more_clients(&coin_on("http://127.0.0.1:8232", 1, 0)).is_none());
+    }
+
+    #[test]
+    fn more_clients_nym_returns_none() {
+        assert!(more_clients(&coin_on("nym://service.recipient", 0, 0)).is_none());
+    }
+
+    #[test]
+    fn more_clients_direct_lightwalletd_returns_a_factory() {
+        assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 0)).is_some());
+    }
+
+    const NOW: i64 = 1_800_000_000;
+    const BIRTH: u32 = 2_000_000;
+    const SEAM: u32 = BIRTH + 200;
+
+    /// A restored account synced to `SEAM`, its ephemeral rows stored and none scheduled.
+    async fn ephemeral_account(connection: &mut SqliteConnection) -> u32 {
+        let account = restore(connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        synced_to(connection, account, SEAM).await;
+        account
+    }
+
+    async fn ephemeral_row(connection: &mut SqliteConnection, dindex: u32) -> (u32, String) {
+        sqlx::query_as(
+            "SELECT id_taddress, address FROM transparent_address_accounts
+            WHERE scope = 2 AND dindex = ?",
+        )
+        .bind(dindex)
+        .fetch_one(connection)
+        .await
+        .expect("ephemeral row")
+    }
+
+    async fn schedule_at(connection: &mut SqliteConnection, dindex: u32, time: i64) -> String {
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = ?
+            WHERE scope = 2 AND dindex = ?",
+        )
+        .bind(time)
+        .bind(dindex)
+        .execute(&mut *connection)
+        .await
+        .expect("schedule");
+        ephemeral_row(connection, dindex).await.1
+    }
+
+    /// `(dindex, next_check_time, checked_height)` of every ephemeral row.
+    async fn check_state(
+        connection: &mut SqliteConnection,
+    ) -> Vec<(u32, Option<i64>, Option<u32>)> {
+        sqlx::query_as(
+            "SELECT dindex, next_check_time, checked_height FROM transparent_address_accounts
+            WHERE scope = 2 ORDER BY dindex",
+        )
+        .fetch_all(connection)
+        .await
+        .expect("check state")
+    }
+
+    async fn run_checks(connection: &mut SqliteConnection, client: &mut Client, account: u32) {
+        let (_cancel, mut rx_cancel) = broadcast::channel(1);
+        run_ephemeral_checks(
+            &Network::Main,
+            connection,
+            client,
+            &[account],
+            NOW,
+            &mut StdRng::seed_from_u64(7),
+            &mut rx_cancel,
+        )
+        .await
+        .expect("ephemeral checks");
+    }
+
+    /// An own transaction at `BIRTH + 100`, expiring at `expiry`, that spends an own shielded note
+    /// and pays `paying`'s first output. Returns its id.
+    async fn own_parent(
+        connection: &mut SqliteConnection,
+        account: u32,
+        paying: &Transaction,
+        expiry: u32,
+    ) -> u32 {
+        let id_tx: u32 = sqlx::query_scalar(
+            "INSERT INTO transactions(account, txid, height, time, details, expiry_height)
+            VALUES (?, ?, ?, 1, TRUE, ?) RETURNING id_tx",
+        )
+        .bind(account)
+        .bind(paying.txid().as_ref().to_vec())
+        .bind(BIRTH + 100)
+        .bind(expiry)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("parent");
+        let address = ephemeral_row(connection, 0).await.1;
+        for statement in [
+            "INSERT INTO notes(id_note, account, height, pool, tx, nullifier, value)
+            VALUES (100, ?1, ?2, 2, 0, x'01', 200000)",
+            "INSERT INTO spends(id_note, account, height, pool, tx, value)
+            VALUES (100, ?1, ?2, 2, ?3, -200000)",
+            "INSERT INTO outputs(account, height, tx, pool, vout, value, address)
+            VALUES (?1, ?2, ?3, 0, 0, 1000, ?4)",
+        ] {
+            sqlx::query(statement)
+                .bind(account)
+                .bind(BIRTH + 100)
+                .bind(id_tx)
+                .bind(&address)
+                .execute(&mut *connection)
+                .await
+                .expect("own input and ephemeral output");
+        }
+        id_tx
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_due_address_is_checked_alone_from_birth_to_the_seam() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let address = schedule_at(&mut connection, 3, NOW - 10).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert_eq!(server.addresses(), vec![address.clone()]);
+        assert_eq!(server.ranges_for(&address), vec![(BIRTH, SEAM)]);
+        let (_, next, checked) = check_state(&mut connection).await[3];
+        assert_eq!(checked, Some(SEAM));
+        assert!(next.is_some_and(|time| time > NOW), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_two_due_addresses_checks_only_the_earliest() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 1, NOW - 10).await;
+        let earliest = schedule_at(&mut connection, 2, NOW - 20).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert_eq!(server.addresses(), vec![earliest]);
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_missed_by_over_an_hour_reschedules_instead_of_checking() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 4, NOW - 3_601).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert!(server.requests().is_empty());
+        let (_, next, checked) = check_state(&mut connection).await[4];
+        assert_eq!(checked, None);
+        assert!(next.is_some_and(|time| time > NOW), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_address_of_an_unexpired_transaction_is_not_checked() {
+        for (expiry, checked) in [(SEAM + 1, false), (SEAM, true)] {
+            let mut connection = memory_db().await;
+            let account = ephemeral_account(&mut connection).await;
+            let address = schedule_at(&mut connection, 0, NOW - 10).await;
+            own_parent(
+                &mut connection,
+                account,
+                &transaction_paying(&address, 1_000),
+                expiry,
+            )
+            .await;
+            let server = ScriptedServer::default();
+            let mut client: Client = Box::new(server.clone());
+
+            run_checks(&mut connection, &mut client, account).await;
+
+            assert_eq!(!server.requests().is_empty(), checked, "expiry {expiry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_fresh_account_spreads_the_checks_over_a_day() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let mut client: Client = Box::new(ScriptedServer::default());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let mut times: Vec<i64> = check_state(&mut connection)
+            .await
+            .into_iter()
+            .map(|(_, next, _)| next.expect("scheduled"))
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        assert_eq!(times.len(), 10, "{times:?}");
+        assert!(times[0] > NOW, "{times:?}");
+        assert!(times[9] - NOW > 3_600, "{times:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_scheduled_time_is_kept_and_new_ones_follow_it() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 5, NOW + 50_000).await;
+        let mut client: Client = Box::new(ScriptedServer::default());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        for (dindex, next, _) in check_state(&mut connection).await {
+            let next = next.expect("scheduled");
+            if dindex == 5 {
+                assert_eq!(next, NOW + 50_000);
+            } else {
+                assert!(next >= NOW + 50_000, "{dindex}: {next}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_restored_pair_records_the_note_and_its_child_spend() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let (id_taddress, address) = ephemeral_row(&mut connection, 0).await;
+        schedule_at(&mut connection, 0, NOW - 10).await;
+        let parent = transaction_paying(&address, 1_000);
+        let parent_txid = parent.txid().as_ref().to_vec();
+        let id_parent = own_parent(&mut connection, account, &parent, BIRTH + 150).await;
+        let child = transaction_spending(&parent_txid, 0);
+        let mut client: Client = Box::new(FixedTxs {
+            stall_block: None,
+            items: vec![(BIRTH + 100, parent, 0), (BIRTH + 101, child, 0)],
+            block_time: Some(12345),
+            fail_block: false,
+        });
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let (note_tx, spend_tx): (u32, Option<u32>) = sqlx::query_as(
+            "SELECT n.tx, s.tx FROM notes n LEFT JOIN spends s ON s.id_note = n.id_note
+            WHERE n.taddress = ?",
+        )
+        .bind(id_taddress)
+        .fetch_one(&mut connection)
+        .await
+        .expect("ephemeral note");
+        assert_eq!(note_tx, id_parent);
+        assert!(spend_tx.is_some_and(|tx| tx != id_parent), "{spend_tx:?}");
+        let details: Vec<bool> =
+            sqlx::query_scalar("SELECT details FROM transactions WHERE account = ? ORDER BY id_tx")
+                .bind(account)
+                .fetch_all(&mut connection)
+                .await
+                .expect("details");
+        assert_eq!(details, vec![false, false], "both summaries are redone");
+        let used: bool = sqlx::query_scalar(
+            "SELECT seen_used FROM transparent_address_accounts WHERE id_taddress = ?",
+        )
+        .bind(id_taddress)
+        .fetch_one(&mut connection)
+        .await
+        .expect("used");
+        assert!(used);
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_refund_left_after_expiry_becomes_spendable() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let address = schedule_at(&mut connection, 0, NOW - 10).await;
+        let parent = transaction_paying(&address, 1_000);
+        own_parent(&mut connection, account, &parent, BIRTH + 150).await;
+        let mut client: Client = Box::new(FixedTxs {
+            stall_block: None,
+            items: vec![(BIRTH + 100, parent, 0)],
+            block_time: Some(12345),
+            fail_block: false,
+        });
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let spendable = crate::db::max_spendable(&mut connection, account)
+            .await
+            .expect("max");
+        assert_eq!(spendable, 1_000);
     }
 }

@@ -12,6 +12,8 @@ internal object NativeLibrary {
 
     private val library: Lazy<Unit> = lazy { loadNativeLibrary(LIBRARY_NAME) }
 
+    val isLoaded: Boolean get() = library.isInitialized()
+
     /** Blocks the caller while the binary loads, so a synchronous API can use it too. */
     fun ensureLoadedBlocking() {
         library.value

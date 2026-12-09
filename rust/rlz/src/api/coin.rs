@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -28,7 +28,7 @@ use crate::db::{
 };
 use crate::lwd::compact_tx_streamer_client::CompactTxStreamerClient;
 use crate::net::zebra::ZebraClient;
-use crate::net::{bounded, CONNECT_TIMEOUT};
+use crate::net::{bounded, CONNECT_TIMEOUT, TRANSPORT_2_UNSUPPORTED};
 use crate::Client;
 
 /// Pings make a connection that went dark fail within the keepalive window instead of waiting
@@ -190,7 +190,7 @@ pub struct Coin {
     pub url: String,
     pub server_type: u8,
     /// Transport: 0 = direct, 1 = Tor (arti), 3 = external proxy (uses `proxy`).
-    /// 2 = Nym mixnet, only with the `nym` feature; rejected when it is off.
+    /// 2 (formerly Nym) is rejected; nym support was removed.
     pub transport: u8,
     /// Optional external proxy URL: socks5://, socks5h://, http://, https://.
     /// Empty string means a direct connection.
@@ -321,7 +321,10 @@ impl Coin {
 
     pub(crate) fn get_pool(&self) -> Result<SqlitePool> {
         let pools = POOLS.lock().unwrap();
-        let entry = pools.get(&self.db_filepath).expect("Database not opened");
+        // Never panic here: the guard would poison `POOLS` for every wallet.
+        let entry = pools
+            .get(&self.db_filepath)
+            .ok_or_else(|| anyhow::anyhow!("Database not opened"))?;
         Ok(entry.pool.clone())
     }
 
@@ -350,9 +353,8 @@ impl Coin {
 
     #[cfg_attr(feature = "flutter", frb(sync))]
     pub fn set_transport(self, transport: u8) -> Result<Coin> {
-        #[cfg(not(feature = "nym"))]
         if transport == 2 {
-            anyhow::bail!("nym feature disabled: transport 2 is unavailable");
+            anyhow::bail!(TRANSPORT_2_UNSUPPORTED);
         }
         Ok(Coin { transport, ..self })
     }
@@ -387,30 +389,14 @@ impl Coin {
     }
 
     fn server_target(&self, ping_interval: Duration) -> Result<ServerTarget> {
-        // Mixnet-native endpoint (nym:// URL, a nym-rpc service): bypasses the
-        // transport enum entirely — the mixnet IS the transport. Classified by
-        // scheme before parsing, so a malformed recipient errors out instead of
-        // reaching tonic, which would connect in the clear.
+        // Refused by scheme so a nym:// URL never reaches tonic, which would connect
+        // in the clear. The URL stays out of the error: it may carry credentials.
         if crate::net::is_nym_url(&self.url) {
-            #[cfg(feature = "nym")]
-            {
-                if self.server_type != 0 {
-                    anyhow::bail!("Nym service addresses only support lightwalletd (gRPC) servers");
-                }
-                let recipient = crate::net::nym_service::parse_nym_url(&self.url)
-                    .ok_or_else(|| anyhow::anyhow!("invalid nym service address: {}", self.url))?;
-                return Ok(ServerTarget::Nym(recipient));
-            }
-            #[cfg(not(feature = "nym"))]
-            anyhow::bail!(
-                "nym feature disabled: refusing nym service address {}",
-                self.url
-            );
+            anyhow::bail!("refusing nym service address: nym support was removed");
         }
 
-        #[cfg(not(feature = "nym"))]
         if self.transport == 2 {
-            anyhow::bail!("nym feature disabled: transport 2 is unavailable");
+            anyhow::bail!(TRANSPORT_2_UNSUPPORTED);
         }
 
         match self.server_type {
@@ -430,18 +416,11 @@ impl Coin {
 
     async fn connect(&self, ping_interval: Duration) -> Result<Client> {
         match self.server_target(ping_interval)? {
-            #[cfg(feature = "nym")]
-            ServerTarget::Nym(recipient) => {
-                let channel = crate::net::nym_service::grpc_channel(recipient).await?;
-                Ok(Box::new(CompactTxStreamerClient::new(channel)) as Client)
-            }
             // lightwalletd (gRPC): transport chosen explicitly by the enum.
             ServerTarget::Lightwalletd(endpoint) => {
                 let connect = async {
                     Ok::<_, anyhow::Error>(match self.transport {
                         1 => connect_over_tor(endpoint, &self.url).await?,
-                        #[cfg(feature = "nym")]
-                        2 => connect_over_nym(&self.url).await?,
                         3 if !self.proxy.is_empty() => {
                             connect_over_proxy(endpoint, &self.url, &self.proxy).await?
                         }
@@ -459,8 +438,6 @@ impl Coin {
 
 /// What `connect` dials, resolved from the configuration alone.
 enum ServerTarget {
-    #[cfg(feature = "nym")]
-    Nym(nym_sdk::mixnet::Recipient),
     Lightwalletd(Endpoint),
     Zebra(ZebraClient),
 }
@@ -642,7 +619,7 @@ async fn try_open(
     Ok(pool)
 }
 
-async fn build_tor(directory: &str) -> anyhow::Result<TorClient<PreferredRuntime>> {
+async fn build_tor(directory: &str) -> anyhow::Result<Arc<TorClient<PreferredRuntime>>> {
     let config = TorClientConfigBuilder::from_directories(directory, directory).build()?;
     let tor_client = TorClient::create_bootstrapped(config).await?;
     Ok(tor_client)
@@ -666,7 +643,7 @@ async fn connect_over_tor(endpoint: Endpoint, url: &str) -> anyhow::Result<Chann
     let connector = service_fn(move |_dst| {
         let host = host.clone();
         async move {
-            let tor_client = get_tor_client().await.lock().await;
+            let tor_client = get_tor_client().await?;
 
             let stream = tor_client
                 .connect((host.as_str(), port))
@@ -677,41 +654,6 @@ async fn connect_over_tor(endpoint: Endpoint, url: &str) -> anyhow::Result<Chann
             Ok::<_, anyhow::Error>(compat_stream)
         }
     });
-
-    Ok(endpoint.connect_with_connector(connector).await?)
-}
-
-#[cfg(feature = "nym")]
-async fn connect_over_nym(url: &str) -> anyhow::Result<Channel> {
-    let uri = url.parse::<Uri>()?;
-
-    let host = uri
-        .host()
-        .ok_or_else(|| anyhow::anyhow!("no host"))?
-        .to_string();
-    let port = uri.port_u16().unwrap_or_else(|| {
-        if uri.scheme_str() == Some("https") {
-            443
-        } else {
-            80
-        }
-    });
-
-    let connector = service_fn(move |_dst| {
-        let host = host.clone();
-        async move {
-            // DNS + TCP both go through the mixnet; TLS (with SNI/cert
-            // checks against the hostname) runs on top via the endpoint.
-            let stream = crate::net::nym::nym_connect(&host, port).await?;
-            Ok::<_, anyhow::Error>(TokioIo::new(stream))
-        }
-    });
-
-    let mut endpoint = Endpoint::from_shared(url.to_string())?;
-    if url.starts_with("https") {
-        let tls = ClientTlsConfig::new().with_enabled_roots();
-        endpoint = endpoint.tls_config(tls)?;
-    }
 
     Ok(endpoint.connect_with_connector(connector).await?)
 }
@@ -924,21 +866,16 @@ pub async fn init_datadir(directory: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn get_tor_client() -> &'static Mutex<TorClient<PreferredRuntime>> {
+pub async fn get_tor_client() -> anyhow::Result<Arc<TorClient<PreferredRuntime>>> {
     let data_dir = {
         let data_dir = DATADIR.get().expect("Data dir should have been set");
         data_dir.clone()
     };
-    let tor = TOR
-        .get_or_init(|| async {
-            let tor_client = build_tor(&data_dir).await.unwrap();
-            Mutex::new(tor_client)
-        })
-        .await;
-    tor
+    let tor = TOR.get_or_try_init(|| build_tor(&data_dir)).await?;
+    Ok(tor.clone())
 }
 
-pub static TOR: OnceCell<Mutex<TorClient<PreferredRuntime>>> = OnceCell::const_new();
+pub static TOR: OnceCell<Arc<TorClient<PreferredRuntime>>> = OnceCell::const_new();
 pub static DATADIR: OnceLock<String> = OnceLock::new();
 static POOLS: LazyLock<std::sync::Mutex<HashMap<String, OpenPool>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
@@ -947,6 +884,21 @@ pub fn close_pool(db_filepath: &str) {
     let mut pools = POOLS.lock().unwrap();
     pools.remove(db_filepath);
     // Dropping the SqlitePool closes all connections, releasing file handles
+}
+
+/// Closes the pool of `db_filepath` so its files can be deleted; false when connections were still in
+/// use after `timeout`. The entry stays: a late call finds a closed pool and fails, and the next open
+/// replaces it.
+pub async fn release_pool(db_filepath: &str, timeout: Duration) -> bool {
+    let Some(pool) = POOLS
+        .lock()
+        .unwrap()
+        .get(db_filepath)
+        .map(|entry| entry.pool.clone())
+    else {
+        return true;
+    };
+    tokio::time::timeout(timeout, pool.close()).await.is_ok()
 }
 
 #[cfg(test)]
@@ -961,7 +913,6 @@ mod tests {
 
     /// TEST-NET-3: unroutable, so a regressed guard fails with a connection
     /// error whose text lacks the sentinel instead of quietly passing.
-    #[cfg(not(feature = "nym"))]
     const UNROUTABLE: &str = "https://203.0.113.1:9067";
 
     /// Reads one HTTP/2 frame header + payload, returning the frame type. `None` once the
@@ -1076,25 +1027,42 @@ mod tests {
         assert!(coin_on(0, "nym://not-a-recipient").check_server().is_err());
     }
 
+    #[test]
+    fn check_server_well_formed_nym_url_is_rejected_on_direct_and_tor() {
+        const ADDR: &str = "BbTPrU1gNTsPiieXdC58xkp5QFSHhUUM98BP1Rm2adf9.GKiGLNQB116YszFwbuweeL2GsrfpHpuUzq6JuqFQ8EEE@ZXSDhRTKU5HgMpH8ma78FftvLiKyZ6jWL1e2U7GD7gQ";
+        for transport in [0, 1] {
+            let err = coin_with(UNROUTABLE, 0)
+                .set_lwd(0, format!("nym://{ADDR}"))
+                .and_then(|coin| coin.set_transport(transport))
+                .expect("set_lwd and set_transport accept these values")
+                .check_server()
+                .expect_err("a nym:// URL must be rejected")
+                .to_string();
+            assert!(
+                err.contains("refusing nym service address"),
+                "transport {transport}: {err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn client_refuses_malformed_nym_url_instead_of_handing_it_to_tonic() {
         for url in [
-            "nym://not-a-recipient",
-            "NYM://not-a-recipient",
-            "NyM://not-a-recipient",
+            "nym://not-a-recipient/path?api_key=SECRET",
+            "NYM://user:SECRET@not-a-recipient",
+            "NyM://not-a-recipient/SECRET",
         ] {
             let err = coin_with(url, 0)
                 .client()
                 .await
                 .err()
-                .expect("a malformed nym address must be rejected")
-                .to_string();
+                .expect("a malformed nym address must be rejected");
+            let err = format!("{err:#}");
             assert!(err.contains("nym"), "{url}: {err}");
-            assert!(err.contains("not-a-recipient"), "{url}: {err}");
+            assert!(!err.contains("SECRET"), "{url}: {err}");
         }
     }
 
-    #[cfg(not(feature = "nym"))]
     #[tokio::test]
     async fn client_rejects_transport_2_when_nym_is_off() {
         let err = coin_with(UNROUTABLE, 2)
@@ -1107,7 +1075,6 @@ mod tests {
         assert!(err.contains("transport 2"), "{err}");
     }
 
-    #[cfg(not(feature = "nym"))]
     #[test]
     fn set_transport_rejects_2_when_nym_is_off() {
         let err = coin_with(UNROUTABLE, 0)
@@ -1316,6 +1283,62 @@ mod tests {
 
         assert!(first.is_some());
         assert_ne!(first, pool_id(&path));
+    }
+
+    #[tokio::test]
+    async fn get_pool_without_entry_returns_an_error() {
+        let path = unique_db_path("no-entry");
+        let coin = open_with_key(&path, 1).await.expect("open");
+
+        close_pool(&path);
+
+        assert!(coin.get_pool().is_err());
+    }
+
+    #[tokio::test]
+    async fn release_pool_unknown_path_reports_released() {
+        let path = unique_db_path("never-opened");
+
+        assert!(release_pool(&path, Duration::from_secs(1)).await);
+    }
+
+    #[tokio::test]
+    async fn release_pool_open_database_closes_in_place_and_late_calls_fail_without_panic() {
+        let path = unique_db_path("release");
+        let coin = open_with_key(&path, 1).await.expect("open");
+        let first = pool_id(&path);
+
+        assert!(release_pool(&path, Duration::from_secs(5)).await);
+
+        assert_eq!(
+            first,
+            pool_id(&path),
+            "the entry stays, so late calls find a closed pool"
+        );
+        assert!(coin.get_connection().await.is_err());
+        let reopened = open_with_key(&path, 1).await.expect("reopen");
+        assert_ne!(first, pool_id(&path));
+        reopened
+            .get_connection()
+            .await
+            .expect("the new pool serves the file");
+    }
+
+    #[tokio::test]
+    async fn release_pool_connection_in_use_reports_not_released_after_the_timeout() {
+        let path = unique_db_path("release-busy");
+        let coin = open_with_key(&path, 1).await.expect("open");
+        let held = coin.get_connection().await.expect("acquire");
+
+        assert!(!release_pool(&path, Duration::from_millis(100)).await);
+        assert!(!release_pool(&path, Duration::ZERO).await);
+
+        drop(held);
+        let reopened = open_with_key(&path, 1).await.expect("reopen");
+        reopened
+            .get_connection()
+            .await
+            .expect("the new pool serves the file");
     }
 
     #[tokio::test]

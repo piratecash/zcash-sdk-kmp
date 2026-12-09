@@ -146,21 +146,22 @@ impl BudgetTracker {
 // Fee computation — matches `FeeManager::fee()` in fee.rs
 // ---------------------------------------------------------------------
 
-/// ZIP-317 fee for a state, assuming change is assigned to `change_pool`.
+/// ZIP-317 fee for a state, assuming change is assigned to `change_pool`, if any.
 ///
 /// `orchard_actions` overrides the ordinary global input/output maximum for
 /// ZSA bundles, whose spends and outputs must instead be paired per asset.
 fn compute_fee(
     n_inputs: &[u32; N_POOLS],
     n_outputs: &[u32; N_POOLS],
-    change_pool: u8,
+    change_pool: Option<u8>,
     f_unit: u64,
     migration: bool,
     orchard_actions: Option<u64>,
 ) -> u64 {
-    let cp = change_pool as usize;
     let mut n_outs = *n_outputs;
-    n_outs[cp] = n_outs[cp].saturating_add(1); // ZEC change output
+    if let Some(cp) = change_pool {
+        n_outs[cp as usize] = n_outs[cp as usize].saturating_add(1); // ZEC change output
+    }
 
     // Transparent: max(inputs, outputs), no padding
     let t = n_inputs[0].max(n_outs[0]) as u64;
@@ -199,7 +200,7 @@ fn compute_fee(
 /// Orchard logical actions for a ZSA bundle. Spends and outputs can only be
 /// paired when they carry the same asset, so the bundle costs the sum of
 /// `max(spends, outputs)` for each asset rather than one global maximum.
-fn zsa_orchard_actions(state: &State, ctx: &Context, change_pool: u8) -> Option<u64> {
+fn zsa_orchard_actions(state: &State, ctx: &Context, change_pool: Option<u8>) -> Option<u64> {
     if ctx.n_assets <= 1 {
         return None;
     }
@@ -207,7 +208,7 @@ fn zsa_orchard_actions(state: &State, ctx: &Context, change_pool: u8) -> Option<
     let actions = (0..ctx.n_assets as usize)
         .map(|asset| {
             let mut outputs = ctx.orchard_asset_outputs[asset];
-            if asset == 0 && change_pool == 2 {
+            if asset == 0 && change_pool == Some(2) {
                 outputs = outputs.saturating_add(1);
             } else if asset > 0 && state.asset_sums[asset] > ctx.asset_output_amounts[asset] {
                 outputs = outputs.saturating_add(1);
@@ -266,14 +267,29 @@ fn is_feasible(state: &State, ctx: &Context, fee: u64) -> bool {
 }
 
 fn fee_for_change_pool(state: &State, ctx: &Context, change_pool: u8) -> u64 {
-    compute_fee(
-        &state.n_inputs,
-        &ctx.n_outputs,
-        change_pool,
-        ctx.f_unit,
-        ctx.migration,
-        zsa_orchard_actions(state, ctx, change_pool),
-    )
+    let fee = |change_pool| {
+        compute_fee(
+            &state.n_inputs,
+            &ctx.n_outputs,
+            change_pool,
+            ctx.f_unit,
+            ctx.migration,
+            zsa_orchard_actions(state, ctx, change_pool),
+        )
+    };
+    // The planner builds no change output for a zero change.
+    let without_change = fee(None);
+    let surplus = state.asset_sums[0].saturating_sub(ctx.asset_output_amounts[0]);
+    let zero_change = if ctx.recipient_pays_fee {
+        surplus == 0
+    } else {
+        surplus == without_change
+    };
+    if zero_change {
+        without_change
+    } else {
+        fee(Some(change_pool))
+    }
 }
 
 fn is_better_solution(cost: u64, fee: u64, best_cost: u64, best_fee: u64) -> bool {
@@ -1045,6 +1061,43 @@ mod tests {
         assert_eq!((plain.inputs.len(), plain.fee), (1, 10_000));
     }
 
+    // The builder adds no change output for a zero change, so the fee must not price one.
+    #[test]
+    fn select_notes_zero_change_in_a_shielded_change_pool_prices_no_change_output() {
+        let notes = [100_000, 5_000].map(|amount| Note {
+            pool: 0,
+            amount,
+            pool_index: 0,
+            asset_index: 0,
+        });
+        let output = |amount| {
+            [Output {
+                pool: 0,
+                amount,
+                asset_index: 0,
+            }]
+        };
+        // (requested, recipient pays fee)
+        for (requested, recipient_pays_fee) in [(105_000, true), (95_000, false)] {
+            let selection = select_notes(
+                &notes,
+                &output(requested),
+                5_000,
+                false,
+                recipient_pays_fee,
+                requested,
+                ALL_POOLS & !1,
+            )
+            .expect("both notes cover it");
+
+            assert_eq!(
+                (selection.inputs.len(), selection.fee),
+                (2, 10_000),
+                "{recipient_pays_fee}"
+            );
+        }
+    }
+
     #[test]
     fn test_select_notes_recipient_pays_fee_too_high() {
         let notes = vec![
@@ -1126,7 +1179,7 @@ mod tests {
         // Total logical = max(2+3,2) = 5, fee = 25000
         let n_inputs: [u32; 4] = [0, 2, 1, 0];
         let n_outputs: [u32; 4] = [0, 1, 2, 0];
-        let fee = compute_fee(&n_inputs, &n_outputs, 2, 5_000, false, None);
+        let fee = compute_fee(&n_inputs, &n_outputs, Some(2), 5_000, false, None);
         // With change in pool 2: n_outputs[2] becomes 3
         // Sapling: max(2,1,2) = 2
         // Orchard: max(1,3,2) = 3
@@ -1162,7 +1215,7 @@ mod tests {
             selected: vec![],
         };
 
-        assert_eq!(zsa_orchard_actions(&state, &ctx, 2), Some(4));
+        assert_eq!(zsa_orchard_actions(&state, &ctx, Some(2)), Some(4));
         assert_eq!(fee_for_change_pool(&state, &ctx, 2), 20_000);
     }
 

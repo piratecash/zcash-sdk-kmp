@@ -34,21 +34,7 @@ pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
     cancel_token: CancellationToken,
 ) -> Result<()> {
     'outer: loop {
-        let transparent_accounts = sqlx::query(
-            r#"SELECT a.id_account, a.name, ta.address FROM accounts a
-            JOIN transparent_address_accounts ta
-            ON a.id_account = ta.account"#,
-        )
-        .map(|row: SqliteRow| {
-            let account: u32 = row.get(0);
-            let name: String = row.get(1);
-            let address: String = row.get(2);
-            let address = TransparentAddress::decode(network, &address).unwrap();
-            (account, name, address)
-        })
-        .fetch_all(&mut *connection)
-        .await
-        .context("transparent_accounts")?;
+        let transparent_accounts = incoming_transparent_addresses(network, connection).await?;
 
         let sapling_accounts = sqlx::query(
             r#"SELECT account, name, xvk FROM accounts a JOIN sapling_accounts s
@@ -142,6 +128,28 @@ pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
         }
     }
     Ok(())
+}
+
+/// An ephemeral address receives only what the wallet's own ZIP 320 payment passes through it.
+async fn incoming_transparent_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+) -> Result<Vec<(u32, String, TransparentAddress)>> {
+    sqlx::query(
+        r#"SELECT a.id_account, a.name, ta.address FROM accounts a
+        JOIN transparent_address_accounts ta
+        ON a.id_account = ta.account AND ta.scope < 2"#,
+    )
+    .map(|row: SqliteRow| {
+        let account: u32 = row.get(0);
+        let name: String = row.get(1);
+        let address: String = row.get(2);
+        let address = TransparentAddress::decode(network, &address).unwrap();
+        (account, name, address)
+    })
+    .fetch_all(&mut *connection)
+    .await
+    .context("transparent_accounts")
 }
 
 fn memo_bytes_to_text(bytes: &[u8]) -> Option<String> {
@@ -320,4 +328,38 @@ pub async fn get_mempool_tx(
     tx_id.reverse();
     let (_, tx) = client.transaction(network, &tx_id).await?;
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account::tests::{restore, TEST_PHRASE};
+    use crate::db::tests::memory_db;
+
+    #[tokio::test]
+    async fn incoming_transparent_addresses_leaves_out_ephemeral_addresses() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let receive: Vec<String> = sqlx::query_scalar(
+            "SELECT address FROM transparent_address_accounts WHERE scope < 2 ORDER BY id_taddress",
+        )
+        .fetch_all(&mut connection)
+        .await
+        .expect("receive addresses");
+
+        let watched = incoming_transparent_addresses(&Network::Main, &mut connection)
+            .await
+            .expect("addresses");
+
+        let watched: Vec<String> = watched
+            .into_iter()
+            .map(|(id, _, address)| {
+                assert_eq!(id, account);
+                address.encode(&Network::Main)
+            })
+            .collect();
+        assert_eq!(watched, receive);
+    }
 }

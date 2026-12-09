@@ -6,12 +6,15 @@ import kotlinx.serialization.Serializable
  * One pool's unspent value in zatoshi, split by whether it can be spent yet.
  *
  * [changePending] is change coming back from own spends, [valuePending] is incoming payments.
+ * [transparentGroups], set on [Pool.TRANSPARENT] only, counts the groups of available funds that
+ * one transaction may not spend together; more than one once released TEX funds sit beside others.
  */
 public data class Balance(
     val available: Long = 0L,
     val changePending: Long = 0L,
     val valuePending: Long = 0L,
     val locked: Long = 0L,
+    val transparentGroups: Int = 0,
 ) {
     public val pending: Long get() = changePending + valuePending
 
@@ -113,6 +116,17 @@ public data class AccountInfo(
 /** The last block a running sync reported. */
 public data class SyncProgress(val height: Int, val time: Long)
 
+/**
+ * Limits of a sync's compact-block download over a direct lightwalletd connection: at most
+ * [maxStreams] block streams open at once, and about [bufferMegabytes] MiB of blocks held ahead of
+ * the scan (a target, not a hard cap: blocks that fill a gap at the head are still read). Values
+ * below 1 are treated as 1. Tor and Zebra servers always use one stream.
+ */
+public data class BlockDownload(
+    val maxStreams: Int = 16,
+    val bufferMegabytes: Int = 128,
+)
+
 /** One payment output. [pools] picks which pool receives it; `null` derives that from the address. */
 public data class Recipient(
     val address: String,
@@ -167,6 +181,10 @@ public data class Transaction(
     val isChange: Boolean,
     /** First output that is not ours; null until transaction details are fetched. */
     val recipient: String?,
+    /** Net zatoshi per pool this account touched here; the values sum to [value]. */
+    public val poolValues: Map<Pool, Long> = emptyMap(),
+    /** A kept send proven never mined: nothing left the wallet. */
+    val failed: Boolean = false,
 )
 
 /** What [ZcashWallet.plan] reports before a transaction is signed or broadcast. */
@@ -177,6 +195,8 @@ public data class TransactionPlan(
     val fee: Long,
     val canSign: Boolean,
     val canBroadcast: Boolean,
+    /** 2 for a payment to a TEX address from a shielded pool: it goes through an ephemeral address. */
+    val steps: Int = 1,
 )
 
 /**
@@ -316,6 +336,23 @@ public enum class ExternalSigningRefusal(internal val code: String) {
     IRONWOOD_ACTIONS("ironwood-actions"),
 }
 
+/** Why a payment to a TEX address cannot be made now; see [ZcashException.texRefusal]. */
+public enum class TexRefusal(internal val code: String) {
+    /** Still syncing the wallet's own transactions: try again when the sync finishes. */
+    EPHEMERAL_NOT_READY("ephemeral-not-ready"),
+
+    /** Too many payments to TEX addresses wait to be mined: try again once one is. */
+    TOO_MANY_PENDING("too-many-pending"),
+    SINGLE_RECIPIENT("single-recipient"),
+
+    /** A device cannot sign it: send from the transparent pool instead. */
+    SOFTWARE_SIGNING("software-signing"),
+    TRANSPARENT_KEY("transparent-key"),
+
+    /** Another payment took the package's ephemeral address: prepare the payment again. */
+    ADDRESS_TAKEN("address-taken"),
+}
+
 /**
  * The outcome of a finished sync. The native layer reports every failure — cancellation
  * included — through its error channel, so an absent error is the only success signal.
@@ -371,16 +408,44 @@ public enum class MigrationEvent {
 }
 
 /**
- * The node's verdict on a broadcast. [errorCode] `0` means the transaction was accepted and
- * [message] is its txid; anything else is a rejection and [message] is the node's reason.
+ * The node's verdict on a broadcast. [message] is the txid unless [status] is
+ * [BroadcastStatus.REJECTED]; then it is the node's reason and [errorCode] its code.
  */
 public data class BroadcastResult(
     val errorCode: Int,
     val message: String,
     /** The node refused it for good and its inputs are spendable again. */
     val inputsReleased: Boolean = false,
+    val status: BroadcastStatus = verdictStatus(errorCode),
 ) {
-    public val accepted: Boolean get() = errorCode == 0
+    /** The payment is on its way: accepted, or kept and resent by the wallet. */
+    public val accepted: Boolean get() = status != BroadcastStatus.REJECTED
+}
+
+public enum class BroadcastStatus {
+    ACCEPTED,
+
+    /** Not accepted yet, but kept: the wallet resends it until it is mined or proven never mined. */
+    QUEUED,
+    REJECTED,
+}
+
+internal fun verdictStatus(errorCode: Int): BroadcastStatus =
+    if (errorCode == 0) BroadcastStatus.ACCEPTED else BroadcastStatus.REJECTED
+
+/**
+ * Who a send pays and the total they receive as signed (after a recipient-paid fee). With it the
+ * wallet keeps the send and resends it until it is mined or proven never mined.
+ */
+public data class SendSummary(
+    val recipients: List<String>,
+    val amount: Long,
+) {
+    init {
+        require(recipients.isNotEmpty()) { "A send summary needs a recipient" }
+        require(recipients.none(String::isBlank)) { "Recipients must not be blank" }
+        require(amount >= 0) { "Amount must not be negative: $amount" }
+    }
 }
 
 /**
@@ -524,6 +589,11 @@ public data class ServerProbe(
     public val infoMs: Long,
     public val rangeMs: Long,
     public val rangeBlocksReceived: Int,
+    /**
+     * What `GetLatestBlock` answered on the same connection. A lagging backend behind a balancer
+     * can report it far below [blockHeight].
+     */
+    public val latestHeight: Int,
 )
 
 @Serializable
@@ -537,6 +607,7 @@ internal data class ServerProbeDto(
     val infoMs: Long,
     val rangeMs: Long,
     val rangeBlocksReceived: Int,
+    val latestHeight: Int,
 ) {
     fun toServerProbe(): ServerProbe = ServerProbe(
         chainName = chainName,
@@ -548,6 +619,7 @@ internal data class ServerProbeDto(
         infoMs = infoMs,
         rangeMs = rangeMs,
         rangeBlocksReceived = rangeBlocksReceived,
+        latestHeight = latestHeight,
     )
 }
 

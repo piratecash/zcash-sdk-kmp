@@ -62,6 +62,7 @@ impl ScopeExt for u8 {
         match self {
             0 => TransparentKeyScope::EXTERNAL,
             1 => TransparentKeyScope::INTERNAL,
+            2 => TransparentKeyScope::EPHEMERAL,
             _ => unreachable!(),
         }
     }

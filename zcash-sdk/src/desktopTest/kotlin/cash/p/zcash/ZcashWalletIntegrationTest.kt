@@ -8,7 +8,9 @@ import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.absolutePathString
 import kotlin.test.Test
@@ -16,14 +18,17 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
 /** Published BIP-39 test vector (all-zero entropy) — never holds funds. */
@@ -46,9 +51,10 @@ private val JSONRPC_ID = Regex(""""id"\s*:\s*("[^"]*"|[0-9]+)""")
 
 /**
  * A Zebra stand-in on loopback that answers the JSON-RPC calls a discovery walk makes and records
- * how many address probes were ever on the wire at once.
+ * how many address probes were ever on the wire at once, and which methods it was asked.
  */
 private class LoopbackZebra : AutoCloseable {
+    private val asked = ConcurrentLinkedQueue<String>()
     private val inFlight = AtomicInteger()
     private val peakSeen = AtomicInteger()
     private val executor = Executors.newCachedThreadPool()
@@ -63,6 +69,8 @@ private class LoopbackZebra : AutoCloseable {
 
     val peak: Int get() = peakSeen.get()
 
+    val methods: List<String> get() = asked.toList()
+
     override fun close() {
         server.stop(0)
         executor.shutdownNow()
@@ -72,6 +80,7 @@ private class LoopbackZebra : AutoCloseable {
         val body = requestBody.use { it.readBytes() }.decodeToString()
         val method = JSONRPC_METHOD.find(body)?.groupValues?.get(1).orEmpty()
         val id = JSONRPC_ID.find(body)?.groupValues?.get(1) ?: "\"1\""
+        asked += method
         val payload = when (method) {
             "getblockcount" -> """{"result":$LOOPBACK_TIP,"error":null,"id":$id}"""
             "getaddresstxids" -> {
@@ -99,6 +108,9 @@ private class LoopbackZebra : AutoCloseable {
 private const val FOREIGN_TRANSACTION_HEX =
     "0600008098b684d85b16a537000000000000000001010101010101010101010101010101" +
         "01010101010101010101010101010101010000000000ffffffff0000000000"
+
+/** The mainnet TEX address of the P2PKH hash `04` × 20; nobody holds its key. */
+private const val TEX_ADDRESS = "tex1qszqgpqyqszqgpqyqszqgpqyqszqgpqyqjdl25"
 
 private fun String.hexToBytes(): ByteArray =
     chunked(2).map { it.toInt(16).toByte() }.toByteArray()
@@ -361,6 +373,61 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun nextUnusedTransparentAddress_withAFloor_returnsTheIndexPastIt() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        val answer = assertNotNull(wallet.nextUnusedTransparentAddress(id, emptyList(), minIndexExclusive = 5))
+
+        assertEquals(6, wallet.transparentAddressIndex(id, answer.address))
+    }
+
+    @Test
+    fun nextUnusedTransparentAddress_negativeFloor_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> {
+            wallet.nextUnusedTransparentAddress(id, emptyList(), minIndexExclusive = -1)
+        }
+    }
+
+    @Test
+    fun nextUnusedTransparentAddress_floorAtTheLastIndex_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> {
+            wallet.nextUnusedTransparentAddress(id, emptyList(), minIndexExclusive = Int.MAX_VALUE)
+        }
+    }
+
+    @Test
+    fun reserveTransparentAddressesThrough_freshAccount_storesOnlyTheMissingRows() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        assertEquals(0, wallet.highestStoredTransparentAddressIndex(id))
+
+        assertEquals(3, wallet.reserveTransparentAddressesThrough(id, 3))
+        assertEquals(0, wallet.reserveTransparentAddressesThrough(id, 3))
+
+        assertEquals(3, wallet.highestStoredTransparentAddressIndex(id))
+        assertNull(wallet.highestUsedTransparentAddressIndex(id))
+    }
+
+    @Test
+    fun reserveTransparentAddressesThrough_negativeIndex_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> { wallet.reserveTransparentAddressesThrough(id, -1) }
+    }
+
+    @Test
+    fun discoverTransparentAddressRange_emptyOrNegativeRange_isRejectedBeforeTheNativeCall() =
+        withWallet { wallet ->
+            val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+            assertFailsWith<IllegalArgumentException> { wallet.discoverTransparentAddressRange(id, 5, 5) }
+            assertFailsWith<IllegalArgumentException> { wallet.discoverTransparentAddressRange(id, -1, 5) }
+        }
+
+    @Test
     fun transparentCoverage_onAFreshAccount_reportsUncertified() = withWallet { wallet ->
         val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
 
@@ -457,6 +524,52 @@ class ZcashWalletIntegrationTest {
         val stats = ZcashSdk.databaseStats()
         assertTrue(stats.pools.any { it.path == path }, stats.pools.toString())
         assertTrue(stats.lastSeq >= 0L)
+    }
+
+    @Test
+    fun releaseDatabase_afterClose_letsTheDatabaseFilesBeDeleted() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        openWallet(path, dbKey = ByteArray(32) { 7 }).apply { accounts() }.close()
+
+        assertTrue(ZcashWallet.releaseDatabase(path, 10.seconds))
+
+        // Windows refuses to delete a file SQLite still holds; Unix would unlink it anyway.
+        listOf("", "-wal", "-shm", "-journal").forEach { suffix -> Files.deleteIfExists(Path.of(path + suffix)) }
+        assertFalse(Files.exists(Path.of(path)))
+    }
+
+    @Test
+    fun releaseDatabase_walletStillOpen_refusesAndTheWalletKeepsWorking() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        val wallet = openWallet(path)
+        try {
+            assertFalse(ZcashWallet.releaseDatabase(path, 10.seconds))
+            wallet.accounts()
+        } finally {
+            wallet.close()
+        }
+
+        assertTrue(ZcashWallet.releaseDatabase(path, 10.seconds))
+    }
+
+    @Test
+    fun releaseDatabase_inAFreshProcess_returnsTrueWithoutLoadingTheLibrary() {
+        val path = Path.of(System.getProperty("java.io.tmpdir"), "never-opened-wallet.db").toString()
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        // The child's output never enters the report: the JVM may echo inherited options, credentials included.
+        // A file, not a pipe: verbose inherited JVM logging would fill a pipe and block the child.
+        val output = Files.createTempFile("zcash-release-child", ".txt").toFile()
+        try {
+            val process = ProcessBuilder(
+                java, "-cp", System.getProperty("java.class.path"), "cash.p.zcash.ReleaseDatabaseInFreshProcessKt", path,
+            ).redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(output).start()
+
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the child JVM did not finish")
+            val result = output.readLines().lastOrNull()
+            assertTrue(result == "released=true loaded=false", "child exit code ${process.exitValue()}")
+        } finally {
+            output.delete()
+        }
     }
 
     @Test
@@ -1243,6 +1356,32 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
+    fun rememberSentAddresses_unifiedAddress_succeeds() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val address = assertNotNull(wallet.addresses(account).unified)
+
+        wallet.rememberSentAddresses(account, FOREIGN_TRANSACTION_HEX.hexToBytes(), listOf(address))
+    }
+
+    @Test
+    fun rememberSentAddresses_blankAddress_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> {
+            wallet.rememberSentAddresses(account, FOREIGN_TRANSACTION_HEX.hexToBytes(), listOf(" "))
+        }
+    }
+
+    @Test
+    fun rememberSentAddresses_invalidAddress_fails() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<ZcashException> {
+            wallet.rememberSentAddresses(account, FOREIGN_TRANSACTION_HEX.hexToBytes(), listOf("not-an-address"))
+        }
+    }
+
+    @Test
     fun reserveForBroadcast_foreignTransactionByDefault_isRejected() = withWallet { wallet ->
         val account =
             wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
@@ -1300,6 +1439,53 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
+    fun broadcast_packageEmptyOrWithoutHeight_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val empty = PreparedTransaction(ByteArray(0))
+        val fixture = PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes())
+
+        assertFailsWith<IllegalArgumentException> { wallet.broadcast(0, empty, BIRTH_HEIGHT) }
+        assertFailsWith<IllegalArgumentException> { wallet.broadcast(0, fixture, 0) }
+        assertFailsWith<IllegalArgumentException> { wallet.reserveForBroadcast(0, empty) }
+    }
+
+    // An unlinked or mismatched entry would throw UnsatisfiedLinkError, which is not a ZcashException.
+    @Test
+    fun broadcast_unsignedPackageWithSummary_isRefusedByTheNativeSide() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val unsigned = PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes())
+        val summary = SendSummary(listOf(TEX_ADDRESS), 20_000)
+
+        assertFailsWith<ZcashException> { wallet.reserveForBroadcast(account, unsigned, summary) }
+        assertFailsWith<ZcashException> { wallet.broadcast(account, unsigned, BIRTH_HEIGHT, summary) }
+    }
+
+    @Test
+    fun transactionPlan_legacyPackage_isOneStep() = withWallet { wallet ->
+        val plan = wallet.plan(PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes()))
+
+        assertEquals(1, plan.steps)
+    }
+
+    @Test
+    fun prepare_texFromShieldedPoolsForADevice_isTheTypedTexRefusal() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account =
+                    wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+                val refusal = assertFailsWith<ZcashException> {
+                    wallet.prepare(
+                        account,
+                        listOf(Recipient(TEX_ADDRESS, 20_000)),
+                        PaymentOptions(hardwareSigning = true),
+                    )
+                }
+
+                assertEquals(TexRefusal.SOFTWARE_SIGNING, refusal.texRefusal)
+            }
+        }
+
+    @Test
     fun discoverTransparentAddresses_withAnExplicitConcurrency_probesThatManyAtOnce() {
         val zebra = LoopbackZebra()
         try {
@@ -1338,6 +1524,25 @@ class ZcashWalletIntegrationTest {
             zebra.close()
         }
     }
+
+    /** `z_gettreestate` is left unanswered, so the pass fails right after crossing into native. */
+    @Test
+    fun sync_explicitBlockDownload_reachesTheNativeSynchronize() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                val states =
+                    wallet.sync(listOf(account), blockDownload = BlockDownload(2, 8)).toList()
+
+                assertIs<SyncState.Failed>(states.last())
+                assertTrue("z_gettreestate" in zebra.methods, zebra.methods.toString())
+            }
+        }
 
     @Test
     fun setServer_fromAnUnreachableServerToLoopbackZebra_latestHeightSucceeds() =
@@ -1448,7 +1653,7 @@ class ZcashWalletIntegrationTest {
         val probe = parseServerProbe(
             """{"chainName":"main","saplingActivationHeight":419200,"consensusBranchId":"c8e71055",""" +
                 """"blockHeight":2800000,"estimatedHeight":2800001,"branchIdMatches":true,""" +
-                """"infoMs":30,"rangeMs":20,"rangeBlocksReceived":10}"""
+                """"infoMs":30,"rangeMs":20,"rangeBlocksReceived":10,"latestHeight":805800}"""
         )
 
         assertEquals(
@@ -1462,6 +1667,7 @@ class ZcashWalletIntegrationTest {
                 infoMs = 30,
                 rangeMs = 20,
                 rangeBlocksReceived = 10,
+                latestHeight = 805_800,
             ),
             probe,
         )

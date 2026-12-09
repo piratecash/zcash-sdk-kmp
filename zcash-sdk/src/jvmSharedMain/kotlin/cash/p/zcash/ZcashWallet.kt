@@ -2,6 +2,7 @@ package cash.p.zcash
 
 import co.touchlab.kermit.Logger
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -21,6 +22,8 @@ private const val DEFAULT_CHECKPOINT_AGE = 10_000
 private const val DEFAULT_GAP_LIMIT = 20
 private const val DEFAULT_DISCOVERY_CONCURRENCY = 8
 private const val PROGRESS_SAMPLE_MS = 250L
+/** Healthy servers differ by a few blocks; the app's selector already admits up to nine of lag. */
+private const val STALE_TIP_TOLERANCE = 10
 private const val MEMPOOL_POLL_MS = 500L
 private const val SPEND_AUTH_SIGNATURE_SIZE = 64
 private val logger = Logger.withTag("ZEC")
@@ -36,6 +39,7 @@ internal interface SyncBackend {
         actionsPerSync: Int,
         transparentLimit: Int,
         checkpointAge: Int,
+        blockDownload: BlockDownload,
     )
 
     suspend fun progress(): SyncProgress?
@@ -52,12 +56,13 @@ internal fun syncFlow(
     actionsPerSync: Int,
     transparentLimit: Int,
     checkpointAge: Int,
+    blockDownload: BlockDownload,
     mutex: Mutex,
     backend: SyncBackend,
 ): Flow<SyncState> = flow {
     emit(SyncState.Connecting)
     val target = try {
-        backend.latestHeight()
+        backend.latestHeight().also { target -> checkTargetNotStale(target, accountIds, backend) }
     } catch (error: CancellationException) {
         throw error
     } catch (error: Throwable) {
@@ -68,7 +73,15 @@ internal fun syncFlow(
     mutex.withLock {
         backend.onStart()
         val result = try {
-            runNativeSync(accountIds, target, actionsPerSync, transparentLimit, checkpointAge, backend)
+            runNativeSync(
+                accountIds,
+                target,
+                actionsPerSync,
+                transparentLimit,
+                checkpointAge,
+                blockDownload,
+                backend,
+            )
         } finally {
             backend.onFinish()
         }
@@ -76,6 +89,15 @@ internal fun syncFlow(
         logSyncTerminal(terminal, target, result.madeProgress)
     }
 }.distinctUntilChanged()
+
+/** A backend re-syncing from scratch answers a tip far below what this wallet has already scanned. */
+private suspend fun checkTargetNotStale(target: Int, accountIds: List<Int>, backend: SyncBackend) {
+    if (accountIds.isEmpty()) return
+    val synced = backend.syncedHeight(accountIds) ?: return
+    if (target + STALE_TIP_TOLERANCE < synced) {
+        throw ZcashException("Server network tip $target is behind the wallet's $synced")
+    }
+}
 
 private data class NativeSyncResult(
     val error: ZcashException?,
@@ -88,10 +110,18 @@ private suspend fun FlowCollector<SyncState>.runNativeSync(
     actionsPerSync: Int,
     transparentLimit: Int,
     checkpointAge: Int,
+    blockDownload: BlockDownload,
     backend: SyncBackend,
 ): NativeSyncResult = supervisorScope {
     val native = async {
-        backend.synchronize(accountIds, target, actionsPerSync, transparentLimit, checkpointAge)
+        backend.synchronize(
+            accountIds,
+            target,
+            actionsPerSync,
+            transparentLimit,
+            checkpointAge,
+            blockDownload,
+        )
     }
     var madeProgress = false
     while (native.isActive) {
@@ -200,6 +230,8 @@ public data class TransparentCoverage(
     val trim: Long,
 )
 
+private fun Int.indexOrNull(): Int? = takeIf { it >= 0 }
+
 private fun parseNextUnusedAddress(marshalled: String): NextUnusedAddress {
     val (address, certified, gap) = marshalled.split('\n')
     return NextUnusedAddress(address = address, certified = certified.toBoolean(), gap = gap.toInt())
@@ -219,7 +251,7 @@ private fun parseTransparentCoverage(marshalled: String): TransparentCoverage {
  *
  * Opening the same path twice shares a single native connection pool, so a second wallet on
  * the same file is not a second wallet — keep one instance per path. [close] releases this
- * object; the pool itself lives until the process ends.
+ * object; the pool stays open for the next open until [releaseDatabase].
  */
 public class ZcashWallet private constructor(
     private val handle: Long,
@@ -248,6 +280,7 @@ public class ZcashWallet private constructor(
             actionsPerSync: Int,
             transparentLimit: Int,
             checkpointAge: Int,
+            blockDownload: BlockDownload,
         ) {
             withNative {
                 ZcashJni.synchronize(
@@ -258,6 +291,8 @@ public class ZcashWallet private constructor(
                     transparentLimit,
                     checkpointAge,
                     false,
+                    blockDownload.maxStreams,
+                    blockDownload.bufferMegabytes,
                 )
             }
         }
@@ -347,8 +382,8 @@ public class ZcashWallet private constructor(
         withNative { ZcashJni.nextTransparentAddress(handle, id) }
 
     /**
-     * The lowest receive-scope address of [id] the SDK has no history for and that is not in
-     * [excluded], or `null` when the account has no transparent key.
+     * The lowest receive-scope address of [id] above [minIndexExclusive] the SDK has no history for
+     * and that is not in [excluded], or `null` when the account has no transparent key.
      *
      * [excluded] is a caller contract: an address handed out and not yet paid to has no history,
      * so only the caller's list keeps it out of the answer. The address [addresses] reports stays
@@ -357,11 +392,38 @@ public class ZcashWallet private constructor(
     public suspend fun nextUnusedTransparentAddress(
         id: Int,
         excluded: List<String>,
-    ): NextUnusedAddress? =
-        withNative {
-            ZcashJni.nextUnusedTransparentAddress(handle, id, excluded.joinToString("\n"))
-                ?.let(::parseNextUnusedAddress)
+        minIndexExclusive: Int? = null,
+    ): NextUnusedAddress? {
+        // The highest non-hardened index is Int.MAX_VALUE, so a floor there leaves nothing above it.
+        require(minIndexExclusive == null || minIndexExclusive in 0 until Int.MAX_VALUE) {
+            "Index floor must be in 0 until ${Int.MAX_VALUE}: $minIndexExclusive"
         }
+        return withNative {
+            ZcashJni.nextUnusedTransparentAddress(
+                handle,
+                id,
+                excluded.joinToString("\n"),
+                minIndexExclusive ?: -1,
+            )?.let(::parseNextUnusedAddress)
+        }
+    }
+
+    /** The highest receive-scope index stored for [id], used or not, or `null` when none is. */
+    public suspend fun highestStoredTransparentAddressIndex(id: Int): Int? =
+        withNative { ZcashJni.highestStoredTransparentAddressIndex(handle, id).indexOrNull() }
+
+    /** The highest receive-scope index of [id] with history in the local database, or `null` if none has. */
+    public suspend fun highestUsedTransparentAddressIndex(id: Int): Int? =
+        withNative { ZcashJni.highestUsedTransparentAddressIndex(handle, id).indexOrNull() }
+
+    /**
+     * Stores every receive-scope address of [id] above the highest stored index through [index], in
+     * one transaction, so sync polls them. Returns how many were created; 0 when they exist already.
+     */
+    public suspend fun reserveTransparentAddressesThrough(id: Int, index: Int): Int {
+        require(index >= 0) { "Index must not be negative: $index" }
+        return withNative { ZcashJni.reserveTransparentAddressesThrough(handle, id, index) }
+    }
 
     /** How far [id]'s transparent address space has been swept. Allocates nothing. */
     public suspend fun transparentCoverage(id: Int): TransparentCoverage =
@@ -383,7 +445,7 @@ public class ZcashWallet private constructor(
      */
     public suspend fun transparentAddressIndex(id: Int, address: String): Int? {
         require(address.isNotBlank()) { "Address must not be blank" }
-        return withNative { ZcashJni.transparentAddressIndex(handle, id, address).takeIf { it >= 0 } }
+        return withNative { ZcashJni.transparentAddressIndex(handle, id, address).indexOrNull() }
     }
 
     /**
@@ -403,6 +465,27 @@ public class ZcashWallet private constructor(
         val endHeight = latestHeight()
         return withNative {
             ZcashJni.discoverTransparentAddresses(handle, id, endHeight, gapLimit, concurrency)
+        }
+    }
+
+    /**
+     * Probes every index in `[fromIndex, toIndex)` of both of [id]'s transparent scopes, with no gap
+     * limit, and stores those the server knows a transaction for, as [discoverTransparentAddresses]
+     * does. Returns how many stored addresses in that range have history — read back after the
+     * walk, so retrying a range that failed half-way reports its full count.
+     */
+    public suspend fun discoverTransparentAddressRange(
+        id: Int,
+        fromIndex: Int,
+        toIndex: Int,
+        concurrency: Int = DEFAULT_DISCOVERY_CONCURRENCY,
+    ): Int {
+        require(fromIndex in 0 until toIndex) {
+            "Range [$fromIndex, $toIndex) must be non-empty and non-negative"
+        }
+        val endHeight = latestHeight()
+        return withNative {
+            ZcashJni.discoverTransparentAddressRange(handle, id, endHeight, fromIndex, toIndex, concurrency)
         }
     }
 
@@ -493,7 +576,10 @@ public class ZcashWallet private constructor(
         )
     }
 
-    /** The final wire-format transaction bytes, ready for [broadcast]. */
+    /**
+     * The final wire-format transaction bytes, ready for [broadcast]. A payment to a TEX address
+     * from a shielded pool is two transactions and is refused here: broadcast its package instead.
+     */
     public suspend fun extract(transaction: PreparedTransaction): ByteArray =
         withNative { ZcashJni.extractTransaction(transaction.bytes) }
 
@@ -584,7 +670,8 @@ public class ZcashWallet private constructor(
     }
 
     /**
-     * Reserves wallet-owned inputs before a caller starts network I/O. Idempotent for the same tx.
+     * Reserves wallet-owned inputs before a caller broadcasts, reading the chain tip only when the
+     * tx spends this account's inputs. Idempotent for the same tx.
      * Pass `requireOwnInputs = false` for a transaction of unknown origin: it then reserves nothing
      * instead of being refused for spending no input of this account.
      */
@@ -594,6 +681,56 @@ public class ZcashWallet private constructor(
         requireOwnInputs: Boolean = true,
     ): Unit = withNative {
         ZcashJni.reserveForBroadcast(handle, account, rawTransaction, requireOwnInputs)
+    }
+
+    /**
+     * Remembers the [addresses] [rawTransaction] pays, so history shows them instead of the single
+     * receiver the chain reveals. Only a send from this device can know them: a restored wallet cannot.
+     */
+    public suspend fun rememberSentAddresses(
+        account: Int,
+        rawTransaction: ByteArray,
+        addresses: List<String>,
+    ): Unit {
+        require(addresses.none(String::isBlank)) { "Sent addresses must not be blank" }
+        withNative { ZcashJni.rememberSentAddresses(handle, account, rawTransaction, encodeAddresses(addresses)) }
+    }
+
+    /**
+     * Reserves [signedPackage]'s inputs and returns its txid. With a [summary] the reservation makes
+     * no network call, and the wallet keeps the send and resends it until it is mined or proven never
+     * mined. Reserving the same package again changes nothing. A payment to a TEX address is two
+     * transactions, both always kept; its txid is the second one's.
+     */
+    public suspend fun reserveForBroadcast(
+        account: Int,
+        signedPackage: PreparedTransaction,
+        summary: SendSummary? = null,
+    ): String {
+        requireSignedPackage(signedPackage)
+        return withNative {
+            ZcashJni.reservePackageForBroadcast(handle, account, signedPackage.bytes, encodeSendSummary(summary))
+        }
+    }
+
+    /**
+     * Reserves [signedPackage] as the package [reserveForBroadcast] does and broadcasts it, both
+     * transactions of a payment to a TEX address. A kept send the node has not accepted yet is
+     * [BroadcastStatus.QUEUED], which is sent, not failed, unless the node refused it for good.
+     */
+    public suspend fun broadcast(
+        account: Int,
+        signedPackage: PreparedTransaction,
+        height: Int,
+        summary: SendSummary? = null,
+    ): BroadcastResult {
+        requireSignedPackage(signedPackage)
+        require(height > 0) { "Height must be positive: $height" }
+        return withNative {
+            parseBroadcastResult(
+                ZcashJni.broadcastPackage(handle, account, height, signedPackage.bytes, encodeSendSummary(summary)),
+            )
+        }
     }
 
     /** Hands [rawTransaction] to the node and reports its verdict without interpreting it. */
@@ -609,8 +746,8 @@ public class ZcashWallet private constructor(
     }
 
     /**
-     * The full send path: prepare, plan (for its height), sign, extract, broadcast. Returns
-     * the txid.
+     * The full send path: prepare, plan (for its height), sign, broadcast. Returns the txid, also
+     * when the send is queued: the wallet then resends it until it is mined or proven never mined.
      *
      * [spendingKey] must cover every pool [account] holds a viewing key for: a key from
      * another seed or account index, and a partial key missing one of the account's pools,
@@ -623,11 +760,12 @@ public class ZcashWallet private constructor(
         spendingKey: ByteArray,
         options: PaymentOptions = PaymentOptions(),
     ): String {
-        val prepared = prepare(account, recipients, options)
-        val height = plan(prepared).height
+        // The caller may change its list while signing suspends: prepare and the summary read one copy.
+        val payees = recipients.toList()
+        val prepared = prepare(account, payees, options)
+        val plan = plan(prepared)
         val signed = sign(account, prepared, spendingKey)
-        val raw = extract(signed)
-        val result = broadcast(account, raw, height)
+        val result = broadcast(account, signed, plan.height, signedSummary(payees, plan, options))
         if (!result.accepted) {
             throw ZcashException("Broadcast rejected (${result.errorCode}): ${result.message}")
         }
@@ -661,11 +799,13 @@ public class ZcashWallet private constructor(
         actionsPerSync: Int = DEFAULT_ACTIONS_PER_SYNC,
         transparentLimit: Int = DEFAULT_TRANSPARENT_LIMIT,
         checkpointAge: Int = DEFAULT_CHECKPOINT_AGE,
+        blockDownload: BlockDownload = BlockDownload(),
     ): Flow<SyncState> = syncFlow(
         accountIds = accountIds,
         actionsPerSync = actionsPerSync,
         transparentLimit = transparentLimit,
         checkpointAge = checkpointAge,
+        blockDownload = blockDownload,
         mutex = ZcashSdk.syncMutex,
         backend = syncBackend,
     )
@@ -727,6 +867,10 @@ public class ZcashWallet private constructor(
         }
     }
 
+    private fun requireSignedPackage(signedPackage: PreparedTransaction) {
+        require(signedPackage.bytes.isNotEmpty()) { "Signed package must not be empty" }
+    }
+
     /** The height every synced account has reached, so [SyncState.Synced] reports the real tip. */
     private suspend fun syncedHeight(accountIds: List<Int>): Int? =
         accounts().filter { it.id in accountIds }.minOfOrNull { it.height }
@@ -767,5 +911,39 @@ public class ZcashWallet private constructor(
             }
             ZcashWallet(handle, network)
         }
+
+        /**
+         * Releases the database at [dbPath] so its files can be deleted. Call it after every wallet on
+         * that path is closed and its calls have returned. False while a wallet on the path is still
+         * open, or when connections were still in use after [timeout]: the files may then still be
+         * held. A non-positive [timeout] does not wait.
+         */
+        public suspend fun releaseDatabase(dbPath: String, timeout: Duration): Boolean {
+            // Nothing opened a wallet in this process, so no pool holds the files.
+            if (!NativeLibrary.isLoaded) return true
+            return withContext(Dispatchers.IO) {
+                mapNativeError {
+                    ZcashJni.releaseDatabase(dbPath, timeout.inWholeMilliseconds.coerceAtLeast(0))
+                }
+            }
+        }
     }
+}
+
+/**
+ * What [recipients] receive once signed: a recipient-paid fee comes off the requested total. A smart
+ * transparent send pays its first recipient whatever its inputs leave after the fee.
+ */
+internal fun signedSummary(
+    recipients: List<Recipient>,
+    plan: TransactionPlan,
+    options: PaymentOptions,
+): SendSummary {
+    if (options.smartTransparent) {
+        // Its inputs are transparent, whose amounts the plan always carries.
+        val inputs = plan.inputs.sumOf { checkNotNull(it.amount) }
+        return SendSummary(listOf(recipients.first().address), inputs - plan.fee)
+    }
+    val fee = if (options.recipientPaysFee) plan.fee else 0L
+    return SendSummary(recipients.map(Recipient::address), recipients.sumOf(Recipient::amount) - fee)
 }

@@ -76,10 +76,12 @@ use crate::{
         error::Error,
         external,
         fee::{cost_per_action, fee_rule},
+        keep_one_linkability_group,
         pool::{PoolMask, ALL_POOLS, NUM_POOLS},
         prepare::to_zec,
         signing_key::SigningKey,
-        solve, DecomposedRecipient, InputNote, ReceiverOption, Recipient, RecipientState, TxPlan,
+        solve, zip320, DecomposedRecipient, InputNote, ReceiverOption, Recipient, RecipientState,
+        TxPlan,
     },
     warp::hasher::{empty_roots, OrchardHasher, SaplingHasher},
     Client,
@@ -147,8 +149,9 @@ fn attach_orchard_asset_names<D: Domain>(
 
 pub fn is_tex(network: &Network, address: &str) -> Result<bool> {
     let zaddress = ZcashAddress::from_str(address)?;
-    let zaddress: zcash_keys::address::Address =
-        zaddress.convert_if_network(network.network_type()).unwrap();
+    let zaddress: zcash_keys::address::Address = zaddress
+        .convert_if_network(network.network_type())
+        .map_err(|error| anyhow!("{error}"))?;
 
     let is_tex = matches!(zaddress, zcash_keys::address::Address::Tex(_));
     Ok(is_tex)
@@ -305,7 +308,12 @@ pub(crate) fn drop_zec_dust(input_pools: &mut [Vec<InputNote>], cost_per_action:
 }
 
 fn is_zec_note(note: &InputNote) -> bool {
-    note.asset_base.is_empty() || note.asset_base.iter().all(|&byte| byte == 0)
+    is_zec(&note.asset_base)
+}
+
+/// An empty or all-zero asset base is ZEC.
+pub(crate) fn is_zec(asset_base: &[u8]) -> bool {
+    asset_base.iter().all(|&byte| byte == 0)
 }
 
 fn usable_pools(external_pczt_signing: bool) -> u8 {
@@ -321,11 +329,30 @@ async fn notes_in_source_pools(
     account: u32,
     src_pools: u8,
     confirmations: u32,
+    hardware: bool,
 ) -> Result<Vec<Vec<InputNote>>> {
     let mut input_pools = fetch_unspent_notes_by_pool(connection, account).await?;
     let max_height = crate::db::confirmed_height(&mut *connection, account, confirmations).await?;
     restrict_to_source_pools(&mut input_pools, src_pools, max_height);
+    // Hardware signers derive only receive and change keys.
+    if hardware {
+        input_pools[0].retain(|note| !note.ephemeral);
+    }
     Ok(input_pools)
+}
+
+/// The next block is the earliest a transaction can be mined in, so it decides the branch and the
+/// fee. A lagging server must not pull it below the height this account has already scanned.
+async fn target_height(
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+) -> Result<u32> {
+    let tip = client.latest_height().await?;
+    let scanned = crate::db::get_sync_height(connection, account)
+        .await?
+        .unwrap_or_default();
+    Ok(tip.max(scanned).saturating_add(1))
 }
 
 /// What sending every spendable ZEC note to `recipient` delivers. Reach it with
@@ -338,15 +365,17 @@ pub async fn max_sendable(
     recipient: &Recipient,
     options: &PaymentOptions,
 ) -> Result<MaxSendable> {
-    let target_height = client.latest_height().await?.saturating_add(1);
+    let target_height = target_height(connection, client, account).await?;
     let mut input_pools = notes_in_source_pools(
         connection,
         account,
         options.src_pools & usable_pools(options.external_pczt_signing),
         options.confirmations,
+        options.hardware_signing || options.external_pczt_signing,
     )
     .await?;
     drop_zec_dust(&mut input_pools, cost_per_action(network, target_height));
+    keep_one_linkability_group(&mut input_pools);
     let total: u64 = input_pools
         .iter()
         .flatten()
@@ -407,22 +436,89 @@ pub async fn plan_transaction(
     migration: bool,
     preselected: Option<&[u32]>,
     anchor_height: Option<u32>,
+    hardware_signing: bool,
+    external_pczt_signing: bool,
+) -> Result<PcztPackage> {
+    let target_height = target_height(connection, client, account).await?;
+    let usable_pools = usable_pools(external_pczt_signing);
+    let two_steps = zip320::plan_two_steps(
+        network,
+        connection,
+        account,
+        src_pools,
+        usable_pools,
+        recipients,
+        hardware_signing || external_pczt_signing,
+        target_height,
+    )
+    .await?;
+    let (recipients, change_pools) = match &two_steps {
+        Some(two_steps) => (
+            vec![two_steps.parent_recipient(recipient_pays_fee)],
+            two_steps.change_pools,
+        ),
+        None => (recipients.to_vec(), usable_pools),
+    };
+    let package = plan_one_transaction(
+        network,
+        connection,
+        client,
+        account,
+        src_pools,
+        &recipients,
+        recipient_pays_fee,
+        confirmations,
+        smart_transparent,
+        category,
+        issuance,
+        migration,
+        preselected,
+        anchor_height,
+        hardware_signing,
+        external_pczt_signing,
+        target_height,
+        change_pools,
+    )
+    .await?;
+    match two_steps {
+        Some(two_steps) => two_steps.attach(network, package),
+        None => Ok(package),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_one_transaction(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    src_pools: u8,
+    recipients: &[Recipient],
+    recipient_pays_fee: bool,
+    confirmations: Option<u32>,
+    smart_transparent: bool,
+    category: Option<u32>,
+    issuance: Option<&IssuanceInfo>,
+    migration: bool,
+    preselected: Option<&[u32]>,
+    anchor_height: Option<u32>,
     // Forces a v5 (ZIP-244) transaction, the only version an external hardware signer
     // (e.g. Trezor) currently understands, regardless of the account's own `hw` flag.
     hardware_signing: bool,
     // Plans for a signer that takes the PCZT field by field (e.g. Ledger): no Sapling, within
     // the device's limits, and - unlike `hardware_signing` - the branch's own tx version.
     external_pczt_signing: bool,
+    target_height: u32,
+    change_pools: u8,
 ) -> Result<PcztPackage> {
     let usable_pools = usable_pools(external_pczt_signing);
-    // The next block is the earliest this can be mined in, so it decides the branch and the fee.
-    let target_height = client.latest_height().await?.saturating_add(1);
     let cost = cost_per_action(network, target_height);
     let mut input_pools = notes_in_source_pools(
         connection,
         account,
         src_pools & usable_pools,
         confirmations.unwrap_or_default(),
+        hardware_signing || external_pczt_signing,
     )
     .await?;
 
@@ -532,6 +628,7 @@ pub async fn plan_transaction(
 
     let before_dust: [usize; NUM_POOLS] = std::array::from_fn(|p| input_pools[p].len());
     drop_zec_dust(&mut input_pools, cost);
+    keep_one_linkability_group(&mut input_pools);
     info!(
         "plan: after dust filter — t:{}→{}, s:{}→{}, o:{}→{}, iw:{}→{}",
         before_dust[0],
@@ -647,9 +744,15 @@ pub async fn plan_transaction(
         migration,
         recipient_pays_fee,
         recipients.first().map(|r| r.amount).unwrap_or(0),
-        usable_pools,
+        change_pools,
     )
     .ok_or(Error::NoFeasibleSelection)?;
+    let pays_tex = decomposed
+        .iter()
+        .any(|recipient| is_tex(network, &recipient.address).unwrap_or(false));
+    if pays_tex && selection.inputs.iter().any(|note| note.pool != 0) {
+        return Err(Error::PaysTexFromShielded.into());
+    }
 
     info!(
         "plan: select_notes succeeded — fee={}, change_pool={}, selected_inputs={}",
@@ -1190,26 +1293,7 @@ pub async fn plan_transaction(
     let updater = Updater::new(pczt);
     let updater = updater
         .update_transparent_with(|mut u| {
-            for (i, (pubkey, scope, dindex_t, taddress, uncompressed)) in
-                tsk_dindex.into_iter().enumerate()
-            {
-                u.update_input_with(i, |mut u| {
-                    let derivation_path = vec![scope, dindex_t];
-                    let path = Bip32Derivation::parse([0u8; 32], derivation_path).unwrap();
-                    u.set_bip32_derivation(pubkey.serialize(), path);
-                    u.set_proprietary("scope".to_string(), scope.to_le_bytes().to_vec());
-                    u.set_proprietary("dindex".to_string(), dindex_t.to_le_bytes().to_vec());
-                    u.set_proprietary("address".to_string(), taddress.into_bytes());
-                    u.set_proprietary("uncompressed".to_string(), vec![uncompressed as u8]);
-                    let pk_bytes = if uncompressed {
-                        pubkey.serialize_uncompressed().to_vec()
-                    } else {
-                        pubkey.serialize().to_vec()
-                    };
-                    u.set_hash160_preimage(pk_bytes);
-                    Ok(())
-                })?;
-            }
+            label_transparent_inputs(&mut u, tsk_dindex)?;
             label_transparent_outputs(u, transparent_output_addresses, transparent_change_label)
         })
         .unwrap();
@@ -1284,6 +1368,7 @@ pub async fn plan_transaction(
         price,
         category,
         is_issuance: issuance.is_some(),
+        follow_up: None,
     };
 
     Ok(pczt_package)
@@ -1349,7 +1434,7 @@ fn signing_key_orchard_fvk(key: &SigningKey) -> Option<Vec<u8>> {
 }
 
 /// [`signing_key_transparent`], failing with a message naming the missing pool.
-fn require_transparent_key(key: &SigningKey) -> Result<&AccountPrivKey> {
+pub(super) fn require_transparent_key(key: &SigningKey) -> Result<&AccountPrivKey> {
     signing_key_transparent(key).ok_or_else(|| anyhow!("spending key has no transparent component"))
 }
 
@@ -1432,7 +1517,7 @@ async fn verify_spending_key(
 pub async fn sign_transaction(
     connection: &mut SqliteConnection,
     account: u32,
-    _network: &crate::api::coin::Network,
+    network: &crate::api::coin::Network,
     pczt: &PcztPackage,
     usk_bytes: &[u8],
 ) -> Result<PcztPackage> {
@@ -1452,6 +1537,7 @@ pub async fn sign_transaction(
         price,
         category,
         is_issuance,
+        follow_up,
         ..
     } = pczt;
     let pczt = Pczt::parse(pczt)
@@ -1501,93 +1587,7 @@ pub async fn sign_transaction(
     info!("Updated");
 
     let mut signer = Signer::new(pczt.clone()).unwrap();
-    let tbundle = pczt.transparent();
-
-    let transparent_inputs_len = tbundle.inputs().len();
-    if n_spends[0] > transparent_inputs_len {
-        return Err(anyhow!(
-            "transparent spend count {} exceeds the bundle's {transparent_inputs_len} inputs",
-            n_spends[0]
-        ));
-    }
-    for index in 0..n_spends[0] {
-        info!("signing transparent {index}");
-        let inp = &tbundle.inputs()[index];
-        let scope = read_proprietary_u32(inp.proprietary(), "scope", "transparent", index)?;
-        if scope > 1 {
-            return Err(anyhow!(
-                "transparent input {index} has an unknown scope {scope}, expected 0 or 1"
-            ));
-        }
-        let dindex = read_proprietary_u32(inp.proprietary(), "dindex", "transparent", index)?;
-        if dindex >= (1 << 31) {
-            return Err(anyhow!(
-                "transparent input {index} has a hardened dindex {dindex}, cannot derive a non-hardened key"
-            ));
-        }
-        // Check if "uncompressed" flag exists in proprietary, default to false (compressed)
-        let uncompressed_flag = if let Some(val) = inp.proprietary().get("uncompressed") {
-            if !val.is_empty() {
-                val[0] != 0
-            } else {
-                info!(
-                    "Invalid uncompressed flag length: {}, defaulting to compressed",
-                    val.len()
-                );
-                false
-            }
-        } else {
-            info!("No 'uncompressed' proprietary field found, defaulting to compressed");
-            false
-        };
-        info!(
-            "Signing transparent input {}: scope={}, dindex={}, uncompressed={}",
-            index, scope, dindex, uncompressed_flag
-        );
-
-        // Get the signing key from the derivation path
-        let tsk = require_transparent_key(&key)?;
-        let sk = derive_transparent_sk(tsk, scope, dindex)?;
-        let sk: [u8; 32] = sk.try_into().map_err(|sk: Vec<u8>| {
-            anyhow!(
-                "transparent input {index} derived a {}-byte key, expected 32",
-                sk.len()
-            )
-        })?;
-        let sk = SecretKey::from_bytes(&sk).map_err(|_| Error::NoSigningKey)?;
-
-        // Derive pubkey from secret key to check
-        let derived_pubkey = secp256k1::PublicKey::from_secret_key(&sk);
-        let derived_compressed = derived_pubkey.serialize();
-        let derived_uncompressed = derived_pubkey.serialize_uncompressed();
-        let hash_compressed = zcash_transparent::util::hash160::hash(&derived_compressed);
-        let hash_uncompressed = zcash_transparent::util::hash160::hash(&derived_uncompressed);
-        info!(
-            "Derived pubkey (compressed): hash={}, len={}",
-            hex::encode(hash_compressed),
-            derived_compressed.len()
-        );
-        info!(
-            "Derived pubkey (uncompressed): hash={}, len={}",
-            hex::encode(hash_uncompressed),
-            65
-        );
-
-        // Get the sighash and sign manually
-        let sighash = signer.transparent_sighash(index).map_err(|e| {
-            anyhow!("failed to compute sighash for transparent input {index}: {e:?}")
-        })?;
-        let msg = secp256k1::Message::from_digest(sighash);
-        let sig = secp256k1::ecdsa::sign(msg, &sk);
-
-        // Append the signature - the pubkey will be retrieved from hash160_preimages
-        info!("Appending signature for input {}", index);
-        signer
-            .append_transparent_signature(index, sig)
-            .map_err(|e| {
-                anyhow!("failed to append signature for transparent input {index}: {e:?}")
-            })?;
-    }
+    sign_transparent_inputs(&mut signer, &pczt, n_spends[0], &key)?;
     for (index, (bundle_index, scope)) in sapling_scopes.iter().enumerate() {
         info!("signing sapling {index}");
         let esk = require_sapling_key(&key)?;
@@ -1634,10 +1634,19 @@ pub async fn sign_transaction(
         .map_err(|error| anyhow!("failed to finalize PCZT spends: {error:?}"))?;
     info!("Spend Finalized");
 
+    let pczt = pczt
+        .serialize()
+        .map_err(|error| anyhow!("failed to serialize signed PCZT: {error:?}"))?;
+    let follow_up = match follow_up {
+        Some(follow_up) => Some(zip320::FollowUp {
+            child: Some(zip320::sign_child(network, &pczt, follow_up, &key).await?),
+            ..follow_up.clone()
+        }),
+        None => None,
+    };
+
     Ok(PcztPackage {
-        pczt: pczt
-            .serialize()
-            .map_err(|error| anyhow!("failed to serialize signed PCZT: {error:?}"))?,
+        pczt,
         n_spends: *n_spends,
         sapling_indices: sapling_indices.clone(),
         orchard_indices: orchard_indices.clone(),
@@ -1647,7 +1656,104 @@ pub async fn sign_transaction(
         price: *price,
         category: *category,
         is_issuance: *is_issuance,
+        follow_up,
     })
+}
+
+/// Signs the first `count` transparent inputs with the keys their `scope`/`dindex` fields name.
+pub(super) fn sign_transparent_inputs(
+    signer: &mut Signer,
+    pczt: &Pczt,
+    count: usize,
+    key: &SigningKey,
+) -> Result<()> {
+    let tbundle = pczt.transparent();
+    let transparent_inputs_len = tbundle.inputs().len();
+    if count > transparent_inputs_len {
+        return Err(anyhow!(
+            "transparent spend count {} exceeds the bundle's {transparent_inputs_len} inputs",
+            count
+        ));
+    }
+    for index in 0..count {
+        info!("signing transparent {index}");
+        let inp = &tbundle.inputs()[index];
+        let scope = read_proprietary_u32(inp.proprietary(), "scope", "transparent", index)?;
+        if scope > 2 {
+            return Err(anyhow!(
+                "transparent input {index} has an unknown scope {scope}, expected 0, 1 or 2"
+            ));
+        }
+        let dindex = read_proprietary_u32(inp.proprietary(), "dindex", "transparent", index)?;
+        if dindex >= (1 << 31) {
+            return Err(anyhow!(
+                "transparent input {index} has a hardened dindex {dindex}, cannot derive a non-hardened key"
+            ));
+        }
+        // Check if "uncompressed" flag exists in proprietary, default to false (compressed)
+        let uncompressed_flag = if let Some(val) = inp.proprietary().get("uncompressed") {
+            if !val.is_empty() {
+                val[0] != 0
+            } else {
+                info!(
+                    "Invalid uncompressed flag length: {}, defaulting to compressed",
+                    val.len()
+                );
+                false
+            }
+        } else {
+            info!("No 'uncompressed' proprietary field found, defaulting to compressed");
+            false
+        };
+        info!(
+            "Signing transparent input {}: scope={}, dindex={}, uncompressed={}",
+            index, scope, dindex, uncompressed_flag
+        );
+
+        // Get the signing key from the derivation path
+        let tsk = require_transparent_key(key)?;
+        let sk = derive_transparent_sk(tsk, scope, dindex)?;
+        let sk: [u8; 32] = sk.try_into().map_err(|sk: Vec<u8>| {
+            anyhow!(
+                "transparent input {index} derived a {}-byte key, expected 32",
+                sk.len()
+            )
+        })?;
+        let sk = SecretKey::from_bytes(&sk).map_err(|_| Error::NoSigningKey)?;
+
+        // Derive pubkey from secret key to check
+        let derived_pubkey = secp256k1::PublicKey::from_secret_key(&sk);
+        let derived_compressed = derived_pubkey.serialize();
+        let derived_uncompressed = derived_pubkey.serialize_uncompressed();
+        let hash_compressed = zcash_transparent::util::hash160::hash(&derived_compressed);
+        let hash_uncompressed = zcash_transparent::util::hash160::hash(&derived_uncompressed);
+        info!(
+            "Derived pubkey (compressed): hash={}, len={}",
+            hex::encode(hash_compressed),
+            derived_compressed.len()
+        );
+        info!(
+            "Derived pubkey (uncompressed): hash={}, len={}",
+            hex::encode(hash_uncompressed),
+            65
+        );
+
+        // Get the sighash and sign manually
+        let sighash = signer.transparent_sighash(index).map_err(|e| {
+            anyhow!("failed to compute sighash for transparent input {index}: {e:?}")
+        })?;
+        let msg = secp256k1::Message::from_digest(sighash);
+        let sig = secp256k1::ecdsa::sign(msg, &sk);
+
+        // Append the signature - the pubkey will be retrieved from hash160_preimages
+        info!("Appending signature for input {}", index);
+        signer
+            .append_transparent_signature(index, sig)
+            .map_err(|e| {
+                anyhow!("failed to append signature for transparent input {index}: {e:?}")
+            })?;
+    }
+    Ok(())
 }
 
 /// The Prover role: needs no spending key, only the PCZT and the circuit parameters.
@@ -1673,13 +1779,17 @@ pub(super) async fn prove(pczt: Pczt, orchard_pk: &ProvingKey) -> Result<Pczt> {
 }
 
 pub async fn extract_transaction(package: &PcztPackage) -> Result<Vec<u8>> {
+    zip320::ensure_one_step(package, "send the package with broadcast(package)")?;
+    extract_pczt(&package.pczt).await
+}
+
+pub(crate) async fn extract_pczt(pczt: &[u8]) -> Result<Vec<u8>> {
     let span = span!(Level::INFO, "transaction");
     span.in_scope(|| {
         info!("Extracting Tx");
     });
 
-    let pczt =
-        Pczt::parse(&package.pczt).map_err(|error| anyhow!("failed to parse PCZT: {error:?}"))?;
+    let pczt = Pczt::parse(pczt).map_err(|error| anyhow!("failed to parse PCZT: {error:?}"))?;
 
     let needs_sapling = !pczt.sapling().spends().is_empty() || !pczt.sapling().outputs().is_empty();
     let keys = if needs_sapling {
@@ -1769,10 +1879,15 @@ impl TryFromAddress for MyTransparentAddress {
     }
 }
 
-fn get_transparent_address(network: &Network, address: &str) -> Result<TransparentAddress> {
+pub(super) fn get_transparent_address(
+    network: &Network,
+    address: &str,
+) -> Result<TransparentAddress> {
     let addr = ZcashAddress::try_from_encoded(address)?;
     if addr.can_receive_as(zcash_protocol::PoolType::Transparent) {
-        let taddr: MyTransparentAddress = addr.convert_if_network(network.network_type()).unwrap();
+        let taddr: MyTransparentAddress = addr
+            .convert_if_network(network.network_type())
+            .map_err(|_| anyhow::anyhow!("Transparent address of another network: {address}"))?;
         return Ok(taddr.0);
     }
     anyhow::bail!("Invalid transparent address: {address}");
@@ -1814,7 +1929,9 @@ async fn fetch_unspent_notes(
 ) -> Result<Vec<InputNote>> {
     sqlx::query(
         "SELECT a.id_note, a.height, a.pool, a.value, a.id_asset, a.taddress,
-                COALESCE(ast.asset_base, X'0000000000000000000000000000000000000000000000000000000000000000') as asset_base
+                COALESCE(ast.asset_base, X'0000000000000000000000000000000000000000000000000000000000000000') as asset_base,
+                EXISTS(SELECT 1 FROM transparent_address_accounts ta
+                    WHERE ta.id_taddress = a.taddress AND ta.scope = 2) AS ephemeral
         FROM notes a
         LEFT JOIN spends b ON a.id_note = b.id_note
         LEFT JOIN assets ast ON a.id_asset = ast.id_asset
@@ -1823,7 +1940,8 @@ async fn fetch_unspent_notes(
             AND p.nullifier = a.nullifier
         WHERE b.id_note IS NULL AND a.account = ?1
         AND locked = 0
-        AND p.nullifier IS NULL",
+        AND p.nullifier IS NULL
+        AND a.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)",
     )
     .bind(account)
     .map(|row: SqliteRow| {
@@ -1834,6 +1952,7 @@ async fn fetch_unspent_notes(
         let id_asset: Option<i64> = row.get(4);
         let taddress: Option<i64> = row.get(5);
         let asset_base: Vec<u8> = row.get(6);
+        let ephemeral: bool = row.get(7);
         InputNote {
             id: id_note,
             height,
@@ -1843,6 +1962,7 @@ async fn fetch_unspent_notes(
             id_asset: id_asset.map(|v| v as u32),
             asset_base,
             taddress: taddress.map(|v| v as u32),
+            ephemeral,
         }
     })
     .fetch_all(connection)
@@ -1959,6 +2079,32 @@ async fn load_transparent_change_label(
 /// Labels a planned transparent bundle's outputs for an external signer: each recipient
 /// output gets the user-facing address it pays, and the change output (if any) gets its
 /// own BIP-32 derivation so the signer can recognise it as change rather than a payment.
+/// What the signer derives each transparent input's key from: (pubkey, scope, dindex, address,
+/// uncompressed), in bundle order.
+pub(super) fn label_transparent_inputs(
+    u: &mut zcash_transparent::pczt::Updater<'_>,
+    inputs: Vec<(PublicKey, u32, u32, String, bool)>,
+) -> std::result::Result<(), zcash_transparent::pczt::UpdaterError> {
+    for (i, (pubkey, scope, dindex, address, uncompressed)) in inputs.into_iter().enumerate() {
+        u.update_input_with(i, |mut u| {
+            let path = Bip32Derivation::parse([0u8; 32], vec![scope, dindex]).unwrap();
+            u.set_bip32_derivation(pubkey.serialize(), path);
+            u.set_proprietary("scope".to_string(), scope.to_le_bytes().to_vec());
+            u.set_proprietary("dindex".to_string(), dindex.to_le_bytes().to_vec());
+            u.set_proprietary("address".to_string(), address.into_bytes());
+            u.set_proprietary("uncompressed".to_string(), vec![uncompressed as u8]);
+            let pk_bytes = if uncompressed {
+                pubkey.serialize_uncompressed().to_vec()
+            } else {
+                pubkey.serialize().to_vec()
+            };
+            u.set_hash160_preimage(pk_bytes);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn label_transparent_outputs(
     mut u: zcash_transparent::pczt::Updater<'_>,
     recipient_addresses: Vec<String>,
@@ -2077,6 +2223,7 @@ pub fn transparent_signing_request(
     network: &Network,
     package: &PcztPackage,
 ) -> Result<TransparentSigningRequest> {
+    zip320::ensure_one_step(package, "plan it with hardwareSigning to sign on a device")?;
     let pczt =
         Pczt::parse(&package.pczt).map_err(|error| anyhow!("failed to parse PCZT: {error:?}"))?;
     let global = pczt.global();
@@ -2225,11 +2372,16 @@ pub(super) fn append_transparent_signature(
 }
 
 /// Finalizes the spends of a fully signed PCZT; the result is ready for [`extract_transaction`].
+/// A two-step package can be broadcast only with its child signed too.
 pub(super) fn finalize_signed(package: &PcztPackage, signer: Signer) -> Result<PcztPackage> {
     let pczt = SpendFinalizer::new(signer.finish())
         .finalize_spends()
         .map_err(|error| anyhow!("failed to finalize PCZT spends: {error:?}"))?;
-    repackage(package, pczt, true)
+    let child_signed = package
+        .follow_up
+        .as_ref()
+        .is_none_or(|follow_up| follow_up.child.is_some());
+    repackage(package, pczt, child_signed)
 }
 
 /// `package` with its PCZT replaced; every other field is carried over.
@@ -2251,6 +2403,7 @@ pub(super) fn repackage(
         price: package.price,
         category: package.category,
         is_issuance: package.is_issuance,
+        follow_up: package.follow_up.clone(),
     })
 }
 
@@ -2267,7 +2420,7 @@ pub(crate) fn get_orchard_pk(consensus_branch_id: u32) -> Result<&'static Provin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         account_can_sign, apply_transparent_signatures, determine_lock_time, extract_transaction,
         require_orchard_key, require_sapling_key, require_transparent_key, sign_transaction,
@@ -2289,6 +2442,7 @@ mod tests {
     use crate::keys::SaplingFullViewingKey as _;
     use crate::pay::external::tests::{planned_package, speculos_keys, Fixture};
     use crate::pay::signing_key::{self, SigningKey};
+    use crate::pay::zip320::FollowUp;
     use crate::pay::TxPlan;
     use bip32::{ExtendedPrivateKey, Prefix};
     use incrementalmerkletree::{Hashable, Level, Position};
@@ -2366,7 +2520,7 @@ mod tests {
     /// account when it is `restore`d from a raw `tprv`: `new_account` stores this exact
     /// `AccountPrivKey`'s pubkey as `transparent_accounts.xvk`, matching `watch_only_keys`'s
     /// own "tprv" fixture in `account.rs`.
-    fn transparent_only_tprv() -> String {
+    pub(crate) fn transparent_only_tprv() -> String {
         let seed = bip39::Mnemonic::from_str(TEST_PHRASE)
             .expect("phrase")
             .to_seed("");
@@ -2739,6 +2893,7 @@ mod tests {
             price: None,
             category: None,
             is_issuance: false,
+            follow_up: None,
         }
     }
 
@@ -3022,6 +3177,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_transaction_ephemeral_scope_input_signs_with_the_ephemeral_key() {
+        let mut connection = memory_db().await;
+        let tprv = transparent_only_tprv();
+        let account = restore(&mut connection, &tprv, 0, None)
+            .await
+            .expect("restore");
+        let usk_bytes = signing_key::encode_transparent(&tprv).expect("encode");
+        let tsk = AccountPrivKey::from_extended_privkey(
+            ExtendedPrivateKey::<SecretKey>::from_str(&tprv).expect("parse"),
+        );
+
+        let mut package = empty_package();
+        package.pczt = transparent_pczt_bytes(&tsk, 2, 3);
+        package.n_spends = [1, 0, 0, 0];
+
+        let signed = sign_transaction(
+            &mut connection,
+            account,
+            &Network::Main,
+            &package,
+            &usk_bytes,
+        )
+        .await;
+
+        if let Err(error) = signed {
+            panic!("an ephemeral input must be signed with its own key: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn sign_transaction_rejects_a_transparent_input_missing_its_scope_field() {
         let mut connection = memory_db().await;
         let tprv = transparent_only_tprv();
@@ -3054,7 +3239,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_transaction_rejects_a_transparent_scope_outside_external_and_internal() {
+    async fn sign_transaction_rejects_a_transparent_scope_outside_the_known_scopes() {
         let mut connection = memory_db().await;
         let tprv = transparent_only_tprv();
         let account = restore(&mut connection, &tprv, 0, None)
@@ -3068,7 +3253,7 @@ mod tests {
         let mut package = empty_package();
         // The key is derived at scope 0; only the PCZT's advertised scope is out of range,
         // which is exactly what an attacker-supplied PCZT can do.
-        package.pczt = transparent_pczt_bytes_custom(&tsk, 0, 0, le_bytes(2), le_bytes(0), true);
+        package.pczt = transparent_pczt_bytes_custom(&tsk, 0, 0, le_bytes(3), le_bytes(0), true);
         package.n_spends = [1, 0, 0, 0];
 
         let signed = sign_transaction(
@@ -3580,6 +3765,7 @@ mod tests {
                 id_asset: None,
                 asset_base: vec![],
                 taddress: None,
+                ephemeral: false,
             };
             let mut pools = vec![vec![note(999), note(1_000), note(4_999), note(5_000)]];
             super::drop_zec_dust(&mut pools, cost);
@@ -3706,6 +3892,7 @@ mod tests {
             price: None,
             category: None,
             is_issuance: false,
+            follow_up: None,
         };
         (package, network)
     }
@@ -3894,8 +4081,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn apply_transparent_signatures_accepts_a_valid_signature_and_can_broadcast() {
+    /// A one-input transparent package and a valid DER signature of its input.
+    fn device_signable_package() -> (PcztPackage, Vec<u8>) {
         let tprv = transparent_only_tprv();
         let tsk = AccountPrivKey::from_extended_privkey(
             ExtendedPrivateKey::<SecretKey>::from_str(&tprv).expect("parse"),
@@ -3913,16 +4100,40 @@ mod tests {
         let mut package = empty_package();
         package.pczt = bytes;
         package.n_spends = [1, 0, 0, 0];
+        (package, signature.serialize_der()[..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn apply_transparent_signatures_accepts_a_valid_signature_and_can_broadcast() {
+        let (package, signature) = device_signable_package();
         assert!(!package.can_broadcast);
 
         let signed =
-            apply_transparent_signatures(&package, &[0], &[signature.serialize_der()[..].to_vec()])
-                .expect("apply signatures");
+            apply_transparent_signatures(&package, &[0], &[signature]).expect("apply signatures");
 
         assert!(signed.can_broadcast);
         extract_transaction(&signed)
             .await
             .expect("signed transaction must extract");
+    }
+
+    #[test]
+    fn apply_transparent_signatures_two_steps_without_a_signed_child_cannot_broadcast() {
+        let (mut package, signature) = device_signable_package();
+        package.follow_up = Some(FollowUp {
+            ephemeral_index: 0,
+            ephemeral_address: String::new(),
+            tex: String::new(),
+            amount: 1,
+            fee: 1,
+            target_height: 1,
+            child: None,
+        });
+
+        let signed =
+            apply_transparent_signatures(&package, &[0], &[signature]).expect("apply signatures");
+
+        assert!(!signed.can_broadcast);
     }
 
     #[test]
@@ -4048,5 +4259,22 @@ mod tests {
         )
         .unwrap());
         assert!(!is_tex(&Network::Test, "tm9ofD7kHR7AF8MsJomEzLqGcrLCBkD9gDj").unwrap());
+        assert!(is_tex(
+            &Network::Main,
+            "textest1qyqszqgpqyqszqgpqyqszqgpqyqszqgpfcjgfy"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn get_transparent_address_of_another_network_is_an_error() {
+        assert!(
+            get_transparent_address(&Network::Main, "tm9ofD7kHR7AF8MsJomEzLqGcrLCBkD9gDj").is_err()
+        );
+        assert!(get_transparent_address(
+            &Network::Main,
+            "textest1qyqszqgpqyqszqgpqyqszqgpqyqszqgpfcjgfy"
+        )
+        .is_err());
     }
 }

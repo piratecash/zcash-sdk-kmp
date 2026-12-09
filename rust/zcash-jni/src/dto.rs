@@ -10,7 +10,8 @@ use rlz::api::mempool::{MempoolAmount, MempoolMsg, MempoolNote};
 use rlz::api::migrate::{MigrationEvent, MigrationStatus};
 use rlz::api::network::ServerProbe;
 use rlz::api::pay::MaxSendable;
-use rlz::net::{BroadcastOutcome, NetworkStats};
+use rlz::net::{BroadcastOutcome, BroadcastStatus, NetworkStats};
+use rlz::pay::delivery::SendSummary;
 use rlz::pay::{Recipient, TxPlan, TxPlanIn, TxPlanOut};
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +120,7 @@ pub struct TxPlanDto {
     pub fee: u64,
     pub can_sign: bool,
     pub can_broadcast: bool,
+    pub steps: u8,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,6 +149,7 @@ impl From<TxPlan> for TxPlanDto {
             fee: plan.fee,
             can_sign: plan.can_sign,
             can_broadcast: plan.can_broadcast,
+            steps: plan.steps,
         }
     }
 }
@@ -186,6 +189,14 @@ pub struct TxDto {
     pub total_received: u64,
     pub is_change: bool,
     pub recipient: Option<String>,
+    pub pool_values: Vec<PoolValueDto>,
+    pub failed: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoolValueDto {
+    pub pool: u8,
+    pub value: i64,
 }
 
 impl From<&Tx> for TxDto {
@@ -208,17 +219,33 @@ impl From<&Tx> for TxDto {
             total_received: t.total_received,
             is_change: t.is_change,
             recipient: t.recipient.clone(),
+            pool_values: t
+                .pool_values
+                .iter()
+                .map(|&(pool, value)| PoolValueDto { pool, value })
+                .collect(),
+            failed: t.failed,
         }
     }
 }
 
-/// The node's verdict on a broadcast. `errorCode` 0 means accepted and `message` is the txid.
+/// The node's verdict on a broadcast. `errorCode` 0 means accepted and `message` is the txid; a
+/// `queued` send is kept and resent, and `message` is its txid too.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BroadcastResultDto {
     pub error_code: i32,
     pub message: String,
     pub inputs_released: bool,
+    pub status: BroadcastStatusDto,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BroadcastStatusDto {
+    Accepted,
+    Queued,
+    Rejected,
 }
 
 impl From<BroadcastOutcome> for BroadcastResultDto {
@@ -227,6 +254,27 @@ impl From<BroadcastOutcome> for BroadcastResultDto {
             error_code: outcome.error_code,
             message: outcome.message,
             inputs_released: outcome.inputs_released,
+            status: match outcome.status {
+                BroadcastStatus::Accepted => BroadcastStatusDto::Accepted,
+                BroadcastStatus::Queued => BroadcastStatusDto::Queued,
+                BroadcastStatus::Rejected => BroadcastStatusDto::Rejected,
+            },
+        }
+    }
+}
+
+/// Who a send pays and the amount they receive as signed.
+#[derive(Debug, Deserialize)]
+pub struct SendSummaryDto {
+    pub recipients: Vec<String>,
+    pub amount: u64,
+}
+
+impl From<SendSummaryDto> for SendSummary {
+    fn from(dto: SendSummaryDto) -> Self {
+        SendSummary {
+            recipients: dto.recipients,
+            amount: dto.amount,
         }
     }
 }
@@ -323,6 +371,7 @@ pub struct ServerProbeDto {
     pub info_ms: u64,
     pub range_ms: u64,
     pub range_blocks_received: u32,
+    pub latest_height: u32,
 }
 
 impl From<ServerProbe> for ServerProbeDto {
@@ -337,6 +386,7 @@ impl From<ServerProbe> for ServerProbeDto {
             info_ms: probe.info_ms,
             range_ms: probe.range_ms,
             range_blocks_received: probe.range_blocks_received,
+            latest_height: probe.latest_height,
         }
     }
 }
@@ -458,9 +508,8 @@ mod tests {
     #[test]
     fn broadcast_result_dto_round_trips_a_rejection() {
         let dto = BroadcastResultDto::from(BroadcastOutcome {
-            error_code: -25,
-            message: "missing inputs".to_string(),
             inputs_released: true,
+            ..BroadcastOutcome::verdict(-25, "missing inputs".to_string())
         });
         let json = serde_json::to_string(&dto).unwrap();
 
@@ -469,6 +518,42 @@ mod tests {
         assert_eq!(
             dto,
             serde_json::from_str::<BroadcastResultDto>(&json).unwrap()
+        );
+    }
+
+    #[test]
+    fn broadcast_result_dto_carries_the_status() {
+        for (outcome, status) in [
+            (BroadcastOutcome::verdict(0, "txid".to_string()), "accepted"),
+            (
+                BroadcastOutcome {
+                    status: BroadcastStatus::Queued,
+                    ..BroadcastOutcome::verdict(0, "txid".to_string())
+                },
+                "queued",
+            ),
+            (
+                BroadcastOutcome::verdict(-26, "busy".to_string()),
+                "rejected",
+            ),
+        ] {
+            let json = serde_json::to_string(&BroadcastResultDto::from(outcome)).unwrap();
+
+            assert!(json.contains(&format!("\"status\":\"{status}\"")), "{json}");
+        }
+    }
+
+    #[test]
+    fn send_summary_dto_parses_into_the_send_summary() {
+        let dto: SendSummaryDto =
+            serde_json::from_str(r#"{"recipients":["t1recipient"],"amount":40000}"#).unwrap();
+
+        assert_eq!(
+            SendSummary::from(dto),
+            SendSummary {
+                recipients: vec!["t1recipient".to_string()],
+                amount: 40_000,
+            }
         );
     }
 
@@ -608,6 +693,7 @@ mod tests {
             info_ms: 30,
             range_ms: 20,
             range_blocks_received: 10,
+            latest_height: 805_800,
         });
 
         assert_eq!(
@@ -621,6 +707,7 @@ mod tests {
                 "infoMs": 30,
                 "rangeMs": 20,
                 "rangeBlocksReceived": 10,
+                "latestHeight": 805_800,
             }),
             serde_json::to_value(&dto).unwrap()
         );
@@ -701,12 +788,29 @@ mod tests {
             fee: 10_000,
             can_sign: true,
             can_broadcast: false,
+            steps: 2,
         };
         let json = serde_json::to_string(&dto).unwrap();
 
+        assert!(json.contains("\"steps\":2"));
         assert!(json.contains("\"canSign\":true"));
         assert!(json.contains("\"canBroadcast\":false"));
         assert!(json.contains("\"assetName\":\"ZEC\""));
+    }
+
+    #[test]
+    fn tx_plan_dto_from_a_two_step_plan_keeps_its_steps() {
+        let plan = TxPlan {
+            height: 2_500_000,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            fee: 20_000,
+            can_sign: true,
+            can_broadcast: true,
+            steps: 2,
+        };
+
+        assert_eq!(TxPlanDto::from(plan).steps, 2);
     }
 
     /// Kotlin omits `pools`/`memo` entirely when they are null, so serde must accept them absent.
@@ -740,6 +844,8 @@ mod tests {
             total_received: 1_000,
             is_change: false,
             recipient: Some("u1recipient".to_string()),
+            pool_values: Vec::new(),
+            failed: false,
         };
 
         let dto = TxDto::from(&tx);
@@ -774,13 +880,18 @@ mod tests {
             total_received: 1_000,
             is_change: true,
             recipient: None,
+            pool_values: vec![(0, -1_534), (2, 2_534)],
+            failed: true,
         };
 
         let json = serde_json::to_string(&TxDto::from(&tx)).unwrap();
 
+        assert!(json
+            .contains("\"poolValues\":[{\"pool\":0,\"value\":-1534},{\"pool\":2,\"value\":2534}]"));
         assert!(json.contains("\"totalReceived\":1000"));
         assert!(json.contains("\"isChange\":true"));
         assert!(json.contains("\"recipient\":null"));
+        assert!(json.contains("\"failed\":true"));
     }
 
     fn mempool_note(value: i64) -> MempoolNote {

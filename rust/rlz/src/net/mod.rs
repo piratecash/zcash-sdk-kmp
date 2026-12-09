@@ -9,16 +9,13 @@ use zcash_primitives::transaction::Transaction;
 
 use tonic::async_trait;
 
-use crate::{api::coin::Network, lwd::*, Client};
+use crate::{api::coin::Network, lwd::*, Client, Hash32};
 
 pub mod lwd;
-#[cfg(feature = "nym")]
-pub mod nym;
-#[cfg(feature = "nym")]
-pub mod nym_service;
 pub mod zebra;
 
 pub const NYM_URL_SCHEME: &str = "nym://";
+pub(crate) const TRANSPORT_2_UNSUPPORTED: &str = "transport 2 (nym) is not supported";
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const UNARY_DEADLINE: Duration = Duration::from_secs(60);
@@ -54,6 +51,16 @@ impl StreamStats {
 }
 
 pub(crate) static STREAM_STATS: StreamStats = StreamStats::new();
+
+/// Context of a stream error whose failures are already counted in [`StreamStats`].
+#[derive(Debug)]
+pub(crate) struct BreakCounted;
+
+impl std::fmt::Display for BreakCounted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("every block stream failed")
+    }
+}
 
 /// Process-wide: `stream_breaks` counts every failure of a scan's compact-block stream, a failed
 /// reopen included; `stream_resumed` counts reopens that then delivered a block.
@@ -137,9 +144,8 @@ pub(crate) async fn forward_stream_with_idle<T>(
     }
 }
 
-/// True when `url` names a mixnet-native server. Lives here, ungated, because the
-/// classification must also exist with `nym` off — otherwise a `nym://` URL would
-/// reach tonic and connect in the clear.
+/// True when `url` names a nym mixnet server. Kept after nym's removal: without it a
+/// `nym://` URL would reach tonic and connect in the clear.
 pub fn is_nym_url(url: &str) -> bool {
     url.trim_start()
         .as_bytes()
@@ -155,6 +161,40 @@ pub struct BroadcastOutcome {
     pub message: String,
     /// The rejection freed this transaction's reserved inputs: they are spendable again.
     pub inputs_released: bool,
+    pub status: BroadcastStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BroadcastStatus {
+    Accepted,
+    /// Not accepted yet, but kept: the wallet resends it until it is mined or proven unmineable.
+    /// `message` is the txid.
+    Queued,
+    Rejected,
+}
+
+impl BroadcastOutcome {
+    /// The node's answer: accepted when `error_code` is 0, rejected otherwise.
+    pub fn verdict(error_code: i32, message: String) -> Self {
+        let status = if error_code == 0 {
+            BroadcastStatus::Accepted
+        } else {
+            BroadcastStatus::Rejected
+        };
+        BroadcastOutcome {
+            error_code,
+            message,
+            inputs_released: false,
+            status,
+        }
+    }
+
+    pub(crate) fn queued(txid: String) -> Self {
+        BroadcastOutcome {
+            status: BroadcastStatus::Queued,
+            ..Self::verdict(0, txid)
+        }
+    }
 }
 
 #[async_trait]
@@ -202,7 +242,37 @@ pub trait LwdServer: Send {
     async fn lightd_info(&mut self) -> Result<LightdInfo> {
         anyhow::bail!("lightd info is not available on this server")
     }
+
+    /// Completed subtrees of a pool's note commitment tree from subtree `start` on (`protocol` 0 is
+    /// Sapling, 1 Orchard, 2 Ironwood): `roots[i]` is subtree `start + i`. Only lightwalletd serves them.
+    async fn subtree_roots(
+        &mut self,
+        _protocol: i32,
+        _start: u32,
+    ) -> Result<Vec<CompletedSubtree>> {
+        anyhow::bail!("subtree roots are not available on this server")
+    }
 }
+
+/// A completed subtree as the server describes it: its root and the block that completed it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedSubtree {
+    pub root: Hash32,
+    pub height: u32,
+    pub hash: Hash32,
+}
+
+impl CompletedSubtree {
+    /// The completing block's hash in `CompactBlock::hash` order: lightwalletd sends it reversed.
+    pub fn block_hash(&self) -> Hash32 {
+        let mut hash = self.hash;
+        hash.reverse();
+        hash
+    }
+}
+
+/// Subtrees asked for per pool: more than a wallet's scan spans, and a bound on what a server can make us hold.
+pub(crate) const MAX_SUBTREE_ROOTS: u32 = 4096;
 
 #[cfg(test)]
 mod tests {

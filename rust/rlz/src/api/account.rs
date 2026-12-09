@@ -33,11 +33,11 @@ use crate::{
     api::{
         coin::{network_from_coin, Coin},
         pay::SigningEvent,
-        sync::locked_connection,
+        sync::{locked_connection, PoolBalanceBreakdown},
     },
     db::{
-        clear_transparent_coverage, get_account_dindex, get_account_hw, read_transparent_coverage,
-        TransparentCoverage,
+        calculate_balance_breakdown, clear_transparent_coverage, get_account_dindex,
+        get_account_hw, read_transparent_coverage, transparent_groups, TransparentCoverage,
     },
     io::{decrypt, encrypt},
     ledger::HWAPI,
@@ -380,18 +380,54 @@ pub async fn generate_next_receive_address(c: &Coin) -> Result<Option<String>> {
     crate::account::generate_next_receive_address(&c.network(), &mut connection, c.account).await
 }
 
-/// The lowest receive-scope address that is neither used nor in `excluded`, with the coverage
-/// statement describing the same instant; `None` when the account has no transparent key.
+/// The lowest receive-scope address above `min_index_exclusive` that is neither used nor in
+/// `excluded`, with the coverage statement describing the same instant; `None` when the account
+/// has no transparent key.
 ///
 /// `excluded` is a caller contract: every address handed out and not yet seen used belongs in it.
 pub async fn next_unused_receive_address(
     excluded: Vec<String>,
+    min_index_exclusive: Option<u32>,
     c: &Coin,
 ) -> Result<Option<NextUnusedAddress>> {
     let (_guard, mut connection) = locked_connection(c).await?;
 
-    crate::account::next_unused_receive_address(&c.network(), &mut connection, c.account, &excluded)
-        .await
+    crate::account::next_unused_receive_address(
+        &c.network(),
+        &mut connection,
+        c.account,
+        &excluded,
+        min_index_exclusive,
+    )
+    .await
+}
+
+/// Stores every receive-scope address above the highest stored index through `through`, in one
+/// transaction. Returns how many rows it created.
+pub async fn reserve_receive_addresses_through(through: u32, c: &Coin) -> Result<u32> {
+    let (_guard, mut connection) = locked_connection(c).await?;
+
+    crate::account::reserve_receive_addresses_through(
+        &c.network(),
+        &mut connection,
+        c.account,
+        through,
+    )
+    .await
+}
+
+/// The highest receive-scope index stored for the account, used or not.
+pub async fn highest_stored_receive_index(c: &Coin) -> Result<Option<u32>> {
+    let mut connection = c.get_connection().await?;
+
+    crate::db::highest_stored_dindex(&mut connection, c.account, 0).await
+}
+
+/// The highest receive-scope index of the account with history in this database.
+pub async fn highest_used_receive_index(c: &Coin) -> Result<Option<u32>> {
+    let mut connection = c.get_connection().await?;
+
+    crate::db::highest_used_receive_dindex(&mut connection, c.account).await
 }
 
 /// How far the account's transparent address space has been swept, allocating nothing.
@@ -406,6 +442,20 @@ pub async fn transparent_address_balance(c: &Coin, address: &str) -> Result<u64>
     let mut connection = c.get_connection().await?;
 
     crate::db::transparent_address_balance(&mut connection, c.account, address).await
+}
+
+/// The per-pool balance and how many transparent linkability groups hold available ZEC, read
+/// from one snapshot.
+pub async fn balance_and_transparent_groups(
+    confirmations: u32,
+    c: &Coin,
+) -> Result<(PoolBalanceBreakdown, u32)> {
+    let mut connection = c.get_connection().await?;
+    let mut transaction = connection.begin().await?;
+    let balance = calculate_balance_breakdown(&mut transaction, c.account, confirmations).await?;
+    let groups = transparent_groups(&mut transaction, c.account, confirmations).await?;
+    transaction.commit().await?;
+    Ok((balance, groups))
 }
 
 /// Receive-scope derivation index of `address` when it is one of the account's own addresses.
@@ -505,6 +555,10 @@ pub struct Tx {
     pub is_change: bool,
     /// The first output that is not ours; absent until transaction details are fetched.
     pub recipient: Option<String>,
+    /// Net ZEC per pool this account touched here, ordered by pool; sums to `value`.
+    pub pool_values: Vec<(u8, i64)>,
+    /// A kept send proven never mined: nothing left the wallet.
+    pub failed: bool,
 }
 
 pub struct TAddressTxCount {
@@ -1627,7 +1681,7 @@ mod tests {
 
         let mut call = tokio::spawn({
             let coin = coin.clone();
-            async move { next_unused_receive_address(vec![], &coin).await }
+            async move { next_unused_receive_address(vec![], None, &coin).await }
         });
 
         for _ in 0..10 {

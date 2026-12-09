@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, ensure, Context as _, Result};
 use orchard::{
     keys::Scope,
     note::ExtractedNoteCommitment,
@@ -10,17 +10,22 @@ use orchard::{
 use sapling_crypto::{keys::PreparedIncomingViewingKey, note_encryption::SaplingDomain};
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use tracing::debug;
+use zcash_address::unified::{self, Container, Encoding};
+use zcash_address::ZcashAddress;
 use zcash_keys::{address::UnifiedAddress, encoding::AddressCodec};
 use zcash_note_encryption::note_bytes::NoteBytesData;
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 use zcash_primitives::transaction::{
-    components::sapling::zip212_enforcement, Authorized, OrchardBundle, TransactionData,
+    components::sapling::zip212_enforcement, Authorized, OrchardBundle, Transaction,
+    TransactionData,
 };
 use zcash_protocol::{
+    consensus::Parameters,
     memo::Memo,
     value::{BalanceError, Zatoshis},
+    PoolType, ShieldedPool,
 };
-use zcash_transparent::bundle::OutPoint;
+use zcash_transparent::{address::TransparentAddress, bundle::OutPoint};
 
 use crate::{
     account::{get_orchard_vk, get_sapling_vk},
@@ -248,6 +253,20 @@ fn try_zsa_decrypt(
     }
 }
 
+/// The transaction `txid` and its height as the server answers; a body of another one is refused.
+pub(crate) async fn fetch_transaction(
+    network: &Network,
+    client: &mut Client,
+    txid: &[u8],
+) -> Result<(u32, Transaction)> {
+    let (height, transaction) = client.transaction(network, txid).await?;
+    ensure!(
+        transaction.txid().as_ref() == txid,
+        "the server answered with another transaction"
+    );
+    Ok((height, transaction))
+}
+
 pub async fn decrypt_memo(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -256,7 +275,7 @@ pub async fn decrypt_memo(
     txid: &[u8],
 ) -> Result<()> {
     debug!("decrypt_memo {account} {}", hex::encode(txid));
-    let (height, tx) = client.transaction(network, txid).await?;
+    let (height, tx) = fetch_transaction(network, client, txid).await?;
 
     // Extract raw ZSA enc_ciphertexts before consuming tx with into_data()
     let zsa_raw_ciphertexts = tx.zsa_action_enc_ciphertexts.clone();
@@ -525,8 +544,9 @@ pub async fn decrypt_memo(
     }
     let prevouts = own_prevout_values(connection, account, &tx_data).await?;
     let fee = fee_actually_paid(&tx_data, &prevouts).unwrap_or_else(|| fee_manager.fee());
-    sqlx::query("UPDATE transactions SET fee = ? WHERE id_tx = ?")
+    sqlx::query("UPDATE transactions SET fee = ?, expiry_height = ? WHERE id_tx = ?")
         .bind(fee as i64)
+        .bind(u32::from(tx_data.expiry_height()))
         .bind(id_tx)
         .execute(&mut *connection)
         .await?;
@@ -634,6 +654,78 @@ async fn process_memo(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Expand an address to a list of (receiver, pool) pairs.
+/// Pool: 0 = transparent, 1 = sapling, 2 = orchard.
+///
+/// If the address is a unified address, it is decomposed into individual
+/// receivers (one per pool), each assigned the appropriate pool id.
+/// If it's a single-pool address, it is returned as-is with its pool.
+pub fn expand_address_to_receivers_with_pool(
+    addr: &str,
+    network: &Network,
+) -> Result<Vec<(String, u8)>> {
+    // Try to parse as a unified address first
+    if let Ok((net, _revision, ua)) = unified::Address::decode(addr) {
+        if net != network.network_type() {
+            anyhow::bail!("Invalid network for address");
+        }
+        let mut results = Vec::new();
+        for item in ua.items() {
+            match item {
+                unified::Receiver::P2pkh(pkh) => {
+                    let taddr = TransparentAddress::PublicKeyHash(pkh);
+                    results.push((taddr.encode(&network), 0u8));
+                }
+                unified::Receiver::P2sh(sh) => {
+                    let taddr = TransparentAddress::ScriptHash(sh);
+                    results.push((taddr.encode(&network), 0u8));
+                }
+                unified::Receiver::Sapling(s) => {
+                    let saddr = sapling_crypto::PaymentAddress::from_bytes(&s).unwrap();
+                    results.push((saddr.encode(&network), 1u8));
+                }
+                unified::Receiver::Orchard(o) => {
+                    let oaddr = orchard::Address::from_raw_address_bytes(&o)
+                        .into_option()
+                        .unwrap();
+                    let oaddr_ua =
+                        UnifiedAddress::from_receivers(Some(oaddr), None, None, None, None)
+                            .unwrap();
+                    results.push((oaddr_ua.encode(&network), 2u8));
+                }
+                _ => {}
+            }
+        }
+        if results.is_empty() {
+            anyhow::bail!("Address has no recognizable receivers");
+        }
+        return Ok(results);
+    }
+
+    // Fallback: single-pool address (transparent, sapling)
+    let zaddr =
+        ZcashAddress::try_from_encoded(addr).map_err(|e| anyhow!("Invalid address: {e}"))?;
+    // A TEX address is paid, and its output stored, as the plain P2PKH address it wraps.
+    if let Ok(zcash_keys::address::Address::Tex(data)) =
+        zaddr.clone().convert_if_network(network.network_type())
+    {
+        return Ok(vec![(
+            TransparentAddress::PublicKeyHash(data).encode(network),
+            0u8,
+        )]);
+    }
+    let pool = if zaddr.can_receive_as(PoolType::Transparent) {
+        0u8
+    } else if zaddr.can_receive_as(PoolType::Shielded(ShieldedPool::Sapling)) {
+        1u8
+    } else if zaddr.can_receive_as(PoolType::Shielded(ShieldedPool::Orchard)) {
+        2u8
+    } else {
+        anyhow::bail!("Unrecognized address pool");
+    };
+    Ok(vec![(addr.to_string(), pool)])
+}
+
 async fn store_output(
     connection: &mut SqliteConnection,
     account: u32,
@@ -688,19 +780,61 @@ mod tests {
     };
 
     const ACCOUNT: u32 = 1;
-    const FAILING_TXID: u8 = 7;
+    /// Pending transactions come back in txid order: this sorts before any served txid.
+    const FAILING_TXID: u8 = 0;
     const SERVED_TXID: u8 = 8;
-    const TIMED_OUT_TXID: u8 = 9;
-    const UNAVAILABLE_TXID: u8 = 10;
-    /// Sorts after the unanswered ids: pending transactions come back in txid order.
-    const LAST_TXID: u8 = 11;
+    /// These sort after the served txid, and `LAST_TXID` after them.
+    const TIMED_OUT_TXID: u8 = 0xfc;
+    const UNAVAILABLE_TXID: u8 = 0xfd;
+    const LAST_TXID: u8 = 0xfe;
 
-    /// Serves one transaction under `SERVED_TXID` if it has one, recording every txid asked for.
+    /// Serves one transaction, if it has one, under the txid `SERVED_TXID` stands for: its own,
+    /// unless the server lies. Records every txid asked for, the served one as `SERVED_TXID`.
     #[derive(Clone)]
     struct OneTransactionServer {
         served: Option<Vec<u8>>,
+        served_txid: Vec<u8>,
         served_height: u32,
         asked: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl OneTransactionServer {
+        fn new(served: Option<Vec<u8>>, served_height: u32) -> Self {
+            let served_txid = served.as_deref().map_or(vec![SERVED_TXID], |raw| {
+                read_served(raw).expect("served").txid().as_ref().to_vec()
+            });
+            Self {
+                served,
+                served_txid,
+                served_height,
+                asked: Arc::default(),
+            }
+        }
+
+        /// Serves `served` under a txid that is not its own.
+        fn lying(served: Vec<u8>, served_height: u32) -> Self {
+            Self {
+                served_txid: vec![SERVED_TXID],
+                ..Self::new(Some(served), served_height)
+            }
+        }
+
+        fn client(&self) -> Client {
+            Box::new(self.clone())
+        }
+
+        /// The txid a pending row with this id is stored under.
+        fn txid(&self, id: u8) -> Vec<u8> {
+            if id == SERVED_TXID {
+                self.served_txid.clone()
+            } else {
+                vec![id]
+            }
+        }
+    }
+
+    fn read_served(raw: &[u8]) -> Result<Transaction> {
+        Ok(Transaction::read(raw, BranchId::Nu6_3)?)
     }
 
     #[async_trait]
@@ -732,17 +866,16 @@ mod tests {
             _network: &Network,
             txid: &[u8],
         ) -> Result<(u32, Transaction)> {
-            self.asked.lock().unwrap().push(txid[0]);
-            match txid[0] {
-                TIMED_OUT_TXID => return Err(tonic::Status::deadline_exceeded("timed out").into()),
-                UNAVAILABLE_TXID => return Err(tonic::Status::unavailable("gone").into()),
-                _ => {}
-            }
-            match &self.served {
-                Some(raw) if txid[0] == SERVED_TXID => Ok((
-                    self.served_height,
-                    Transaction::read(&raw[..], BranchId::Nu6_3)?,
-                )),
+            let id = if txid == self.served_txid {
+                SERVED_TXID
+            } else {
+                txid[0]
+            };
+            self.asked.lock().unwrap().push(id);
+            match (id, &self.served) {
+                (TIMED_OUT_TXID, _) => Err(tonic::Status::deadline_exceeded("timed out").into()),
+                (UNAVAILABLE_TXID, _) => Err(tonic::Status::unavailable("gone").into()),
+                (SERVED_TXID, Some(raw)) => Ok((self.served_height, read_served(raw)?)),
                 _ => anyhow::bail!("not found"),
             }
         }
@@ -776,15 +909,15 @@ mod tests {
         }
     }
 
-    async fn db_with_pending_transactions() -> SqliteConnection {
-        db_with_pending(&[FAILING_TXID, SERVED_TXID]).await
+    async fn db_with_pending_transactions(server: &OneTransactionServer) -> SqliteConnection {
+        db_with_pending(server, &[FAILING_TXID, SERVED_TXID]).await
     }
 
-    async fn db_with_pending(txids: &[u8]) -> SqliteConnection {
+    async fn db_with_pending(server: &OneTransactionServer, ids: &[u8]) -> SqliteConnection {
         let mut connection = memory_db().await;
-        for txid in txids.iter().copied() {
+        for id in ids.iter().copied() {
             sqlx::query("INSERT INTO transactions(txid, height, account) VALUES (?, 100, ?)")
-                .bind(vec![txid])
+                .bind(server.txid(id))
                 .bind(ACCOUNT)
                 .execute(&mut connection)
                 .await
@@ -793,9 +926,13 @@ mod tests {
         connection
     }
 
-    async fn details_done(connection: &mut SqliteConnection, txid: u8) -> bool {
+    async fn details_done(
+        connection: &mut SqliteConnection,
+        server: &OneTransactionServer,
+        id: u8,
+    ) -> bool {
         sqlx::query_scalar("SELECT details FROM transactions WHERE txid = ?")
-            .bind(vec![txid])
+            .bind(server.txid(id))
             .fetch_one(connection)
             .await
             .expect("details")
@@ -803,13 +940,10 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_tx_details_nothing_succeeds_asks_for_every_transaction_and_returns_error() {
-        let mut connection = db_with_pending_transactions().await;
-        let asked = Arc::new(Mutex::new(vec![]));
-        let mut client: Client = Box::new(OneTransactionServer {
-            served: None,
-            served_height: 100,
-            asked: asked.clone(),
-        });
+        let server = OneTransactionServer::new(None, 100);
+        let mut connection = db_with_pending_transactions(&server).await;
+        let asked = server.asked.clone();
+        let mut client = server.client();
 
         let result = fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
 
@@ -824,41 +958,36 @@ mod tests {
     #[tokio::test]
     async fn fetch_tx_details_server_stops_answering_returns_error_and_asks_no_further() {
         for unanswered in [TIMED_OUT_TXID, UNAVAILABLE_TXID] {
-            let mut connection = db_with_pending(&[SERVED_TXID, unanswered, LAST_TXID]).await;
-            let asked = Arc::new(Mutex::new(vec![]));
             let (raw, _) = crate::pay::reserve::tests::transparent_transaction();
-            let mut client: Client = Box::new(OneTransactionServer {
-                served: Some(raw),
-                served_height: 100,
-                asked: asked.clone(),
-            });
+            let server = OneTransactionServer::new(Some(raw), 100);
+            let mut connection =
+                db_with_pending(&server, &[SERVED_TXID, unanswered, LAST_TXID]).await;
+            let asked = server.asked.clone();
+            let mut client = server.client();
 
             let result =
                 fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
 
             assert!(result.is_err(), "txid {unanswered}");
-            assert!(details_done(&mut connection, SERVED_TXID).await);
+            assert!(details_done(&mut connection, &server, SERVED_TXID).await);
             assert_eq!(*asked.lock().unwrap(), vec![SERVED_TXID, unanswered]);
         }
     }
 
     #[tokio::test]
     async fn fetch_tx_details_one_transaction_fails_stores_the_next_and_retries_only_the_failed() {
-        let mut connection = db_with_pending_transactions().await;
-        let asked = Arc::new(Mutex::new(vec![]));
         let (raw, _) = crate::pay::reserve::tests::transparent_transaction();
-        let mut client: Client = Box::new(OneTransactionServer {
-            served: Some(raw),
-            served_height: 100,
-            asked: asked.clone(),
-        });
+        let server = OneTransactionServer::new(Some(raw), 100);
+        let mut connection = db_with_pending_transactions(&server).await;
+        let asked = server.asked.clone();
+        let mut client = server.client();
 
         fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
             .await
             .expect("one transaction succeeded");
 
-        assert!(!details_done(&mut connection, FAILING_TXID).await);
-        assert!(details_done(&mut connection, SERVED_TXID).await);
+        assert!(!details_done(&mut connection, &server, FAILING_TXID).await);
+        assert!(details_done(&mut connection, &server, SERVED_TXID).await);
         assert_eq!(*asked.lock().unwrap(), vec![FAILING_TXID, SERVED_TXID]);
 
         asked.lock().unwrap().clear();
@@ -871,7 +1000,9 @@ mod tests {
     #[tokio::test]
     async fn fetch_tx_details_transaction_fails_summarizes_it_from_local_notes_and_keeps_it_pending(
     ) {
-        let mut connection = db_with_pending_transactions().await;
+        let (raw, _) = crate::pay::reserve::tests::transparent_transaction();
+        let server = OneTransactionServer::new(Some(raw), 100);
+        let mut connection = db_with_pending_transactions(&server).await;
         let id_tx: u32 = sqlx::query_scalar("SELECT id_tx FROM transactions WHERE txid = ?")
             .bind(vec![FAILING_TXID])
             .fetch_one(&mut connection)
@@ -900,12 +1031,7 @@ mod tests {
         .execute(&mut connection)
         .await
         .expect("insert spend");
-        let (raw, _) = crate::pay::reserve::tests::transparent_transaction();
-        let mut client: Client = Box::new(OneTransactionServer {
-            served: Some(raw),
-            served_height: 100,
-            asked: Arc::new(Mutex::new(vec![])),
-        });
+        let mut client = server.client();
 
         fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
             .await
@@ -918,7 +1044,7 @@ mod tests {
                 .await
                 .expect("summary");
         assert_eq!((value, tpe), (-70_000, Some(2)));
-        assert!(!details_done(&mut connection, FAILING_TXID).await);
+        assert!(!details_done(&mut connection, &server, FAILING_TXID).await);
     }
 
     const SPENT_OUTPOINT_HASH: [u8; 32] = [1; 32];
@@ -933,6 +1059,10 @@ mod tests {
 
     /// One transparent input and one output: two logical actions.
     fn transparent_transfer() -> Vec<u8> {
+        transparent_transfer_expiring(0)
+    }
+
+    fn transparent_transfer_expiring(expiry_height: u32) -> Vec<u8> {
         let bundle = Bundle {
             vin: vec![TxIn::from_parts(
                 OutPoint::new(SPENT_OUTPOINT_HASH, 0),
@@ -948,7 +1078,7 @@ mod tests {
         let tx = TransactionData::<Authorized>::from_parts_v6(
             BranchId::Nu6_3,
             0,
-            0u32.into(),
+            expiry_height.into(),
             Zatoshis::ZERO,
             Some(bundle),
             None,
@@ -965,9 +1095,10 @@ mod tests {
     /// Stores the details of `transparent_transfer` mined at `height`; `input_value` is what
     /// the account knows of the spent output, `None` when it is not this account's.
     async fn stored_fee_and_type(height: u32, input_value: Option<i64>) -> (i64, Option<u8>) {
-        let mut connection = db_with_pending(&[SERVED_TXID]).await;
+        let server = OneTransactionServer::new(Some(transparent_transfer()), height);
+        let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
         let id_tx: u32 = sqlx::query_scalar("SELECT id_tx FROM transactions WHERE txid = ?")
-            .bind(vec![SERVED_TXID])
+            .bind(server.txid(SERVED_TXID))
             .fetch_one(&mut connection)
             .await
             .expect("id_tx");
@@ -1006,11 +1137,7 @@ mod tests {
         .execute(&mut connection)
         .await
         .expect("received note");
-        let mut client: Client = Box::new(OneTransactionServer {
-            served: Some(transparent_transfer()),
-            served_height: height,
-            asked: Arc::new(Mutex::new(vec![])),
-        });
+        let mut client = server.client();
 
         fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
             .await
@@ -1021,6 +1148,43 @@ mod tests {
             .fetch_one(&mut connection)
             .await
             .expect("stored summary")
+    }
+
+    #[tokio::test]
+    async fn fetch_tx_details_served_transaction_stores_its_expiry_height() {
+        let server =
+            OneTransactionServer::new(Some(transparent_transfer_expiring(3_590_040)), 3_590_000);
+        let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
+        let mut client = server.client();
+
+        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
+            .await
+            .expect("details");
+
+        let expiry: Option<u32> =
+            sqlx::query_scalar("SELECT expiry_height FROM transactions WHERE txid = ?")
+                .bind(server.txid(SERVED_TXID))
+                .fetch_one(&mut connection)
+                .await
+                .expect("expiry");
+        assert_eq!(expiry, Some(3_590_040));
+    }
+
+    #[tokio::test]
+    async fn fetch_tx_details_body_of_another_transaction_stores_nothing_and_keeps_it_pending() {
+        let server = OneTransactionServer::lying(transparent_transfer(), 3_590_000);
+        let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
+        let mut client = server.client();
+
+        let result = fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
+
+        assert!(result.is_err());
+        assert!(!details_done(&mut connection, &server, SERVED_TXID).await);
+        let outputs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outputs")
+            .fetch_one(&mut connection)
+            .await
+            .expect("outputs");
+        assert_eq!(outputs, 0);
     }
 
     #[tokio::test]
