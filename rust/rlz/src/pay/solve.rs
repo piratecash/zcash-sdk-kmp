@@ -86,6 +86,9 @@ struct State {
 }
 
 /// Fixed, precomputed context for a single selection run.
+pub(super) const CLOSED_SAPLING: u8 = 1 << 1;
+pub(super) const CLOSED_LEGACY_ORCHARD: u8 = 1 << 2;
+
 struct Context<'a> {
     notes: &'a [Note], // sorted: shielded pools first, then transparent; within pool descending by amount
     n_assets: u8,      // total number of distinct assets (1 = ZEC only)
@@ -97,6 +100,8 @@ struct Context<'a> {
     migration: bool,   // orchard fee = inputs+outputs instead of max
     recipient_pays_fee: bool,
     first_recipient_amount: u64,
+    first_recipient_pool: Option<u8>,
+    closed_pools: u8,
     change_pools: u8, // pool bitmask the change output may go to
 }
 
@@ -266,7 +271,7 @@ fn is_feasible(state: &State, ctx: &Context, fee: u64) -> bool {
     true
 }
 
-fn fee_for_change_pool(state: &State, ctx: &Context, change_pool: u8) -> u64 {
+fn fee_for_change_pool(state: &State, ctx: &Context, change_pool: u8) -> Option<u64> {
     let fee = |change_pool| {
         compute_fee(
             &state.n_inputs,
@@ -280,20 +285,43 @@ fn fee_for_change_pool(state: &State, ctx: &Context, change_pool: u8) -> u64 {
     // The planner builds no change output for a zero change.
     let without_change = fee(None);
     let surplus = state.asset_sums[0].saturating_sub(ctx.asset_output_amounts[0]);
-    let zero_change = if ctx.recipient_pays_fee {
-        surplus == 0
+    if ctx.recipient_pays_fee {
+        return Some(if surplus == 0 {
+            without_change
+        } else {
+            fee(Some(change_pool))
+        });
+    }
+    if surplus == without_change {
+        Some(without_change)
     } else {
-        surplus == without_change
-    };
-    if zero_change {
-        without_change
-    } else {
-        fee(Some(change_pool))
+        let with_change = fee(Some(change_pool));
+        // Emitting change increases the fee; accept it only when strictly positive change
+        // remains, otherwise the builder omits the 0-value output and leaves excess fee/change.
+        (surplus > with_change).then_some(with_change)
     }
 }
 
 fn is_better_solution(cost: u64, fee: u64, best_cost: u64, best_fee: u64) -> bool {
     (cost, fee) < (best_cost, best_fee)
+}
+
+fn adds_to_pool(
+    state: &State,
+    ctx: &Context,
+    pool: u8,
+    change_pool: u8,
+    change: u64,
+    fee: u64,
+) -> bool {
+    let mut net = state.balance[pool as usize] as i128;
+    if change_pool == pool {
+        net -= change as i128;
+    }
+    if ctx.recipient_pays_fee && ctx.first_recipient_pool == Some(pool) {
+        net += fee as i128;
+    }
+    net < 0
 }
 
 fn bound_can_beat(bound: u64, best_cost: u64) -> bool {
@@ -311,7 +339,9 @@ fn evaluate_privacy(state: &State, ctx: &Context) -> (u64, u8) {
         if ctx.change_pools & (1 << cp) == 0 {
             continue;
         }
-        let fee = fee_for_change_pool(state, ctx, cp);
+        let Some(fee) = fee_for_change_pool(state, ctx, cp) else {
+            continue;
+        };
 
         if ctx.recipient_pays_fee && fee > ctx.first_recipient_amount {
             continue;
@@ -327,6 +357,13 @@ fn evaluate_privacy(state: &State, ctx: &Context) -> (u64, u8) {
             ctx.asset_output_amounts[0].saturating_add(fee)
         };
         let change = state.asset_sums[0].saturating_sub(zec_needed);
+
+        let violates_closure = (1..N_POOLS as u8).any(|pool| {
+            (ctx.closed_pools & (1 << pool)) != 0 && adds_to_pool(state, ctx, pool, cp, change, fee)
+        });
+        if violates_closure {
+            continue;
+        }
 
         // Turnstile: transparent value + per-pool shielded imbalance.
         // All transparent value passes through the turnstile.
@@ -462,6 +499,7 @@ fn top_k_by_local_heuristic<'a>(
     remaining: &[(usize, &'a Note)],
     state: &State,
     k: usize,
+    stratify_by_pool: bool,
 ) -> Vec<(usize, &'a Note)> {
     if remaining.len() <= k {
         return remaining.to_vec();
@@ -471,11 +509,76 @@ fn top_k_by_local_heuristic<'a>(
         .map(|&(idx, n)| (local_score(n, state), idx, n))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0)); // descending
-    scored
-        .into_iter()
-        .take(k)
-        .map(|(_, idx, n)| (idx, n))
-        .collect()
+    if !stratify_by_pool {
+        return scored
+            .into_iter()
+            .take(k)
+            .map(|(_, idx, n)| (idx, n))
+            .collect();
+    }
+
+    // Under ZIP 219 / Sapling closure, reserve up to `k / non_empty_pools` slots per non-empty
+    // pool — splitting each pool's quota between its largest-value notes (so many small notes
+    // cannot evict a large fee-covering note) and its highest local_score notes — then fill any
+    // remaining slots up to `k` by global score.
+    let mut non_empty = [false; N_POOLS];
+    for &(_, _, n) in &scored {
+        if (n.pool as usize) < N_POOLS {
+            non_empty[n.pool as usize] = true;
+        }
+    }
+    let pool_count = non_empty.iter().filter(|&&b| b).count().max(1);
+    let quota = (k / pool_count).max(1);
+    let largest_quota = quota / 2;
+    let mut taken = vec![false; scored.len()];
+    let mut pool_counts = [0usize; N_POOLS];
+    let mut selected = Vec::with_capacity(k);
+
+    if largest_quota > 0 {
+        let mut by_value: Vec<(u64, i64, usize)> = scored
+            .iter()
+            .enumerate()
+            .map(|(pos, &(score, _, n))| (n.amount, score, pos))
+            .collect();
+        by_value.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, _, pos) in by_value {
+            if selected.len() >= k {
+                break;
+            }
+            let (_, idx, n) = scored[pos];
+            let p = n.pool as usize;
+            if p < N_POOLS && pool_counts[p] < largest_quota {
+                taken[pos] = true;
+                pool_counts[p] += 1;
+                selected.push((idx, n));
+            }
+        }
+    }
+
+    for (pos, &(_, idx, n)) in scored.iter().enumerate() {
+        if selected.len() >= k {
+            break;
+        }
+        if taken[pos] {
+            continue;
+        }
+        let p = n.pool as usize;
+        if p < N_POOLS && pool_counts[p] < quota {
+            taken[pos] = true;
+            pool_counts[p] += 1;
+            selected.push((idx, n));
+        }
+    }
+    for (pos, &(_, idx, n)) in scored.iter().enumerate() {
+        if selected.len() >= k {
+            break;
+        }
+        if !taken[pos] {
+            taken[pos] = true;
+            selected.push((idx, n));
+        }
+    }
+    selected
 }
 
 // ---------------------------------------------------------------------
@@ -509,14 +612,10 @@ fn state_key(state: &State) -> StateKey {
 // Greedy baseline (always-available fallback)
 // ---------------------------------------------------------------------
 
-/// Greedily take largest notes until feasible.  Returns `None` if even
-/// consuming every note doesn't reach the target.
-fn greedy_solution(ctx: &Context) -> Option<(State, u64, u8)> {
+fn greedy_with_order(ctx: &Context, order: &[usize]) -> Option<(State, u64, u8)> {
     let mut state = initial_state(ctx);
-    let mut order: Vec<usize> = (0..ctx.notes.len()).collect();
-    order.sort_by(|&a, &b| ctx.notes[b].amount.cmp(&ctx.notes[a].amount));
 
-    for &idx in &order {
+    for &idx in order {
         let (fee, pool) = evaluate(&state, ctx);
         if fee != u64::MAX {
             return Some((state, fee, pool));
@@ -531,6 +630,32 @@ fn greedy_solution(ctx: &Context) -> Option<(State, u64, u8)> {
     } else {
         None
     }
+}
+
+/// Greedily take largest notes until feasible.  Returns `None` if even
+/// consuming every note doesn't reach the target.
+fn greedy_solution(ctx: &Context) -> Option<(State, u64, u8)> {
+    let mut order: Vec<usize> = (0..ctx.notes.len()).collect();
+    order.sort_by(|&a, &b| ctx.notes[b].amount.cmp(&ctx.notes[a].amount));
+    greedy_with_order(ctx, &order)
+}
+
+/// Sapling-first greedy baseline for NU8 / ZIP 219: prioritize Sapling notes (descending),
+/// then non-Sapling shielded notes (descending), then transparent notes (descending).
+fn greedy_sapling_first(ctx: &Context) -> Option<(State, u64, u8)> {
+    let mut order: Vec<usize> = (0..ctx.notes.len()).collect();
+    order.sort_by_key(|&idx| {
+        let n = &ctx.notes[idx];
+        (n.pool != 1, n.pool == 0, Reverse(n.amount))
+    });
+    greedy_with_order(ctx, &order)
+}
+
+struct BestSolution {
+    state: State,
+    cost: u64,
+    pool: u8,
+    fee: u64,
 }
 
 // ---------------------------------------------------------------------
@@ -582,13 +707,37 @@ pub(super) fn select_notes(
     recipient_pays_fee: bool,
     first_recipient_amount: u64,
     change_pools: u8,
+    closed_pools: u8,
 ) -> Option<Selection> {
+    select_notes_with_stats(
+        notes,
+        outputs,
+        f_unit,
+        migration,
+        recipient_pays_fee,
+        first_recipient_amount,
+        change_pools,
+        closed_pools,
+    )
+    .0
+}
+
+fn select_notes_with_stats(
+    notes: &[Note],
+    outputs: &[Output],
+    f_unit: u64,
+    migration: bool,
+    recipient_pays_fee: bool,
+    first_recipient_amount: u64,
+    change_pools: u8,
+    closed_pools: u8,
+) -> (Option<Selection>, u64) {
     // ---- 1. Pre-filter dust ------------------------------------------------
     let total_notes = notes.len();
     let total_input_sum: u64 = notes.iter().map(|n| n.amount).sum();
     info!(
-        "select_notes: {} notes total, sum={} zats, outputs={}, f_unit={}, migration={}, recipient_pays_fee={}, first_recipient={}",
-        total_notes, total_input_sum, outputs.len(), f_unit, migration, recipient_pays_fee, first_recipient_amount
+        "select_notes: {} notes total, sum={} zats, outputs={}, f_unit={}, migration={}, recipient_pays_fee={}, first_recipient={}, closed_pools={:#x}",
+        total_notes, total_input_sum, outputs.len(), f_unit, migration, recipient_pays_fee, first_recipient_amount, closed_pools
     );
     let filtered: Vec<Note> = notes
         .iter()
@@ -603,7 +752,7 @@ pub(super) fn select_notes(
     );
     if filtered.is_empty() {
         info!("select_notes: FAIL — no notes after dust filter");
-        return None;
+        return (None, 0);
     }
 
     // ---- 2. Build output aggregates ---------------------------------------
@@ -643,6 +792,8 @@ pub(super) fn select_notes(
         a_shielded.cmp(&b_shielded).then(b.amount.cmp(&a.amount))
     });
 
+    let first_recipient_pool = outputs.first().map(|o| o.pool);
+
     // ---- 4. Build context -------------------------------------------------
     let ctx = Context {
         notes: &sorted,
@@ -655,21 +806,53 @@ pub(super) fn select_notes(
         migration,
         recipient_pays_fee,
         first_recipient_amount,
+        first_recipient_pool,
+        closed_pools,
         change_pools,
     };
 
-    // ---- 5. Greedy baseline -----------------------------------------------
-    info!("select_notes: running greedy baseline...");
-    let (mut best_state, mut best_cost, mut best_pool) = match greedy_solution(&ctx) {
-        Some((state, cost, pool)) => {
+    // ---- 4.5. Fast-fail when aggregate available funds cannot cover outputs --
+    let mut total_available = vec![0u64; n_assets as usize];
+    for n in ctx.notes {
+        if let Some(sum) = total_available.get_mut(n.asset_index as usize) {
+            *sum = sum.saturating_add(n.amount);
+        }
+    }
+    for (asset, &required) in ctx.asset_output_amounts.iter().enumerate() {
+        if total_available[asset] < required {
             info!(
-                "select_notes: greedy found solution — asset_sums[0]={}, fee={}, change_pool={}, n_inputs={:?}",
-                state.asset_sums[0], cost, pool, state.n_inputs
+                "select_notes: FAIL — aggregate available for asset {} ({}) < required ({})",
+                asset, total_available[asset], required
             );
-            (state, cost, pool)
+            return (None, 0);
+        }
+    }
+
+    // ---- 5. Greedy baselines (without abandoning B&B if all-notes fails) --
+    info!("select_notes: running greedy baseline...");
+    let baseline = greedy_solution(&ctx).or_else(|| {
+        if (ctx.closed_pools & CLOSED_SAPLING) != 0 {
+            greedy_sapling_first(&ctx)
+        } else {
+            None
+        }
+    });
+    let mut best: Option<BestSolution> = match baseline {
+        Some((state, cost, pool)) => {
+            let fee =
+                fee_for_change_pool(&state, &ctx, pool).expect("evaluated pool has feasible fee");
+            info!(
+                "select_notes: baseline found solution — asset_sums[0]={}, cost={}, fee={}, change_pool={}, n_inputs={:?}",
+                state.asset_sums[0], cost, fee, pool, state.n_inputs
+            );
+            Some(BestSolution {
+                state,
+                cost,
+                pool,
+                fee,
+            })
         }
         None => {
-            // Even consuming all notes doesn't reach the target
             info!("select_notes: greedy failed, trying all notes...");
             let state = {
                 let mut s = initial_state(&ctx);
@@ -678,26 +861,29 @@ pub(super) fn select_notes(
                 }
                 s
             };
-            info!(
-                "select_notes: all-notes state asset_sums[0]={}, n_inputs={:?}",
-                state.asset_sums[0], state.n_inputs
-            );
             let (cost, pool) = evaluate(&state, &ctx);
-            if cost == u64::MAX {
+            if cost != u64::MAX {
+                let fee = fee_for_change_pool(&state, &ctx, pool)
+                    .expect("evaluated pool has feasible fee");
                 info!(
-                    "select_notes: FAIL — all notes (asset_sums[0]={}) still infeasible. output_sum={}, recipient_pays_fee={}, first_recipient={}",
-                    state.asset_sums[0], output_sum, recipient_pays_fee, first_recipient_amount
+                    "select_notes: all-notes feasible — cost={}, fee={}, pool={}",
+                    cost, fee, pool
                 );
-                return None;
+                Some(BestSolution {
+                    state,
+                    cost,
+                    pool,
+                    fee,
+                })
+            } else {
+                info!(
+                    "select_notes: baselines & all-notes infeasible; starting B&B without incumbent (asset_sums[0]={}, output_sum={})",
+                    state.asset_sums[0], output_sum
+                );
+                None
             }
-            info!(
-                "select_notes: all-notes feasible — fee={}, pool={}",
-                cost, pool
-            );
-            (state, cost, pool)
         }
     };
-    let mut best_fee = fee_for_change_pool(&best_state, &ctx, best_pool);
 
     let budget = Budget::default();
     let mut tracker = BudgetTracker::new(&budget);
@@ -708,7 +894,8 @@ pub(super) fn select_notes(
     // ---- 6. Initialize search ---------------------------------------------
     let start = initial_state(&ctx);
     let start_bound = lower_bound(&start, &ctx);
-    if bound_can_beat(start_bound, best_cost) {
+    let incumbent_cost = best.as_ref().map_or(u64::MAX, |b| b.cost);
+    if bound_can_beat(start_bound, incumbent_cost) {
         heap.push(Reverse(QueueItem {
             bound: start_bound,
             seq,
@@ -724,18 +911,26 @@ pub(super) fn select_notes(
 
         let QueueItem { bound, state, .. } = item;
 
-        if !bound_can_beat(bound, best_cost) {
+        let incumbent_cost = best.as_ref().map_or(u64::MAX, |b| b.cost);
+        if !bound_can_beat(bound, incumbent_cost) {
             continue; // cannot beat incumbent
         }
 
         // Feasibility check: evaluate with change-pool folding
         let (cost, pool) = evaluate(&state, &ctx);
-        let fee = fee_for_change_pool(&state, &ctx, pool);
-        if cost != u64::MAX && is_better_solution(cost, fee, best_cost, best_fee) {
-            best_cost = cost;
-            best_fee = fee;
-            best_state = state.clone();
-            best_pool = pool;
+        if cost != u64::MAX {
+            let fee =
+                fee_for_change_pool(&state, &ctx, pool).expect("evaluated pool has feasible fee");
+            let best_cost = best.as_ref().map_or(u64::MAX, |b| b.cost);
+            let best_fee = best.as_ref().map_or(u64::MAX, |b| b.fee);
+            if is_better_solution(cost, fee, best_cost, best_fee) {
+                best = Some(BestSolution {
+                    state: state.clone(),
+                    cost,
+                    pool,
+                    fee,
+                });
+            }
             // Privacy is non-monotonic: supersets may improve balance,
             // so don't prune — keep expanding this state.
         }
@@ -752,13 +947,15 @@ pub(super) fn select_notes(
             continue;
         }
 
-        let candidates = top_k_by_local_heuristic(&remaining, &state, budget.beam_width);
+        let candidates =
+            top_k_by_local_heuristic(&remaining, &state, budget.beam_width, ctx.closed_pools != 0);
 
+        let incumbent_cost = best.as_ref().map_or(u64::MAX, |b| b.cost);
         for (note_idx, note) in candidates {
             let child = apply(&state, note_idx, note);
             let child_bound = lower_bound(&child, &ctx);
 
-            if !bound_can_beat(child_bound, best_cost) {
+            if !bound_can_beat(child_bound, incumbent_cost) {
                 continue;
             }
 
@@ -783,7 +980,12 @@ pub(super) fn select_notes(
     // `best_fee` is the fee for `best_pool`. Recomputing
     // the globally cheapest change pool here could silently replace the
     // privacy-optimal pool with a less-private one.
-    let fee = best_fee;
+    let Some(best) = best else {
+        return (None, tracker.nodes);
+    };
+    let fee = best.fee;
+    let best_state = best.state;
+    let best_pool = best.pool;
 
     // Gather inputs and per-pool indices
     let inputs: Vec<Note> = best_state
@@ -798,12 +1000,15 @@ pub(super) fn select_notes(
         per_pool_indices[note.pool as usize].push(note.pool_index);
     }
 
-    Some(Selection {
-        inputs,
-        per_pool_indices,
-        change_pool: best_pool,
-        fee,
-    })
+    (
+        Some(Selection {
+            inputs,
+            per_pool_indices,
+            change_pool: best_pool,
+            fee,
+        }),
+        tracker.nodes,
+    )
 }
 
 // ---------------------------------------------------------------------
@@ -876,7 +1081,7 @@ mod tests {
 
         let f_unit = 5_000u64;
 
-        let sel = select_notes(&notes, &outputs, f_unit, false, false, 0, ALL_POOLS)
+        let sel = select_notes(&notes, &outputs, f_unit, false, false, 0, ALL_POOLS, 0)
             .expect("should find a feasible selection");
 
         // Total input >= total output + fee
@@ -927,7 +1132,7 @@ mod tests {
         }];
         let f_unit = 5_000u64;
 
-        let sel = select_notes(&notes, &outputs, f_unit, false, false, 0, ALL_POOLS)
+        let sel = select_notes(&notes, &outputs, f_unit, false, false, 0, ALL_POOLS, 0)
             .expect("should find a feasible selection");
 
         // Should only use the non-dust note
@@ -957,7 +1162,7 @@ mod tests {
             asset_index: 1,
         }];
 
-        let sel = select_notes(&notes, &outputs, 5_000, false, false, 0, ALL_POOLS)
+        let sel = select_notes(&notes, &outputs, 5_000, false, false, 0, ALL_POOLS, 0)
             .expect("sub-fee-unit ZSA note should remain selectable");
 
         assert!(sel
@@ -996,7 +1201,7 @@ mod tests {
         let f_unit = 5_000u64;
 
         // First recipient has 200_000, fee will be well under that
-        let sel = select_notes(&notes, &outputs, f_unit, false, true, 200_000, ALL_POOLS)
+        let sel = select_notes(&notes, &outputs, f_unit, false, true, 200_000, ALL_POOLS, 0)
             .expect("should find a feasible selection");
 
         // With recipient_pays_fee, target = output_sum (no fee added)
@@ -1044,6 +1249,7 @@ mod tests {
             true,
             106_000,
             ALL_POOLS,
+            0,
         )
         .expect("should find a feasible selection");
         assert_eq!((everything.inputs.len(), everything.fee), (2, 20_000));
@@ -1056,6 +1262,7 @@ mod tests {
             false,
             86_000,
             ALL_POOLS,
+            0,
         )
         .expect("should find a feasible selection");
         assert_eq!((plain.inputs.len(), plain.fee), (1, 10_000));
@@ -1087,6 +1294,7 @@ mod tests {
                 recipient_pays_fee,
                 requested,
                 ALL_POOLS & !1,
+                0,
             )
             .expect("both notes cover it");
 
@@ -1134,7 +1342,7 @@ mod tests {
         let f_unit = 5_000u64;
 
         // First recipient only has 1_000 zats — fee will exceed that
-        let result = select_notes(&notes, &outputs, f_unit, false, true, 1_000, ALL_POOLS);
+        let result = select_notes(&notes, &outputs, f_unit, false, true, 1_000, ALL_POOLS, 0);
         // Should still work if it can find a change pool where fee <= 1000,
         // but with 4 pools and enough notes the min fee is >= 10000.
         // This may or may not find a solution depending on fee structure.
@@ -1162,7 +1370,7 @@ mod tests {
         }];
         let f_unit = 5_000u64;
 
-        let result = select_notes(&notes, &outputs, f_unit, false, false, 0, ALL_POOLS);
+        let result = select_notes(&notes, &outputs, f_unit, false, false, 0, ALL_POOLS, 0);
         assert!(
             result.is_none(),
             "should return None for insufficient funds"
@@ -1203,6 +1411,8 @@ mod tests {
             migration: false,
             recipient_pays_fee: false,
             first_recipient_amount: 0,
+            first_recipient_pool: None,
+            closed_pools: 0,
             change_pools: ALL_POOLS,
         };
         let state = State {
@@ -1216,7 +1426,7 @@ mod tests {
         };
 
         assert_eq!(zsa_orchard_actions(&state, &ctx, Some(2)), Some(4));
-        assert_eq!(fee_for_change_pool(&state, &ctx, 2), 20_000);
+        assert_eq!(fee_for_change_pool(&state, &ctx, 2), Some(20_000));
     }
 
     #[test]
@@ -1247,7 +1457,7 @@ mod tests {
             asset_index: 1,
         }];
 
-        let selection = select_notes(&notes, &outputs, 5_000, false, false, 0, ALL_POOLS)
+        let selection = select_notes(&notes, &outputs, 5_000, false, false, 0, ALL_POOLS, 0)
             .expect("ZSA transfer should be selectable");
 
         // One ZEC spend pairs with ZEC change. The ZSA spend needs one
@@ -1270,6 +1480,8 @@ mod tests {
             migration: false,
             recipient_pays_fee: false,
             first_recipient_amount: 0,
+            first_recipient_pool: None,
+            closed_pools: 0,
             change_pools: ALL_POOLS,
         };
         let state = State {
@@ -1287,7 +1499,7 @@ mod tests {
         let (turnstile, change_pool) = evaluate_privacy(&state, &ctx);
         assert_eq!(turnstile, 140_000);
         assert_eq!(change_pool, 1);
-        assert_eq!(fee_for_change_pool(&state, &ctx, change_pool), 20_000);
+        assert_eq!(fee_for_change_pool(&state, &ctx, change_pool), Some(20_000));
     }
 
     #[test]
@@ -1303,6 +1515,8 @@ mod tests {
             migration: false,
             recipient_pays_fee: false,
             first_recipient_amount: 0,
+            first_recipient_pool: None,
+            closed_pools: 0,
             change_pools: 0b1101,
         };
         let state = State {
@@ -1392,6 +1606,9 @@ mod tests {
         input_pools
     }
 
+    /// Every mask in [`PCASH_SOURCE_MASKS`] stays fundable for every consensus-eligible recipient
+    /// pool under `max_spendable_from_pools`. Under ZIP 219 (NU8+), Sapling-only recipients can
+    /// only be funded by masks containing Sapling with `sapling_total >= max`.
     #[tokio::test]
     async fn max_spendable_from_pools_every_source_mask_is_fundable_for_every_recipient_pool() {
         let mut connection = account_with_notes_in_every_pool().await;
@@ -1439,7 +1656,8 @@ mod tests {
                         false,
                         false,
                         max,
-                        ALL_POOLS
+                        ALL_POOLS,
+                        0,
                     )
                     .is_some(),
                     "{name}: {max} zats is not fundable for a recipient in pool {recipient_pool}"
@@ -1479,5 +1697,467 @@ mod tests {
 
             assert_eq!(without_discarded, advertised, "{name}");
         }
+    }
+
+    #[test]
+    fn zip219_rejects_sapling_inflow_and_multi_recipient_ordering_regression() {
+        let notes = vec![
+            Note {
+                pool: 0,
+                amount: 10_000,
+                pool_index: 0,
+                asset_index: 0,
+            },
+            Note {
+                pool: 1,
+                amount: 3_000,
+                pool_index: 0,
+                asset_index: 0,
+            },
+        ];
+
+        // Recipient 0 = Transparent 8k, Recipient 1 = Sapling 5k: recipient_pays_fee deducts 3k
+        // fee from Transparent recipient 0, leaving Sapling output = 5k > Sapling input = 3k
+        // (net Sapling inflow = -2k), so ZIP 219 at NU8 must reject it.
+        let trans_first = vec![
+            Output {
+                pool: 0,
+                amount: 8_000,
+                asset_index: 0,
+            },
+            Output {
+                pool: 1,
+                amount: 5_000,
+                asset_index: 0,
+            },
+        ];
+        assert!(
+            select_notes(
+                &notes,
+                &trans_first,
+                1_000,
+                false,
+                true,
+                8_000,
+                ALL_POOLS,
+                CLOSED_SAPLING
+            )
+            .is_none(),
+            "NU8 must reject [Transparent 8k, Sapling 5k] because fee deduction hits recipient 0 (Transparent), not Sapling"
+        );
+        // Same plan allowed before NU8.
+        assert!(select_notes(
+            &notes,
+            &trans_first,
+            1_000,
+            false,
+            true,
+            8_000,
+            ALL_POOLS,
+            0
+        )
+        .is_some());
+
+        // Reversed order [Sapling 5k, Transparent 8k]: recipient_pays_fee deducts 3k fee from
+        // Sapling recipient 0 (delivered = 2k <= Sapling input 3k), so ZIP 219 allows it.
+        let sapling_first = vec![
+            Output {
+                pool: 1,
+                amount: 5_000,
+                asset_index: 0,
+            },
+            Output {
+                pool: 0,
+                amount: 8_000,
+                asset_index: 0,
+            },
+        ];
+        let sel = select_notes(
+            &notes,
+            &sapling_first,
+            1_000,
+            false,
+            true,
+            5_000,
+            ALL_POOLS,
+            CLOSED_SAPLING,
+        )
+        .expect("[Sapling 5k, Transparent 8k] with recipient_pays_fee is ZIP-219 valid");
+        assert_eq!(sel.fee, 3_000);
+    }
+
+    #[test]
+    fn zip219_solves_both_beam_counterexamples() {
+        // Counterexample A: T: 3M, I: 2M, S: 1M, 24×I: 10k.
+        // For Output = Sapling 100k, S: 1M ranks 26th (< beam_width 24) behind T and 24×I: 10k.
+        let mut notes_a = vec![
+            Note {
+                pool: 0,
+                amount: 3_000_000,
+                pool_index: 0,
+                asset_index: 0,
+            },
+            Note {
+                pool: 3,
+                amount: 2_000_000,
+                pool_index: 0,
+                asset_index: 0,
+            },
+            Note {
+                pool: 1,
+                amount: 1_000_000,
+                pool_index: 0,
+                asset_index: 0,
+            },
+        ];
+        for i in 0..24 {
+            notes_a.push(Note {
+                pool: 3,
+                amount: 10_000,
+                pool_index: i + 1,
+                asset_index: 0,
+            });
+        }
+        let out_a = vec![Output {
+            pool: 1,
+            amount: 100_000,
+            asset_index: 0,
+        }];
+        let sel_a = select_notes(
+            &notes_a,
+            &out_a,
+            5_000,
+            false,
+            false,
+            100_000,
+            ALL_POOLS,
+            CLOSED_SAPLING,
+        )
+        .expect(
+            "Counterexample A must select Sapling + shielded fee/change without stalling on 24×I",
+        );
+        let sapling_in_a: u64 = sel_a
+            .inputs
+            .iter()
+            .filter(|n| n.pool == 1)
+            .map(|n| n.amount)
+            .sum();
+        let total_in_a: u64 = sel_a.inputs.iter().map(|n| n.amount).sum();
+        let change_a = total_in_a - 100_000 - sel_a.fee;
+        let sapling_out_a = 100_000 + if sel_a.change_pool == 1 { change_a } else { 0 };
+        assert!(
+            sapling_in_a >= sapling_out_a,
+            "ZIP 219 violated in Counterexample A: s_in={sapling_in_a} < s_out={sapling_out_a}"
+        );
+
+        let out_a_full = vec![Output {
+            pool: 1,
+            amount: 1_000_000,
+            asset_index: 0,
+        }];
+        let sel_a_full = select_notes(
+            &notes_a,
+            &out_a_full,
+            5_000,
+            false,
+            false,
+            1_000_000,
+            ALL_POOLS,
+            CLOSED_SAPLING,
+        )
+        .expect("Counterexample A for 1M Sapling must pair S: 1M with Ironwood fees");
+        let sapling_in_a_full: u64 = sel_a_full
+            .inputs
+            .iter()
+            .filter(|n| n.pool == 1)
+            .map(|n| n.amount)
+            .sum();
+        assert!(sapling_in_a_full >= 1_000_000);
+        assert_ne!(sel_a_full.change_pool, 1);
+
+        // Counterexample B: 26×S: 49.5k, T: 101k, I: 200k.
+        // 1) Output = Sapling 100k with recipient_pays_fee = true: all-notes fee (145k) > 100k,
+        //    so baselines that fail all-notes must still let B&B/Sapling-first succeed.
+        // 2) Output = Sapling 1.2M (recipient_pays_fee = false): needs Sapling notes + I: 200k
+        //    (ranked past beam width 24 by the 26 Sapling notes).
+        let mut notes_b: Vec<Note> = (0..26)
+            .map(|i| Note {
+                pool: 1,
+                amount: 49_500,
+                pool_index: i,
+                asset_index: 0,
+            })
+            .collect();
+        notes_b.push(Note {
+            pool: 0,
+            amount: 101_000,
+            pool_index: 0,
+            asset_index: 0,
+        });
+        notes_b.push(Note {
+            pool: 3,
+            amount: 200_000,
+            pool_index: 0,
+            asset_index: 0,
+        });
+
+        let out_b_rpf = vec![Output {
+            pool: 1,
+            amount: 100_000,
+            asset_index: 0,
+        }];
+        let sel_b_rpf = select_notes(
+            &notes_b,
+            &out_b_rpf,
+            5_000,
+            false,
+            true,
+            100_000,
+            ALL_POOLS,
+            CLOSED_SAPLING,
+        )
+        .expect("Counterexample B with recipient_pays_fee = true must succeed");
+        let s_in_rpf: u64 = sel_b_rpf
+            .inputs
+            .iter()
+            .filter(|n| n.pool == 1)
+            .map(|n| n.amount)
+            .sum();
+        assert!(s_in_rpf >= 100_000 - sel_b_rpf.fee);
+
+        let out_b_full = vec![Output {
+            pool: 1,
+            amount: 1_200_000,
+            asset_index: 0,
+        }];
+        let sel_b_full = select_notes(
+            &notes_b,
+            &out_b_full,
+            5_000,
+            false,
+            false,
+            1_200_000,
+            ALL_POOLS,
+            CLOSED_SAPLING,
+        )
+        .expect("Counterexample B for 1.2M Sapling must pair Sapling with I: 200k");
+        let s_in_full: u64 = sel_b_full
+            .inputs
+            .iter()
+            .filter(|n| n.pool == 1)
+            .map(|n| n.amount)
+            .sum();
+        let total_in_full: u64 = sel_b_full.inputs.iter().map(|n| n.amount).sum();
+        let change_full = total_in_full - 1_200_000 - sel_b_full.fee;
+        let s_out_full = 1_200_000
+            + if sel_b_full.change_pool == 1 {
+                change_full
+            } else {
+                0
+            };
+        assert!(
+            s_in_full >= s_out_full,
+            "ZIP 219 violated: s_in={s_in_full} < s_out={s_out_full}"
+        );
+    }
+
+    #[test]
+    fn zip219_beam_retains_large_fee_note_amid_many_small_notes() {
+        // Review F2: 3×1,100 S, 1×10,000 T, and 24×1,200 T paying 3,500 Sapling with
+        // recipient_pays_fee = true must retain 10,000 T inside the beam rather than evicting it
+        // behind the 24 smaller 1,200 T notes.
+        let make = |pool, amount, pool_index| Note {
+            pool,
+            amount,
+            pool_index,
+            asset_index: 0,
+        };
+        let mut notes = vec![
+            make(1, 1_100, 0),
+            make(1, 1_100, 1),
+            make(1, 1_100, 2),
+            make(0, 10_000, 0),
+        ];
+        for i in 1..=24 {
+            notes.push(make(0, 1_200, i));
+        }
+        let outputs = vec![Output {
+            pool: 1,
+            amount: 3_500,
+            asset_index: 0,
+        }];
+        let sel = select_notes(
+            &notes,
+            &outputs,
+            1_000,
+            false,
+            true,
+            3_500,
+            ALL_POOLS,
+            CLOSED_SAPLING,
+        )
+        .expect("beam must keep large 10k T note alongside Sapling notes");
+        let s_in: u64 = sel
+            .inputs
+            .iter()
+            .filter(|n| n.pool == 1)
+            .map(|n| n.amount)
+            .sum();
+        assert!(
+            s_in >= 3_500 - sel.fee,
+            "ZIP 219 violated: s_in={s_in} < delivered={}",
+            3_500 - sel.fee
+        );
+        assert!(sel.inputs.iter().any(|n| n.pool == 0 && n.amount == 10_000));
+    }
+
+    #[test]
+    fn compute_fee_counts_orchard_v3_without_cross_address_pairing() {
+        // 1 Sapling in/out (2 actions) + 2 legacy Orchard inputs & 1 Orchard change output.
+        // Without cross-address pairing (Orchard V3 / migration), Orchard counts 2 + 1 = 3 actions,
+        // giving 5 actions = 5,000 zats instead of max(2, 1) = 2 (4,000 zats).
+        let n_inputs: [u32; 4] = [0, 1, 2, 0];
+        let n_outputs: [u32; 4] = [0, 1, 0, 0];
+        assert_eq!(
+            compute_fee(&n_inputs, &n_outputs, Some(2), 1_000, true, None),
+            5_000
+        );
+        assert_eq!(
+            compute_fee(&n_inputs, &n_outputs, Some(2), 1_000, false, None),
+            4_000
+        );
+    }
+
+    #[test]
+    fn nu8_closed_pools_skip_legacy_orchard_and_pick_ironwood_change() {
+        let notes = vec![Note {
+            pool: 0,
+            amount: 100_000,
+            pool_index: 0,
+            asset_index: 0,
+        }];
+        let outputs = vec![Output {
+            pool: 0,
+            amount: 50_000,
+            asset_index: 0,
+        }];
+        let shielded_only = ALL_POOLS & !1;
+        // Without legacy Orchard closed, tie-breaker picks pool 2 (Legacy Orchard).
+        let unclosed = select_notes(
+            &notes,
+            &outputs,
+            1_000,
+            true,
+            false,
+            50_000,
+            shielded_only,
+            CLOSED_SAPLING,
+        )
+        .expect("unclosed legacy Orchard selects pool 2");
+        assert_eq!(unclosed.change_pool, 2);
+
+        // With both Sapling and legacy Orchard closed, shielded change must enter Ironwood (pool 3).
+        let sel = select_notes(
+            &notes,
+            &outputs,
+            1_000,
+            true,
+            false,
+            50_000,
+            shielded_only,
+            CLOSED_SAPLING | CLOSED_LEGACY_ORCHARD,
+        )
+        .expect("Ironwood change must be selected when legacy Orchard is closed");
+        assert_eq!(sel.change_pool, 3);
+    }
+
+    #[test]
+    fn legacy_orchard_closed_still_allows_spending_legacy_orchard_with_change() {
+        let notes = vec![Note {
+            pool: 2,
+            amount: 100_000,
+            pool_index: 0,
+            asset_index: 0,
+        }];
+        let outputs = vec![Output {
+            pool: 0,
+            amount: 50_000,
+            asset_index: 0,
+        }];
+        let sel = select_notes(
+            &notes,
+            &outputs,
+            1_000,
+            true,
+            false,
+            50_000,
+            1 << 2,
+            CLOSED_SAPLING | CLOSED_LEGACY_ORCHARD,
+        )
+        .expect("spending 100k legacy Orchard with 45k change has non-negative net value balance");
+        assert_eq!(sel.change_pool, 2);
+    }
+
+    #[test]
+    fn insufficient_aggregate_funds_short_circuits_before_branch_and_bound() {
+        let notes: Vec<Note> = (0..30)
+            .map(|i| Note {
+                pool: 2,
+                amount: 1_000 + i as u64,
+                pool_index: i,
+                asset_index: 0,
+            })
+            .collect();
+        let outputs = vec![Output {
+            pool: 2,
+            amount: 100_000,
+            asset_index: 0,
+        }];
+        let (sel, nodes) =
+            select_notes_with_stats(&notes, &outputs, 1_000, false, false, 0, ALL_POOLS, 0);
+        assert!(sel.is_none());
+        assert_eq!(nodes, 0, "insufficient ZEC must short-circuit before B&B");
+
+        // Sufficient ZEC, insufficient ZSA asset 1.
+        let mut zsa_notes = notes;
+        zsa_notes.push(Note {
+            pool: 2,
+            amount: 200_000,
+            pool_index: 30,
+            asset_index: 0,
+        });
+        zsa_notes.push(Note {
+            pool: 2,
+            amount: 100,
+            pool_index: 31,
+            asset_index: 1,
+        });
+        let zsa_outputs = vec![
+            Output {
+                pool: 2,
+                amount: 10_000,
+                asset_index: 0,
+            },
+            Output {
+                pool: 2,
+                amount: 200,
+                asset_index: 1,
+            },
+        ];
+        let (zsa_sel, zsa_nodes) = select_notes_with_stats(
+            &zsa_notes,
+            &zsa_outputs,
+            1_000,
+            false,
+            false,
+            0,
+            ALL_POOLS,
+            0,
+        );
+        assert!(zsa_sel.is_none());
+        assert_eq!(
+            zsa_nodes, 0,
+            "insufficient ZSA must short-circuit before B&B"
+        );
     }
 }

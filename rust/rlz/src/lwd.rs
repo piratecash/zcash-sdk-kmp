@@ -57,9 +57,9 @@ pub struct CompactTx {
     /// Ironwood actions (canonical)
     #[prost(message, repeated, tag = "9")]
     pub ironwood_actions: ::prost::alloc::vec::Vec<CompactOrchardAction>,
-    /// ZSA issuance actions
-    #[prost(message, repeated, tag = "10")]
-    pub issuances: ::prost::alloc::vec::Vec<CompactIssuance>,
+    /// ZSA issuance actions (or opaque tag-10 bytes such as NU8 pqVin on non-ZSA chains)
+    #[prost(bytes = "vec", repeated, tag = "10")]
+    pub issuances: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
 }
 /// CompactIssueNote carries the unencrypted note fields for a single note
 /// within an IssueAction.

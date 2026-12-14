@@ -12,6 +12,13 @@ use crate::Client;
 #[cfg(feature = "flutter")]
 use flutter_rust_bridge::frb;
 
+pub use crate::pay::plan::is_sapling_closed;
+
+/// Whether ZIP 219 has closed Sapling pool deposits at `target_height` for `coin`'s network.
+pub fn is_sapling_closed_for_coin(coin: u8, target_height: u32) -> bool {
+    is_sapling_closed(&crate::api::coin::network_from_coin(coin), target_height)
+}
+
 #[cfg_attr(feature = "flutter", frb)]
 pub async fn init_datadir(directory: &str) -> Result<()> {
     crate::api::coin::init_datadir(directory).await

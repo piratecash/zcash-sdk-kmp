@@ -8,8 +8,18 @@
 
 use orchard;
 use sapling_crypto;
-use zcash_transparent::keys::TransparentKeyScope;
+use zcash_keys::keys::transparent::TransparentKeyScope;
+use zcash_transparent::bundle::OutPoint;
 use zip32;
+
+/// Serializes a transparent [`OutPoint`] in the 36-byte wire order (`txid || vout_le`) used as
+/// the SQLite `notes.nullifier` key and spend-tracking key.
+pub(crate) fn outpoint_bytes(outpoint: &OutPoint) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(36);
+    bytes.extend_from_slice(outpoint.hash());
+    bytes.extend_from_slice(&outpoint.n().to_le_bytes());
+    bytes
+}
 
 // ── ScopeExt ──────────────────────────────────────────────────────────────
 

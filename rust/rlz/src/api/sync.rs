@@ -66,7 +66,8 @@ pub async fn balance_breakdown(confirmations: u32, c: &Coin) -> Result<PoolBalan
 }
 
 /// A conservative lower bound on what is spendable from `pool_mask` alone, fundable
-/// for any single recipient pool. A same-pool send can afford more.
+/// for any consensus-eligible single recipient pool (under ZIP 219 / NU8+, Sapling recipients
+/// cannot accept net inflows from non-Sapling pools). A same-pool send can afford more.
 pub async fn max_spendable_from_pools(confirmations: u32, pool_mask: u8, c: &Coin) -> Result<u64> {
     let mut connection = c.get_connection().await?;
     let account = c.account;

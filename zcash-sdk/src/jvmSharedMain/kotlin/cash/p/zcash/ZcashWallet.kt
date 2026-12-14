@@ -492,8 +492,9 @@ public class ZcashWallet private constructor(
     /**
      * A conservative lower bound on what [id] can spend using only [pools], in zatoshi.
      *
-     * Not the exact maximum: the amount stays fundable whichever pool the recipient's address
-     * belongs to, so a send that stays inside [pools] can afford slightly more.
+     * Not the exact maximum: the amount stays fundable for every consensus-eligible recipient pool
+     * (after ZIP 219 / NU8 activation, Sapling recipients cannot accept net inflows from non-Sapling
+     * pools), so a send that stays inside [pools] can afford slightly more.
      */
     public suspend fun maxSpendable(id: Int, pools: PoolSet, confirmations: Int): Long {
         require(confirmations >= 0) { "Confirmations must not be negative: $confirmations" }
@@ -527,7 +528,11 @@ public class ZcashWallet private constructor(
         PreparedTransaction(bytes)
     }
 
-    /** What sending all spendable ZEC in [options] to [address] delivers; zero if it cannot pay the fee. */
+    /**
+     * What sending all spendable ZEC in [options] to [address] delivers; zero if it cannot pay the fee.
+     * Plans with `smartTransparent = false`, so the quote replays identically via `prepare(amount + fee,
+     * options.copy(recipientPaysFee = true, smartTransparent = false))`.
+     */
     public suspend fun maxSendable(
         account: Int,
         address: String,

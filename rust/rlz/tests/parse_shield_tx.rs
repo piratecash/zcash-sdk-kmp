@@ -27,6 +27,7 @@ fn parse_shield_tx() {
         nu6_3: None,
         zsa: None,
         nu7: None,
+        nu8: None,
         orchard_mode: OrchardMode::Normal,
     };
 
@@ -44,9 +45,9 @@ fn parse_shield_tx() {
 
     println!("\n=== Transparent Bundle ===");
     if let Some(tb) = tx.transparent_bundle() {
-        println!("vins: {}", tb.vin.len());
-        println!("vouts: {}", tb.vout.len());
-        for (i, vout) in tb.vout.iter().enumerate() {
+        println!("vins: {}", tb.vin().len());
+        println!("vouts: {}", tb.vout().len());
+        for (i, vout) in tb.vout().iter().enumerate() {
             println!("  vout[{}]: value={}", i, vout.value().into_u64());
         }
     } else {

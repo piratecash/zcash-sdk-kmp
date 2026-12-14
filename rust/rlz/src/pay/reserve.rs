@@ -1,8 +1,7 @@
 use anyhow::{ensure, Context as _, Result};
 use sqlx::{Connection as _, Row, Sqlite, SqliteConnection, Transaction as SqliteTransaction};
 use zcash_primitives::transaction::{
-    builder::NU7_DEFAULT_TX_EXPIRY_DELTA, Authorized, OrchardBundle, Transaction, TransactionData,
-    TxVersion,
+    builder::NU7_DEFAULT_TX_EXPIRY_DELTA, Authorized, Transaction, TransactionData, TxVersion,
 };
 use zcash_protocol::consensus::BranchId;
 
@@ -27,6 +26,7 @@ pub(crate) fn parse_transaction(raw: &[u8]) -> Result<ParsedTransaction> {
 
 pub(crate) fn read_transaction(raw: &[u8]) -> Result<Transaction> {
     for branch in [
+        BranchId::Nu8,
         BranchId::Zsa,
         BranchId::Nu7,
         BranchId::Nu6_3,
@@ -35,7 +35,7 @@ pub(crate) fn read_transaction(raw: &[u8]) -> Result<Transaction> {
         BranchId::Nu5,
     ] {
         let mut remaining = raw;
-        if let Ok(tx) = Transaction::read(&mut remaining, branch) {
+        if let Ok(tx) = crate::net::read_transaction(&mut remaining, branch) {
             if remaining.is_empty() {
                 return Ok(tx);
             }
@@ -47,8 +47,8 @@ pub(crate) fn read_transaction(raw: &[u8]) -> Result<Transaction> {
 fn parsed_transaction(tx: Transaction) -> ParsedTransaction {
     let txid = tx.txid().as_ref().to_vec();
     let expiry_height = u32::from(tx.expiry_height());
-    let branch =
-        matches!(tx.version(), TxVersion::V5 | TxVersion::V6).then(|| tx.consensus_branch_id());
+    let branch = matches!(tx.version(), TxVersion::V5 | TxVersion::V6 | TxVersion::V7)
+        .then(|| tx.consensus_branch_id());
     let inputs = transaction_inputs(&tx.into_data());
     ParsedTransaction {
         txid,
@@ -61,14 +61,12 @@ fn parsed_transaction(tx: Transaction) -> ParsedTransaction {
 pub(crate) fn transaction_inputs(tx: &TransactionData<Authorized>) -> Vec<Vec<u8>> {
     let mut inputs = Vec::new();
     if let Some(bundle) = tx.transparent_bundle() {
-        for input in &bundle.vin {
-            let mut prevout = Vec::new();
-            input
-                .prevout()
-                .write(&mut prevout)
-                .expect("writing an outpoint to memory cannot fail");
-            inputs.push(prevout);
-        }
+        inputs.extend(
+            bundle
+                .vin()
+                .iter()
+                .map(|input| crate::keys::outpoint_bytes(input.prevout())),
+        );
     }
     if let Some(bundle) = tx.sapling_bundle() {
         inputs.extend(
@@ -79,20 +77,12 @@ pub(crate) fn transaction_inputs(tx: &TransactionData<Authorized>) -> Vec<Vec<u8
         );
     }
     if let Some(bundle) = tx.orchard_bundle() {
-        match bundle {
-            OrchardBundle::OrchardVanilla(bundle) => inputs.extend(
-                bundle
-                    .actions()
-                    .iter()
-                    .map(|action| action.nullifier().to_bytes().to_vec()),
-            ),
-            OrchardBundle::OrchardZSA(bundle) => inputs.extend(
-                bundle
-                    .actions()
-                    .iter()
-                    .map(|action| action.nullifier().to_bytes().to_vec()),
-            ),
-        }
+        inputs.extend(
+            bundle
+                .actions()
+                .iter()
+                .map(|action| action.nullifier().to_bytes().to_vec()),
+        );
     }
     if let Some(bundle) = tx.ironwood_bundle() {
         inputs.extend(
@@ -636,9 +626,11 @@ pub(crate) mod tests {
     }
 
     /// Spends output 0 of transaction `[prevout; 32]` for each entry; returns the serialized outpoints.
-    fn transparent_spend_of(prevouts: &[u8]) -> (Bundle<TransparentAuthorized>, Vec<Vec<u8>>) {
-        let bundle = Bundle {
-            vin: prevouts
+    fn transparent_spend_of(
+        prevouts: &[u8],
+    ) -> (Bundle<TransparentAuthorized, Zatoshis>, Vec<Vec<u8>>) {
+        let bundle = Bundle::from_legacy_parts(
+            prevouts
                 .iter()
                 .map(|prevout| {
                     TxIn::from_parts(
@@ -648,25 +640,18 @@ pub(crate) mod tests {
                     )
                 })
                 .collect(),
-            vout: vec![],
-            authorization: TransparentAuthorized,
-        };
+            vec![],
+            TransparentAuthorized,
+        );
         let inputs = bundle
-            .vin
+            .vin()
             .iter()
-            .map(|input| {
-                let mut outpoint = Vec::new();
-                input
-                    .prevout()
-                    .write(&mut outpoint)
-                    .expect("serialize outpoint");
-                outpoint
-            })
+            .map(|input| crate::keys::outpoint_bytes(input.prevout()))
             .collect();
         (bundle, inputs)
     }
 
-    fn transparent_spend() -> (Bundle<TransparentAuthorized>, Vec<u8>) {
+    fn transparent_spend() -> (Bundle<TransparentAuthorized, Zatoshis>, Vec<u8>) {
         let (bundle, mut inputs) = transparent_spend_of(&[1]);
         (bundle, inputs.remove(0))
     }
@@ -674,7 +659,7 @@ pub(crate) mod tests {
     fn v6_transaction(
         branch: BranchId,
         expiry_height: u32,
-        bundle: Bundle<TransparentAuthorized>,
+        bundle: Bundle<TransparentAuthorized, Zatoshis>,
     ) -> Vec<u8> {
         v6_transaction_with_sapling(branch, expiry_height, bundle, None)
     }
@@ -682,14 +667,13 @@ pub(crate) mod tests {
     fn v6_transaction_with_sapling(
         branch: BranchId,
         expiry_height: u32,
-        bundle: Bundle<TransparentAuthorized>,
+        bundle: Bundle<TransparentAuthorized, Zatoshis>,
         sapling: Option<sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>>,
     ) -> Vec<u8> {
         serialize(TransactionData::<Authorized>::from_parts_v6(
             branch,
             0,
             expiry_height.into(),
-            Zatoshis::ZERO,
             Some(bundle),
             sapling,
             None,
@@ -701,7 +685,7 @@ pub(crate) mod tests {
     /// an arbitrary Sapling bundle.
     pub(crate) fn nu6_3_transaction(
         expiry_height: u32,
-        bundle: Bundle<TransparentAuthorized>,
+        bundle: Bundle<TransparentAuthorized, Zatoshis>,
         shielded: bool,
     ) -> Vec<u8> {
         let mut runner = TestRunner::deterministic();
@@ -728,10 +712,10 @@ pub(crate) mod tests {
     pub(crate) fn padded_spend_transaction(prevout: u8, expiry_height: u32) -> (Vec<u8>, Vec<u8>) {
         let (bundle, mut inputs) = transparent_spend_of(&[prevout]);
         let mut runner = TestRunner::deterministic();
-        let strategy = orchard_testing::arb_bundle_for_branch(TxVersion::V6, BranchId::Nu6_3);
+        let strategy = orchard_testing::arb_bundle_for_version(TxVersion::V6);
         let orchard = loop {
             match draw(&strategy, &mut runner) {
-                Some(OrchardBundle::OrchardVanilla(bundle)) if bundle.flags().spends_enabled() => {
+                Some(bundle) if bundle.flags().spends_enabled() => {
                     break bundle;
                 }
                 _ => {}
@@ -741,7 +725,6 @@ pub(crate) mod tests {
             BranchId::Nu6_3,
             0,
             expiry_height.into(),
-            Zatoshis::ZERO,
             Some(bundle),
             None,
             Some(orchard),
@@ -841,7 +824,6 @@ pub(crate) mod tests {
     fn parse_transaction_zsa_transparent_spend_returns_serialized_outpoint() {
         let (bundle, expected) = transparent_spend();
         let raw = serialize(TransactionData::<Authorized>::from_parts_zsa(
-            BranchId::Zsa,
             0,
             0u32.into(),
             Zatoshis::ZERO,
@@ -873,7 +855,6 @@ pub(crate) mod tests {
             BranchId::Nu6_3,
             0,
             0u32.into(),
-            Zatoshis::ZERO,
             None,
             Some(bundle),
             None,
@@ -889,10 +870,10 @@ pub(crate) mod tests {
     #[test]
     fn parse_transaction_orchard_spend_returns_nullifier() {
         let mut runner = TestRunner::deterministic();
-        let strategy = orchard_testing::arb_bundle_for_branch(TxVersion::V6, BranchId::Nu6_3);
+        let strategy = orchard_testing::arb_bundle_for_version(TxVersion::V6);
         let bundle = loop {
             match draw(&strategy, &mut runner) {
-                Some(OrchardBundle::OrchardVanilla(bundle)) if bundle.flags().spends_enabled() => {
+                Some(bundle) if bundle.flags().spends_enabled() => {
                     break bundle;
                 }
                 _ => {}
@@ -903,7 +884,6 @@ pub(crate) mod tests {
             BranchId::Nu6_3,
             0,
             0u32.into(),
-            Zatoshis::ZERO,
             None,
             None,
             Some(bundle),
@@ -919,8 +899,7 @@ pub(crate) mod tests {
     #[test]
     fn parse_transaction_ironwood_spend_returns_nullifier() {
         let mut runner = TestRunner::deterministic();
-        let strategy =
-            orchard_testing::arb_ironwood_bundle_for_branch(TxVersion::V6, BranchId::Nu6_3);
+        let strategy = orchard_testing::arb_ironwood_bundle_for_version(TxVersion::V6);
         let bundle = loop {
             if let Some(bundle) = draw(&strategy, &mut runner) {
                 if bundle.flags().spends_enabled() {
@@ -933,7 +912,6 @@ pub(crate) mod tests {
             BranchId::Nu6_3,
             0,
             0u32.into(),
-            Zatoshis::ZERO,
             None,
             None,
             None,
@@ -1670,17 +1648,19 @@ pub(crate) mod tests {
     fn parse_transaction_records_the_branch_of_v5_and_v6_only() {
         let older_format = |version, branch| {
             let (bundle, _) = transparent_spend();
-            serialize(TransactionData::<Authorized>::from_parts(
-                version,
-                branch,
-                0,
-                0u32.into(),
-                Zatoshis::ZERO,
-                Some(bundle),
-                None,
-                None,
-                None,
-            ))
+            serialize(
+                TransactionData::<Authorized>::from_parts(
+                    version,
+                    branch,
+                    0,
+                    0u32.into(),
+                    Some(bundle),
+                    None,
+                    None,
+                    None,
+                )
+                .expect("from_parts"),
+            )
         };
         let branch_of = |raw: &[u8]| parse_transaction(raw).expect("parse").branch;
 
@@ -1828,6 +1808,26 @@ pub(crate) mod tests {
 
         assert!(!outcome.inputs_released);
         assert_eq!(pending_row_counts(&mut connection, ACCOUNT).await, (1, 1));
+    }
+
+    #[test]
+    fn parse_transaction_nu8_v7_and_rejects_uninterpreted_and_trailing_bytes() {
+        let clean = crate::net::tests::v7_clean_bytes();
+        let parsed = parse_transaction(&clean).expect("clean v7 NU8 tx parses");
+        assert_eq!(parsed.branch, Some(BranchId::Nu8));
+
+        let mut trailing = clean;
+        trailing.push(0x00);
+        assert!(
+            parse_transaction(&trailing).is_err(),
+            "trailing bytes must fail"
+        );
+
+        let opaque = crate::net::tests::v7_opaque_bytes();
+        assert!(
+            parse_transaction(&opaque).is_err(),
+            "uninterpreted v7 bundle must fail closed"
+        );
     }
 
     #[tokio::test]

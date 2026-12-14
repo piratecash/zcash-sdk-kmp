@@ -441,6 +441,7 @@ internal fun parseAddressKind(wire: String): ZcashAddressKind? = when (wire) {
     "sapling" -> ZcashAddressKind.SAPLING
     "unified" -> ZcashAddressKind.UNIFIED
     "tex" -> ZcashAddressKind.TEX
+    "post_quantum" -> ZcashAddressKind.POST_QUANTUM
     "invalid" -> null
     else -> throw ZcashException("Unknown address kind: $wire")
 }
@@ -449,10 +450,18 @@ internal fun parseAddressKind(wire: String): ZcashAddressKind? = when (wire) {
 @Serializable
 internal data class AddressReceiversDto(
     @SerialName("has_transparent") val hasTransparent: Boolean,
+    @SerialName("has_sapling") val hasSapling: Boolean = false,
+    @SerialName("has_orchard") val hasOrchard: Boolean = false,
 )
 
 internal fun parseAddressReceivers(json: String): AddressReceivers =
-    AddressReceivers(nativeJson.decodeFromString<AddressReceiversDto>(json).hasTransparent)
+    nativeJson.decodeFromString<AddressReceiversDto>(json).let {
+        AddressReceivers(
+            hasTransparent = it.hasTransparent,
+            hasSapling = it.hasSapling,
+            hasOrchard = it.hasOrchard,
+        )
+    }
 
 private fun String.toMigrationPhase(): MigrationPhase = when (this) {
     "splitting" -> MigrationPhase.SPLITTING

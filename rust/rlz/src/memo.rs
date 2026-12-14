@@ -10,14 +10,13 @@ use orchard::{
 use sapling_crypto::{keys::PreparedIncomingViewingKey, note_encryption::SaplingDomain};
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use tracing::debug;
-use zcash_address::unified::{self, Container, Encoding};
+use zcash_address::unified::{self, Encoding};
 use zcash_address::ZcashAddress;
 use zcash_keys::{address::UnifiedAddress, encoding::AddressCodec};
 use zcash_note_encryption::note_bytes::NoteBytesData;
 use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
 use zcash_primitives::transaction::{
-    components::sapling::zip212_enforcement, Authorized, OrchardBundle, Transaction,
-    TransactionData,
+    components::sapling::zip212_enforcement, Authorized, Transaction, TransactionData,
 };
 use zcash_protocol::{
     consensus::Parameters,
@@ -200,16 +199,20 @@ fn self_transfer_type(
 
 /// Try ZSA decryption using the raw 612-byte enc_ciphertext with OrchardZSADomain.
 /// Called when vanilla OrchardDomain decryption fails and raw ZSA ciphertext is available.
-fn try_zsa_decrypt(
+fn zsa_action_from_raw(
     action: &orchard::Action<
         <orchard::bundle::Authorized as orchard::bundle::Authorization>::SpendAuth,
     >,
     raw_enc: &[u8],
-    pivk: &orchard::keys::PreparedIncomingViewingKey,
-    ovk: &orchard::keys::OutgoingViewingKey,
-) -> Option<(orchard::Note, orchard::Address, [u8; 512])> {
+) -> Option<(
+    orchard::zsa::OrchardZSADomain,
+    orchard::Action<(), orchard::zsa::OrchardZSADomain>,
+)> {
     use orchard::note::TransmittedNoteCiphertext;
-    use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
+
+    if raw_enc.len() != 612 {
+        return None;
+    }
 
     let vanilla_nc = action.encrypted_note();
 
@@ -236,6 +239,34 @@ fn try_zsa_decrypt(
     let zsa_domain = OrchardZSADomain {
         rho: zsa_action.rho(),
     };
+    Some((zsa_domain, zsa_action))
+}
+
+/// Try incoming-only ZSA note decryption using the raw 612-byte enc_ciphertext.
+pub(crate) fn try_zsa_incoming_decrypt(
+    action: &orchard::Action<
+        <orchard::bundle::Authorized as orchard::bundle::Authorization>::SpendAuth,
+    >,
+    raw_enc: &[u8],
+    pivk: &orchard::keys::PreparedIncomingViewingKey,
+) -> Option<(orchard::Note, orchard::Address, [u8; 512])> {
+    let (zsa_domain, zsa_action) = zsa_action_from_raw(action, raw_enc)?;
+    zcash_note_encryption::try_note_decryption(&zsa_domain, pivk, &zsa_action)
+}
+
+/// Try ZSA decryption using the raw 612-byte enc_ciphertext with OrchardZSADomain.
+/// Called when vanilla OrchardDomain decryption fails and raw ZSA ciphertext is available.
+fn try_zsa_decrypt(
+    action: &orchard::Action<
+        <orchard::bundle::Authorized as orchard::bundle::Authorization>::SpendAuth,
+    >,
+    raw_enc: &[u8],
+    pivk: &orchard::keys::PreparedIncomingViewingKey,
+    ovk: &orchard::keys::OutgoingViewingKey,
+) -> Option<(orchard::Note, orchard::Address, [u8; 512])> {
+    use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
+
+    let (zsa_domain, zsa_action) = zsa_action_from_raw(action, raw_enc)?;
 
     if let Some((note, _address, memo_bytes)) = try_note_decryption(&zsa_domain, pivk, &zsa_action)
     {
@@ -278,7 +309,7 @@ pub async fn decrypt_memo(
     let (height, tx) = fetch_transaction(network, client, txid).await?;
 
     // Extract raw ZSA enc_ciphertexts before consuming tx with into_data()
-    let zsa_raw_ciphertexts = tx.zsa_action_enc_ciphertexts.clone();
+    let zsa_raw_ciphertexts = tx.zsa_action_enc_ciphertexts().to_vec();
 
     let tx_data = tx.into_data();
 
@@ -297,10 +328,10 @@ pub async fn decrypt_memo(
     let domain = SaplingDomain::new(zip212_enforcement);
 
     if let Some(bundle) = tx_data.transparent_bundle() {
-        for _vin in bundle.vin.iter() {
+        for _vin in bundle.vin().iter() {
             fee_manager.add_input(0);
         }
-        for (vout, output) in bundle.vout.iter().enumerate() {
+        for (vout, output) in bundle.vout().iter().enumerate() {
             fee_manager.add_output(0);
             let address = output
                 .recipient_address()
@@ -522,13 +553,8 @@ pub async fn decrypt_memo(
         }};
     }
 
-    if let Some(bundle) = tx_data.orchard_bundle() {
-        match bundle {
-            OrchardBundle::OrchardVanilla(b) => {
-                process_orchard_memo!(b, 2, OrchardDomain);
-            }
-            OrchardBundle::OrchardZSA(_) => {}
-        }
+    if let Some(b) = tx_data.orchard_bundle() {
+        process_orchard_memo!(b, 2, OrchardDomain);
     }
     if let Some(bundle) = tx_data.ironwood_bundle() {
         debug!(
@@ -563,10 +589,9 @@ async fn own_prevout_values(
     let Some(bundle) = tx.transparent_bundle() else {
         return Ok(values);
     };
-    for input in &bundle.vin {
+    for input in bundle.vin() {
         // The "nullifier" of a transparent note is the outpoint that spends it.
-        let mut nullifier = vec![];
-        input.prevout().write(&mut nullifier)?;
+        let nullifier = crate::keys::outpoint_bytes(input.prevout());
         let value: Option<i64> = sqlx::query_scalar(
             "SELECT value FROM notes WHERE account = ? AND pool = 0 AND nullifier = ?",
         )
@@ -607,7 +632,7 @@ async fn process_memo(
     vout: u32,
     memo_bytes: &[u8],
 ) -> Result<()> {
-    debug!("memo bytes: {}", hex::encode(&memo_bytes[0..32]));
+    debug!("memo bytes: {} bytes", memo_bytes.len());
     if let Ok(memo) = Memo::from_bytes(memo_bytes) {
         match memo {
             Memo::Empty => {}
@@ -664,37 +689,31 @@ pub fn expand_address_to_receivers_with_pool(
     addr: &str,
     network: &Network,
 ) -> Result<Vec<(String, u8)>> {
+    let addr = addr.trim();
     // Try to parse as a unified address first
     if let Ok((net, _revision, ua)) = unified::Address::decode(addr) {
         if net != network.network_type() {
             anyhow::bail!("Invalid network for address");
         }
+        let parsed = UnifiedAddress::try_from(ua).map_err(|e| anyhow!(e))?;
+        if matches!(
+            crate::api::account::validate_unified_address(&parsed)?,
+            crate::api::account::ValidatedUaKind::PostQuantumOnly
+        ) {
+            anyhow::bail!("Post-quantum-only unified addresses are not supported");
+        }
         let mut results = Vec::new();
-        for item in ua.items() {
-            match item {
-                unified::Receiver::P2pkh(pkh) => {
-                    let taddr = TransparentAddress::PublicKeyHash(pkh);
-                    results.push((taddr.encode(&network), 0u8));
-                }
-                unified::Receiver::P2sh(sh) => {
-                    let taddr = TransparentAddress::ScriptHash(sh);
-                    results.push((taddr.encode(&network), 0u8));
-                }
-                unified::Receiver::Sapling(s) => {
-                    let saddr = sapling_crypto::PaymentAddress::from_bytes(&s).unwrap();
-                    results.push((saddr.encode(&network), 1u8));
-                }
-                unified::Receiver::Orchard(o) => {
-                    let oaddr = orchard::Address::from_raw_address_bytes(&o)
-                        .into_option()
-                        .unwrap();
-                    let oaddr_ua =
-                        UnifiedAddress::from_receivers(Some(oaddr), None, None, None, None)
-                            .unwrap();
-                    results.push((oaddr_ua.encode(&network), 2u8));
-                }
-                _ => {}
-            }
+        if let Some(zcash_keys::address::TransparentReceiver::Legacy(taddr)) = parsed.transparent()
+        {
+            results.push((taddr.encode(network), 0u8));
+        }
+        if let Some(saddr) = parsed.sapling() {
+            results.push((saddr.encode(network), 1u8));
+        }
+        if let Some(oaddr) = parsed.orchard() {
+            let oaddr_ua = UnifiedAddress::from_receivers(Some(*oaddr), None, None, None, None)
+                .ok_or_else(|| anyhow!("failed to wrap Orchard receiver"))?;
+            results.push((oaddr_ua.encode(network), 2u8));
         }
         if results.is_empty() {
             anyhow::bail!("Address has no recognizable receivers");
@@ -1063,23 +1082,22 @@ mod tests {
     }
 
     fn transparent_transfer_expiring(expiry_height: u32) -> Vec<u8> {
-        let bundle = Bundle {
-            vin: vec![TxIn::from_parts(
+        let bundle = Bundle::<_, Zatoshis>::from_legacy_parts(
+            vec![TxIn::from_parts(
                 OutPoint::new(SPENT_OUTPOINT_HASH, 0),
                 Script::default(),
                 u32::MAX,
             )],
-            vout: vec![TxOut::new(
+            vec![TxOut::new(
                 Zatoshis::const_from_u64(OUTPUT_VALUE),
                 TransparentAddress::PublicKeyHash([7; 20]).script().into(),
             )],
-            authorization: TransparentAuthorized,
-        };
+            TransparentAuthorized,
+        );
         let tx = TransactionData::<Authorized>::from_parts_v6(
             BranchId::Nu6_3,
             0,
             expiry_height.into(),
-            Zatoshis::ZERO,
             Some(bundle),
             None,
             None,
@@ -1238,5 +1256,85 @@ mod tests {
             self_transfer_type(-10_000, 10_000, true, true, false, false),
             12
         );
+    }
+
+    #[test]
+    fn expand_address_to_receivers_with_pool_trims_combined_orchard_pq_ua() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme};
+        use zcash_keys::address::UnifiedAddress;
+
+        let network = Network::Main;
+        let usk = crate::account::tests::test_usk(0);
+        let oaddr = orchard::keys::FullViewingKey::from(usk.orchard().expect("orchard"))
+            .address_at(0u32, orchard::keys::Scope::External);
+        let pq = PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x42; 32]);
+        let combined =
+            UnifiedAddress::from_pq_p2sh_receiver(Some(oaddr), pq, None, None).encode(&network);
+        let canonical_orchard = UnifiedAddress::from_receivers(Some(oaddr), None, None, None, None)
+            .expect("orchard ua")
+            .encode(&network);
+        let padded = format!("  {combined}\n");
+
+        let expanded =
+            expand_address_to_receivers_with_pool(&padded, &network).expect("trimmed UA");
+        assert_eq!(expanded, vec![(canonical_orchard, 2u8)]);
+    }
+
+    #[test]
+    fn expand_address_to_receivers_with_pool_rejects_malformed_and_unsupported_uas() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
+        use zcash_keys::address::UnifiedAddress;
+        use zcash_protocol::consensus::NetworkType;
+
+        let network = Network::Main;
+        let usk = crate::account::tests::test_usk(0);
+        let oaddr = orchard::keys::FullViewingKey::from(usk.orchard().expect("orchard"))
+            .address_at(0u32, orchard::keys::Scope::External);
+        let taddr = TransparentAddress::PublicKeyHash([0x11; 20]);
+
+        let t_only_ua = UnifiedAddress::from_receivers(None, None, Some(taddr), None, None)
+            .expect("t-only")
+            .encode(&network);
+        let expiring_ua = UnifiedAddress::from_receivers(
+            Some(oaddr),
+            None,
+            None,
+            Some(zcash_protocol::consensus::BlockHeight::from_u32(4_000_000)),
+            None,
+        )
+        .expect("expiring")
+        .encode(&network);
+        let pq_only = UnifiedAddress::from_pq_p2sh_receiver(
+            None,
+            PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x42; 32]),
+            None,
+            None,
+        )
+        .encode(&network);
+        let corrupt_orchard = unified::Address::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Receiver::Orchard([0xff; 43]))],
+        )
+        .expect("corrupt orchard container")
+        .encode(&NetworkType::Main);
+        let corrupt_sapling = unified::Address::try_from_items(
+            Revision::R0,
+            vec![Uitem::Data(Receiver::Sapling([0xff; 43]))],
+        )
+        .expect("corrupt sapling container")
+        .encode(&NetworkType::Main);
+
+        for invalid in [
+            t_only_ua,
+            expiring_ua,
+            pq_only,
+            corrupt_orchard,
+            corrupt_sapling,
+        ] {
+            assert!(
+                expand_address_to_receivers_with_pool(&invalid, &network).is_err(),
+                "must return Err without panicking for {invalid}"
+            );
+        }
     }
 }

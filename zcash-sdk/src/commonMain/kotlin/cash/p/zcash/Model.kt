@@ -47,7 +47,7 @@ public data class Addresses(
     val diversifierIndex: Int,
 )
 
-/** The kinds of address the SDK can decode. A UA is [UNIFIED] whatever it holds. */
+/** The kinds of address the SDK can decode. A UA is [UNIFIED] unless PQ-only. */
 public enum class ZcashAddressKind {
     TRANSPARENT,
     SAPLING,
@@ -55,10 +55,17 @@ public enum class ZcashAddressKind {
 
     /** ZIP-320 transparent-source-only address. */
     TEX,
+
+    /** ZIP-273 post-quantum-only unified address with no shielded receiver. */
+    POST_QUANTUM,
 }
 
 /** Which receiver kinds a (possibly unified) address carries. */
-public data class AddressReceivers(val hasTransparent: Boolean)
+public data class AddressReceivers(
+    val hasTransparent: Boolean,
+    val hasSapling: Boolean = false,
+    val hasOrchard: Boolean = false,
+)
 
 public sealed interface SyncState {
     public data object Stopped : SyncState
@@ -450,7 +457,8 @@ public data class SendSummary(
 
 /**
  * What sending the whole balance delivers. To send it, prepare [amount] + [fee] with
- * [PaymentOptions.recipientPaysFee]: a plain plan for [amount] may leave a note behind.
+ * [PaymentOptions.recipientPaysFee] = `true` and `smartTransparent = false` (which `maxSendable`
+ * plans with): a plain plan for [amount] may leave a note behind.
  */
 public data class MaxSendable(
     val amount: Long,

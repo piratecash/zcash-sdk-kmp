@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey, SECRET_KEY_LENGTH};
 use orchard::keys::{FullViewingKey, Scope};
+use rand::rngs::SysRng;
+use rand_core::UnwrapErr;
 use rand_core_legacy::OsRng;
 use reddsa_legacy::frost::redpallas::{
     frost::keys::{KeyPackage, PublicKeyPackage},
@@ -125,7 +127,7 @@ impl Round for DkgRound0 {
             "DKG Round0: generating signing keypair (self_id={}, n={}, t={})",
             input.self_id, input.n, input.t
         );
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         let verifying_key = signing_key.verifying_key();
         info!(
             "DKG Round0: signing keypair generated, public key: {}",

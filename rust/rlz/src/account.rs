@@ -51,12 +51,14 @@ use sapling_crypto::{zip32::DiversifiableFullViewingKey, PaymentAddress};
 use sha2::Sha256;
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection};
 use zcash_keys::{
-    address::UnifiedAddress, encoding::AddressCodec as _, keys::UnifiedAddressRequest,
+    address::UnifiedAddress,
+    encoding::AddressCodec as _,
+    keys::{
+        transparent::{AccountPrivKey, AccountPubKey, NonHardenedChildIndex, TransparentKeyScope},
+        UnifiedAddressRequest,
+    },
 };
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
-use zcash_transparent::keys::{
-    AccountPrivKey, AccountPubKey, NonHardenedChildIndex, TransparentKeyScope,
-};
 use zcash_trees::warp::FragmentAuthPath;
 use zip32::{fingerprint::SeedFingerprint, AccountId};
 
@@ -111,7 +113,10 @@ pub(crate) fn derive_transparent_account_key(
 
     let (xprv_prefix, _) = crate::key::transparent_prefixes(network);
     let mut bytes = xprv_prefix.to_bytes().to_vec();
-    bytes.extend_from_slice(&usk.transparent().to_bytes());
+    let tsk = usk
+        .transparent()
+        .ok_or_else(|| anyhow!("no transparent key"))?;
+    bytes.extend_from_slice(&tsk.to_bytes());
 
     Ok(bs58::encode(bytes).with_check().into_string())
 }
@@ -245,7 +250,9 @@ pub async fn new_account(
 
         if pools & 1 != 0 {
             init_account_transparent(&mut db_tx, account, birth).await?;
-            let tsk = usk.transparent();
+            let tsk = usk
+                .transparent()
+                .ok_or_else(|| anyhow!("no transparent key"))?;
             let tvk = &tsk.to_account_pubkey();
             store_account_transparent_vk(&mut db_tx, account, tvk).await?;
             for di in &[0, dindex] {
@@ -270,7 +277,7 @@ pub async fn new_account(
 
         if pools & 2 != 0 {
             init_account_sapling(network, &mut db_tx, account, birth).await?;
-            let sxsk = usk.sapling();
+            let sxsk = usk.sapling().ok_or_else(|| anyhow!("no sapling key"))?;
             let sxvk = sxsk.to_diversifiable_full_viewing_key();
             let address = derive_sapling_address(network, &sxvk, dindex);
             store_account_sapling_vk(&mut db_tx, account, &sxvk, &address).await?;
@@ -278,7 +285,7 @@ pub async fn new_account(
 
         if pools & 4 != 0 {
             init_account_orchard(network, &mut db_tx, account, birth).await?;
-            let oxsk = usk.orchard();
+            let oxsk = usk.orchard().ok_or_else(|| anyhow!("no orchard key"))?;
             let oxvk = FullViewingKey::from(oxsk);
             store_account_orchard_vk(&mut db_tx, account, &oxvk).await?;
         }
@@ -1158,13 +1165,14 @@ pub async fn get_addresses(
 
     let ua_orchard = UnifiedAddress::from_receivers(oaddr, None, None, None, None);
 
-    let ua = UnifiedAddress::from_receivers(
-        if ua_pools & 4 != 0 { oaddr } else { None },
-        if ua_pools & 2 != 0 { saddr } else { None },
-        if ua_pools & 1 != 0 { taddr } else { None },
-        None,
-        None,
-    );
+    let ua_o = if ua_pools & 4 != 0 { oaddr } else { None };
+    let ua_s = if ua_pools & 2 != 0 { saddr } else { None };
+    let ua_t = if ua_pools & 1 != 0 { taddr } else { None };
+    let ua = if ua_o.is_some() || ua_s.is_some() {
+        UnifiedAddress::from_receivers(ua_o, ua_s, ua_t, None, None)
+    } else {
+        None
+    };
 
     // final fallback if we have a transparent address from a BIP 38 secret key
     let taddr = taddr.map(|x| x.encode(&network)).or(tkeys.address);
@@ -1669,7 +1677,10 @@ pub(crate) mod tests {
     }
 
     fn ephemeral_address(dindex: u32) -> String {
-        let tvk = test_usk(0).transparent().to_account_pubkey();
+        let tvk = test_usk(0)
+            .transparent()
+            .expect("transparent")
+            .to_account_pubkey();
         let (_, address) = derive_transparent_address(&tvk, 2, dindex, false).expect("derive");
         address.encode(&Network::Main)
     }
@@ -1788,7 +1799,7 @@ pub(crate) mod tests {
 
     #[test]
     fn derive_transparent_sk_ephemeral_scope_matches_the_ephemeral_address() {
-        let tsk = test_usk(0).transparent().clone();
+        let tsk = test_usk(0).transparent().expect("transparent").clone();
 
         let sk: [u8; 32] = derive_transparent_sk(&tsk, 2, 3)
             .expect("secret key")
@@ -1803,7 +1814,10 @@ pub(crate) mod tests {
 
     #[test]
     fn derive_transparent_address_hardened_index_is_an_error() {
-        let pubkey = test_usk(0).transparent().to_account_pubkey();
+        let pubkey = test_usk(0)
+            .transparent()
+            .expect("transparent")
+            .to_account_pubkey();
         assert!(derive_transparent_address(&pubkey, 2, 1 << 31, false).is_err());
     }
 
@@ -1817,7 +1831,11 @@ pub(crate) mod tests {
     /// Account-level transparent `xpub` for `test_usk(0)` — the viewing-only counterpart
     /// `watch_only_keys` does not carry, since it only exercises what `new_account` stores.
     pub(crate) fn account_xpub() -> String {
-        let data = test_usk(0).transparent().to_account_pubkey().serialize();
+        let data = test_usk(0)
+            .transparent()
+            .expect("transparent")
+            .to_account_pubkey()
+            .serialize();
         let chain_code: [u8; 32] = data[..32].try_into().expect("chain code");
         let public_key = PublicKey::from_slice(&data[32..]).expect("pubkey");
         let xpub = ExtendedPublicKey::new(
@@ -1836,7 +1854,10 @@ pub(crate) mod tests {
     /// `watch_only_keys` does not carry.
     #[allow(deprecated)]
     pub(crate) fn account_efvk() -> String {
-        let efvk = test_usk(0).sapling().to_extended_full_viewing_key();
+        let efvk = test_usk(0)
+            .sapling()
+            .expect("sapling")
+            .to_extended_full_viewing_key();
         encode_extended_full_viewing_key(
             zcash_keys::constants::hrp_sapling_extended_full_viewing_key(
                 Network::Main.network_type(),
@@ -1854,7 +1875,9 @@ pub(crate) mod tests {
             .to_seed("");
 
         let mut wif = vec![0x80u8];
-        wif.extend_from_slice(&derive_transparent_sk(usk.transparent(), 0, 0).expect("tsk"));
+        wif.extend_from_slice(
+            &derive_transparent_sk(usk.transparent().expect("transparent"), 0, 0).expect("tsk"),
+        );
         wif.push(0x01);
 
         vec![
@@ -1885,7 +1908,7 @@ pub(crate) mod tests {
                     zcash_keys::constants::hrp_sapling_extended_spending_key(
                         network.network_type(),
                     ),
-                    usk.sapling(),
+                    usk.sapling().expect("sapling"),
                 ),
                 viewing: ("sapling_accounts", "xvk"),
             },
@@ -2071,7 +2094,12 @@ pub(crate) mod tests {
 
         assert_eq!(
             imported_taddr(&exported),
-            account_key_taddr(&test_usk(0).transparent().to_account_pubkey())
+            account_key_taddr(
+                &test_usk(0)
+                    .transparent()
+                    .expect("transparent")
+                    .to_account_pubkey()
+            )
         );
     }
 
@@ -2095,7 +2123,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 imported_taddr(&exported_account_key(phrase, None)),
-                account_key_taddr(&usk.transparent().to_account_pubkey()),
+                account_key_taddr(&usk.transparent().expect("transparent").to_account_pubkey()),
                 "{phrase}"
             );
         }
@@ -2118,7 +2146,7 @@ pub(crate) mod tests {
         assert_ne!(peppered, exported_account_key(TEST_PHRASE, None));
         assert_eq!(
             imported_taddr(&peppered),
-            account_key_taddr(&usk.transparent().to_account_pubkey())
+            account_key_taddr(&usk.transparent().expect("transparent").to_account_pubkey())
         );
     }
 
@@ -2979,6 +3007,7 @@ pub(crate) mod tests {
             let unified_di: u32 = di.try_into().expect("unified diversifier");
             let (di, _) = usk
                 .sapling()
+                .expect("sapling")
                 .to_diversifiable_full_viewing_key()
                 .default_address();
             let sapling_di: u32 = di.try_into().expect("sapling diversifier");
@@ -2990,5 +3019,28 @@ pub(crate) mod tests {
         }
 
         assert!(non_zero > 0, "the sweep must cover non-zero diversifiers");
+    }
+
+    #[tokio::test]
+    async fn get_addresses_transparent_only_omits_unified_address() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+
+        let t_only = get_addresses(&Network::Main, &mut connection, account, 1)
+            .await
+            .expect("get_addresses(ua_pools=1)");
+        assert!(t_only.taddr.is_some());
+        assert!(
+            t_only.ua.is_none(),
+            "transparent-only ua_pools=1 must not emit a transparent-only tu1... UA, got {:?}",
+            t_only.ua
+        );
+
+        let full = get_addresses(&Network::Main, &mut connection, account, 7)
+            .await
+            .expect("get_addresses(ua_pools=7)");
+        assert!(full.ua.is_some());
     }
 }

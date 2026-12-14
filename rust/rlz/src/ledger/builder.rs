@@ -428,7 +428,7 @@ pub async fn sign_transaction<D: Device + Sync, R: Rng + CryptoRng>(
             .unwrap()
             .finish();
 
-        let (pczt, _) = IoFinalizer::new(pczt).finalize_io(&mut rng).unwrap();
+        let pczt = IoFinalizer::new(pczt).finalize_io(&mut rng).unwrap();
 
         let pczt = if !pczt.sapling().spends().is_empty() || !pczt.sapling().outputs().is_empty() {
             let updater = Updater::new(pczt);
@@ -495,8 +495,7 @@ pub async fn sign_transaction<D: Device + Sync, R: Rng + CryptoRng>(
         // `None`; only fetch it when there are spends to serialize.
         let anchor = if stin > 0 {
             Some(
-                pczt
-                    .sapling()
+                pczt.sapling()
                     .anchor()
                     .expect("a Sapling bundle with spends must have an anchor"),
             )
@@ -514,10 +513,8 @@ pub async fn sign_transaction<D: Device + Sync, R: Rng + CryptoRng>(
                     for sin in bundle.spends() {
                         let mut data = vec![];
                         data.write_all(&sin.cv().to_bytes()).unwrap();
-                        data.write_all(
-                            anchor.as_ref().expect("anchor present for Sapling spends"),
-                        )
-                        .unwrap();
+                        data.write_all(anchor.as_ref().expect("anchor present for Sapling spends"))
+                            .unwrap();
                         data.write_all(sin.nullifier().as_ref()).unwrap();
                         let rk_bytes: [u8; 32] = VerificationKeyBytes::from(*sin.rk()).into();
                         data.write_all(&rk_bytes).unwrap();

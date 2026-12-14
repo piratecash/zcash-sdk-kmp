@@ -432,7 +432,7 @@ fn key_derivation(
 }
 
 fn view_transparent_input(
-    input: &zcash_transparent::pczt::Input,
+    input: &zcash_transparent::pczt::Input<zcash_protocol::value::Zatoshis>,
     account: &Account,
 ) -> Result<ExternalTransparentInput> {
     let derivation = key_derivation(input.bip32_derivation(), account)?
@@ -449,7 +449,7 @@ fn view_transparent_input(
 }
 
 fn view_transparent_output(
-    output: &zcash_transparent::pczt::Output,
+    output: &zcash_transparent::pczt::Output<zcash_protocol::value::Zatoshis>,
     account: &Account,
 ) -> Result<ExternalTransparentOutput> {
     Ok(ExternalTransparentOutput {
@@ -591,7 +591,7 @@ pub(crate) mod tests {
     use sha2::{Digest as _, Sha256};
     use std::convert::Infallible;
     use zcash_keys::encoding::AddressCodec as _;
-    use zcash_keys::keys::{Era, UnifiedSpendingKey};
+    use zcash_keys::keys::{transparent::AccountPrivKey, Era, UnifiedSpendingKey};
     use zcash_primitives::transaction::{
         builder::{BuildConfig, Builder, BundlePadding},
         fees::zip317::FeeRule,
@@ -606,7 +606,6 @@ pub(crate) mod tests {
         address::TransparentAddress,
         builder::{SpendInfo, TransparentInputInfo},
         bundle::{OutPoint, TxOut},
-        keys::AccountPrivKey,
         pczt::Bip32Derivation,
     };
 
@@ -694,9 +693,9 @@ pub(crate) mod tests {
             .expect("derive");
         let usk = UnifiedSpendingKey::from_bytes(Era::Orchard, &bytes).expect("usk");
         DeviceKeys {
-            fvk: FullViewingKey::from(usk.orchard()),
-            ask: SpendAuthorizingKey::from(usk.orchard()),
-            tsk: usk.transparent().clone(),
+            fvk: FullViewingKey::from(usk.orchard().expect("orchard")),
+            ask: SpendAuthorizingKey::from(usk.orchard().expect("orchard")),
+            tsk: usk.transparent().expect("transparent").clone(),
         }
     }
 
@@ -812,7 +811,6 @@ pub(crate) mod tests {
                     ovk.clone(),
                     to,
                     value,
-                    AssetBase::zatoshi(),
                     MemoBytes::empty(),
                 ),
                 ShieldedPool::Ironwood => builder.add_ironwood_output::<Infallible>(
@@ -829,7 +827,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let ironwood_spend = built.ironwood_meta.spend_action_index(0);
@@ -859,7 +856,7 @@ pub(crate) mod tests {
             })
             .expect("update")
             .finish();
-        let (pczt, _) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
 
@@ -1273,7 +1270,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         Creator::build_from_parts(built.pczt_parts).expect("creator")
@@ -1337,7 +1333,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(built.pczt_parts).expect("creator");

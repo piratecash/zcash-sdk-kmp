@@ -1,5 +1,9 @@
 use super::error::{Error, Result};
-use zcash_address::ZcashAddress;
+use zcash_address::{
+    unified::{self, Encoding as _},
+    ZcashAddress,
+};
+use zcash_keys::address::{TransparentReceiver, UnifiedAddress};
 use zcash_protocol::{PoolType, ShieldedPool};
 
 // A bit field to represent the pools that a transaction can use
@@ -70,6 +74,36 @@ impl PoolMask {
     }
 
     pub fn from_address(address: &str) -> Result<Self> {
+        let address = address.trim();
+        if let Ok((_net, _rev, ua)) = unified::Address::decode(address) {
+            let ua = UnifiedAddress::try_from(ua)
+                .map_err(|e| anyhow::anyhow!("Invalid unified address: {e}"))?;
+            if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+                return Err(anyhow::anyhow!(
+                    "Unified addresses with expiry metadata are not supported"
+                )
+                .into());
+            }
+            let has_orchard = ua.has_orchard();
+            let has_sapling = ua.has_sapling();
+            if !has_orchard && !has_sapling {
+                if ua.has_pq_p2sh() {
+                    return Err(Error::PostQuantumAddressNotSupported);
+                }
+                return Err(anyhow::anyhow!("Address has no shielded receivers").into());
+            }
+            let mut pool_mask = 0u8;
+            if matches!(ua.transparent(), Some(TransparentReceiver::Legacy(_))) {
+                pool_mask |= 1;
+            }
+            if has_sapling {
+                pool_mask |= 2;
+            }
+            if has_orchard {
+                pool_mask |= 4 | 8; // I and O share the same addresses
+            }
+            return Ok(PoolMask(pool_mask));
+        }
         let address = ZcashAddress::try_from_encoded(address).map_err(anyhow::Error::from)?;
         let mut pool_mask = 0u8;
         if address.can_receive_as(PoolType::Transparent) {

@@ -32,6 +32,14 @@ public class ZcashException(
     public val texRefusal: TexRefusal?
         get() = refusalCode(TEX_MARKER)?.let { code -> TexRefusal.entries.firstOrNull { it.code == code } }
 
+    /** Set when ZIP 219 rejected a Sapling deposit at or after NU8 activation. */
+    public val saplingPoolClosed: Boolean
+        get() = "[sapling-closed]" in message.orEmpty()
+
+    /** Set when ZIP 273 rejected a post-quantum receiver not yet supported by the SDK. */
+    public val postQuantumAddress: Boolean
+        get() = "[post-quantum-address]" in message.orEmpty()
+
     private fun refusalCode(marker: Regex): String? = marker.find(message.orEmpty())?.groupValues?.get(1)
 }
 

@@ -10,11 +10,13 @@ use sqlx::{sqlite::SqliteRow, Column, Connection, Row, SqliteConnection, TypeInf
 use tracing::debug;
 use zcash_keys::{
     encoding::AddressCodec,
-    keys::sapling::{DiversifiableFullViewingKey, ExtendedSpendingKey},
+    keys::{
+        sapling::{DiversifiableFullViewingKey, ExtendedSpendingKey},
+        transparent::{AccountPrivKey, AccountPubKey},
+    },
 };
 use zcash_protocol::consensus::NetworkUpgrade;
 use zcash_protocol::consensus::Parameters;
-use zcash_transparent::keys::{AccountPrivKey, AccountPubKey};
 
 use crate::api::account::Folder;
 use crate::api::account::TAddressTxCount;
@@ -2917,6 +2919,7 @@ pub async fn store_sent_addresses(
 ) -> Result<()> {
     let mut tx = connection.begin().await?;
     for address in addresses {
+        let address = address.trim();
         for (receiver, _) in crate::memo::expand_address_to_receivers_with_pool(address, network)? {
             sqlx::query(
                 "INSERT INTO sent_addresses(account, txid, address, receiver)
@@ -3100,7 +3103,9 @@ pub(crate) async fn next_block_cost(
 }
 
 /// A conservative lower bound on what is spendable from `pools`, fundable for ANY
-/// single recipient pool. Not the exact maximum: a same-pool send can afford more.
+/// consensus-eligible single recipient pool (under ZIP 219 / NU8+, Sapling recipients cannot
+/// receive net inflows from non-Sapling pools). Not the exact maximum: a same-pool send can
+/// afford more.
 pub async fn max_spendable_from_pools(
     network: &Network,
     connection: &mut SqliteConnection,

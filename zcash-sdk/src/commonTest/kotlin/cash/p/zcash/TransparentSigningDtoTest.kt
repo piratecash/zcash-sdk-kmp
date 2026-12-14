@@ -133,4 +133,28 @@ class TransparentSigningDtoTest {
     fun parseAddressReceivers_hasTransparentFalse_isParsed() {
         assertFalse(parseAddressReceivers("""{"has_transparent":false}""").hasTransparent)
     }
+
+    @Test
+    fun parseAddressReceivers_allPoolsAndDefaults_areParsed() {
+        val full = parseAddressReceivers(
+            """{"has_transparent":true,"has_sapling":true,"has_orchard":true}""",
+        )
+        assertEquals(AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true), full)
+
+        val legacy = parseAddressReceivers("""{"has_transparent":false}""")
+        assertEquals(AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = false), legacy)
+
+        val orchardOnly = parseAddressReceivers(
+            """{"has_transparent":false,"has_sapling":false,"has_orchard":true}""",
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = true),
+            orchardOnly,
+        )
+    }
+
+    @Test
+    fun parseAddressKind_mapsPostQuantumWireValue() {
+        assertEquals(ZcashAddressKind.POST_QUANTUM, parseAddressKind("post_quantum"))
+    }
 }

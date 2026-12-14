@@ -12,6 +12,10 @@ pub enum Error {
     NoFeasibleSelection,
     #[error("The proposal included a payment to a TEX address and a spend from a shielded input in the same step.")]
     PaysTexFromShielded,
+    #[error("[sapling-closed] Sapling pool deposits are closed after NU8")]
+    SaplingPoolClosed,
+    #[error("[post-quantum-address] Post-quantum addresses are not supported yet")]
+    PostQuantumAddressNotSupported,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]

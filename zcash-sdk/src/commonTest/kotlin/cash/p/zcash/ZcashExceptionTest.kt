@@ -2,7 +2,9 @@ package cash.p.zcash
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 private const val TONIC_DNS_FAILURE =
     "transport error: dns error: dns error: failed to lookup address information: Name or service not known"
@@ -89,6 +91,21 @@ class ZcashExceptionTest {
     fun externalSigningRefusal_otherFailureOrUnknownCode_isNull() {
         assertNull(ZcashException("No feasible note selection found").externalSigningRefusal)
         assertNull(ZcashException("[external-signing:teleport] no").externalSigningRefusal)
+    }
+
+    @Test
+    fun saplingPoolClosed_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[sapling-closed] Sapling pool deposits are closed after NU8").saplingPoolClosed)
+        assertFalse(ZcashException("No feasible note selection found").saplingPoolClosed)
+    }
+
+    @Test
+    fun postQuantumAddress_detectsMarkerAndIgnoresOtherErrors() {
+        val message = "[post-quantum-address] Post-quantum addresses are not supported yet"
+        val error = ZcashException(message)
+        assertTrue(error.postQuantumAddress)
+        assertFalse("zkool" in message.lowercase())
+        assertFalse(ZcashException("No feasible note selection found").postQuantumAddress)
     }
 
     private fun assertCategory(expected: FailureCategory, vararg messages: String) {

@@ -31,7 +31,6 @@ use reddsa_legacy::frost::redpallas::{
 };
 use sqlx::{sqlite::SqliteRow, Connection as _, Row, SqliteConnection};
 use tracing::info;
-use zcash_primitives::transaction::sighash::{PrecomputedSighashData, SignableInput};
 use zcash_protocol::memo::Memo;
 
 use crate::{
@@ -182,6 +181,9 @@ pub async fn init_sign(
         "init_sign: account={}, funding_account={}, coordinator={}",
         account, funding_account, coordinator
     );
+    // Validate parsing and shared shielded sighash before persisting any signing state so a
+    // malformed or unsupported (e.g. v7) PCZT cannot block retries with another package.
+    let _ = parse_and_sighash(&pczt.pczt)?;
     let pczt = bincode::encode_to_vec(pczt, config::legacy()).unwrap();
     sqlx::query("INSERT INTO props(key, value) VALUES ('frost_pczt', ?) ON CONFLICT DO NOTHING")
         .bind(&pczt)
@@ -256,8 +258,8 @@ pub async fn do_sign_impl(
     info!("sign: got DKG params");
     let (spkg, ppkg) = get_keys(connection, account).await?;
     info!("sign: got keys");
-    let pczt = Pczt::parse(&pczt_pkg.pczt).expect("Failed to parse PCZT");
-    let sighash = get_sighash(pczt.clone());
+    let (pczt, sighash) = parse_and_sighash(&pczt_pkg.pczt)?;
+    let sighash = sighash.to_vec();
     let nsigs = (pczt_pkg.orchard_indices.len() + pczt_pkg.ironwood_indices.len()) as u32;
     info!("sign: sighash={}, nsigs={}", hex::encode(&sighash), nsigs);
 
@@ -694,7 +696,10 @@ pub async fn do_sign_impl(
         let mut signer = pczt::roles::signer::Signer::new(pczt).unwrap();
         info!(
             "signer sighash={} get_sighash={}",
-            hex::encode(signer.shielded_sighash()),
+            signer
+                .shielded_sighash()
+                .map(hex::encode)
+                .unwrap_or_else(|e| format!("err:{e:?}")),
             hex::encode(&sighash)
         );
         for (idx, signature) in orchard_sigs.iter().enumerate() {
@@ -753,15 +758,111 @@ pub async fn do_sign_impl(
     Ok(())
 }
 
-fn get_sighash(pczt: Pczt) -> Vec<u8> {
-    let tx = pczt.into_effects().unwrap();
-    // Selects the v5, v6 or ZSA signature hash from the transaction itself.
-    let sighash_data =
-        PrecomputedSighashData::new_zip244(tx).expect("a PCZT holds a v5 or later transaction");
-    let sighash = sighash_data.signature_hash(&SignableInput::Shielded);
-    let sighash: &[u8] = sighash.as_ref();
+fn parse_and_sighash(raw_pczt: &[u8]) -> Result<(Pczt, [u8; 32])> {
+    let pczt = Pczt::parse(raw_pczt).map_err(|e| anyhow::anyhow!("Failed to parse PCZT: {e:?}"))?;
+    let sighash = get_sighash(pczt.clone())?;
+    Ok((pczt, sighash))
+}
+
+fn get_sighash(pczt: Pczt) -> Result<[u8; 32]> {
+    let signer = pczt::roles::signer::Signer::new(pczt)
+        .map_err(|e| anyhow::anyhow!("Failed to initialize PCZT signer: {e:?}"))?;
+    let sighash = signer
+        .shielded_sighash()
+        .map_err(|e| anyhow::anyhow!("PCZT does not have a shared shielded sighash: {e:?}"))?;
     info!("sighash: {}", hex::encode(sighash));
-    sighash.to_vec()
+    Ok(sighash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_sighash;
+
+    #[test]
+    fn get_sighash_rejects_v7_pczt_without_panicking() {
+        let pczt = pczt::roles::creator::Creator::build_from_parts(
+            zcash_primitives::transaction::builder::PcztParts {
+                params: crate::api::coin::Network::Main,
+                version: zcash_primitives::transaction::TxVersion::V7,
+                consensus_branch_id: zcash_protocol::consensus::BranchId::Nu8,
+                lock_time: 0,
+                expiry_height: zcash_protocol::consensus::BlockHeight::from_u32(4_000_000),
+                transparent: None,
+                sapling: None,
+                orchard: None,
+                ironwood: None,
+                orchard_zsa: None,
+                issuance_builder: None,
+            },
+        )
+        .expect("build v7 pczt");
+        let err = get_sighash(pczt).expect_err("v7 PCZT has no shared shielded sighash");
+        assert!(err.to_string().contains("shielded sighash"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn init_sign_rejects_v7_pczt_without_persisting_and_allows_retry_with_v6() {
+        let mut connection = crate::db::tests::memory_db().await;
+        let pczt_pkg = |version: zcash_primitives::transaction::TxVersion,
+                        branch: zcash_protocol::consensus::BranchId| {
+            let pczt = pczt::roles::creator::Creator::build_from_parts(
+                zcash_primitives::transaction::builder::PcztParts {
+                    params: crate::api::coin::Network::Main,
+                    version,
+                    consensus_branch_id: branch,
+                    lock_time: 0,
+                    expiry_height: zcash_protocol::consensus::BlockHeight::from_u32(4_000_000),
+                    transparent: None,
+                    sapling: None,
+                    orchard: None,
+                    ironwood: None,
+                    orchard_zsa: None,
+                    issuance_builder: None,
+                },
+            )
+            .expect("build pczt")
+            .serialize()
+            .expect("serialize");
+            crate::api::pay::PcztPackage {
+                pczt,
+                n_spends: [0; 4],
+                sapling_indices: vec![],
+                orchard_indices: vec![],
+                ironwood_indices: vec![],
+                can_sign: true,
+                can_broadcast: true,
+                price: None,
+                category: None,
+                is_issuance: false,
+                follow_up: None,
+            }
+        };
+
+        let v7_pkg = pczt_pkg(
+            zcash_primitives::transaction::TxVersion::V7,
+            zcash_protocol::consensus::BranchId::Nu8,
+        );
+        super::init_sign(&mut connection, 1, 1, 1, &v7_pkg)
+            .await
+            .expect_err("init_sign must reject v7 PCZT without shared shielded sighash");
+        assert!(
+            !super::is_signing_in_progress(&mut connection)
+                .await
+                .expect("is_signing_in_progress"),
+            "rejected v7 init_sign must not leave persistent signing state"
+        );
+
+        let v6_pkg = pczt_pkg(
+            zcash_primitives::transaction::TxVersion::V6,
+            zcash_protocol::consensus::BranchId::Nu6_3,
+        );
+        super::init_sign(&mut connection, 1, 1, 1, &v6_pkg)
+            .await
+            .expect("subsequent valid v6 init_sign must succeed");
+        assert!(super::is_signing_in_progress(&mut connection)
+            .await
+            .expect("is_signing_in_progress"));
+    }
 }
 
 async fn get_pczt(connection: &mut SqliteConnection) -> Result<Option<PcztPackage>> {

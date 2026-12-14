@@ -304,6 +304,18 @@ public fun ZcashSdk.orchardOnlyAddress(address: String, network: ZcashNetwork): 
 }
 
 /**
+ * The Sapling receiver of the unified [address] alone, or `null` when [address] is not a
+ * unified address on [network] or carries no Sapling receiver.
+ *
+ * The very first call blocks while the native library loads, unless [ZcashSdk.initialize] or
+ * any other SDK call already did it.
+ */
+public fun ZcashSdk.saplingOnlyAddress(address: String, network: ZcashNetwork): String? {
+    NativeLibrary.ensureLoadedBlocking()
+    return mapNativeError { ZcashJni.saplingOnlyAddress(network.coin, address) }
+}
+
+/**
  * The `t1…` address the ZIP-320 TEX [address] encodes — what the Ledger Zcash app shows for a TEX
  * recipient — or `null` when [address] is not a TEX address on [network].
  *
@@ -313,6 +325,17 @@ public fun ZcashSdk.orchardOnlyAddress(address: String, network: ZcashNetwork): 
 public fun ZcashSdk.transparentAddressOfTex(address: String, network: ZcashNetwork): String? {
     NativeLibrary.ensureLoadedBlocking()
     return mapNativeError { ZcashJni.transparentAddressOfTex(network.coin, address) }
+}
+
+/**
+ * Whether ZIP 219 has closed Sapling pool deposits at target [height] on [network] (NU8+).
+ *
+ * Reads no database and makes no network call.
+ */
+public fun ZcashSdk.isSaplingClosed(height: Int, network: ZcashNetwork): Boolean {
+    require(height >= 0) { "Height must not be negative: $height" }
+    NativeLibrary.ensureLoadedBlocking()
+    return mapNativeError { ZcashJni.isSaplingClosed(height, network.coin) }
 }
 
 /**

@@ -36,7 +36,9 @@ use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use tracing::{event, info, span, Level};
 use zcash_address::{unified::Receiver, ConversionError, TryFromAddress, ZcashAddress};
 use zcash_keys::{
-    address::UnifiedAddress, encoding::AddressCodec as _, keys::sapling::ExtendedSpendingKey,
+    address::{TransparentReceiver, UnifiedAddress},
+    encoding::AddressCodec as _,
+    keys::{sapling::ExtendedSpendingKey, transparent::AccountPrivKey},
 };
 use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::{
@@ -55,7 +57,6 @@ use zcash_transparent::{
     address::TransparentAddress,
     builder::{SpendInfo, TransparentInputInfo},
     bundle::{OutPoint, TxOut},
-    keys::AccountPrivKey,
     pczt::Bip32Derivation,
 };
 use zip321::{Payment, TransactionRequest};
@@ -205,8 +206,12 @@ fn decompose_address(
     network: &Network,
     ironwood_active: bool,
 ) -> Result<ReceiverOption> {
+    let address = address.trim();
     // Decode as unified address (works for UAs and single-pool shielded)
     if let Ok(ua) = UnifiedAddress::decode(network, address) {
+        if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+            anyhow::bail!("Unified addresses with expiry metadata are not supported");
+        }
         // Prefer Orchard/Ironwood over Sapling
         if let Some(orchard) = ua.orchard() {
             return Ok(ReceiverOption {
@@ -221,6 +226,9 @@ fn decompose_address(
                 pool: 1,
                 remaining: 0,
             });
+        }
+        if ua.has_pq_p2sh() {
+            return Err(Error::PostQuantumAddressNotSupported.into());
         }
         anyhow::bail!("Address has no shielded receivers");
     }
@@ -355,8 +363,74 @@ async fn target_height(
     Ok(tip.max(scanned).saturating_add(1))
 }
 
+fn is_zip219_or_infeasible(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::NoFeasibleSelection | Error::SaplingPoolClosed)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_max_sendable_plan(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    src_pools: u8,
+    recipient: &Recipient,
+    amount: u64,
+    recipient_pays_fee: bool,
+    options: &PaymentOptions,
+    target_height: u32,
+) -> Result<PcztPackage> {
+    let req = Recipient {
+        amount,
+        ..recipient.clone()
+    };
+    plan_transaction_at_height(
+        network,
+        connection,
+        client,
+        account,
+        src_pools,
+        &[req],
+        recipient_pays_fee,
+        Some(options.confirmations),
+        false,
+        None,
+        None,
+        false,
+        None,
+        None,
+        options.hardware_signing,
+        options.external_pczt_signing,
+        target_height,
+    )
+    .await
+}
+
+fn effective_recipient_pool(recipient: &Recipient, decomposed_pool: u8) -> u8 {
+    recipient
+        .pools
+        .and_then(|p| PoolMask(p).to_best_pool())
+        .unwrap_or(decomposed_pool)
+}
+
+fn max_sendable_from_package(
+    network: &Network,
+    gross_amount: u64,
+    package: &PcztPackage,
+) -> Result<MaxSendable> {
+    let fee = TxPlan::from_package(network, package)?.fee;
+    let amount = gross_amount
+        .checked_sub(fee)
+        .ok_or_else(|| anyhow!("Fee {fee} exceeds available balance {gross_amount}"))?;
+    Ok(MaxSendable { amount, fee })
+}
+
 /// What sending every spendable ZEC note to `recipient` delivers. Reach it with
-/// `recipient_pays_fee` and `amount + fee`: a plain plan for `amount` may leave a note behind.
+/// `recipient_pays_fee` and `amount + fee` (and `smart_transparent = false`, which this quote uses):
+/// a plain plan for `amount` may leave a note behind.
 pub async fn max_sendable(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -376,43 +450,171 @@ pub async fn max_sendable(
     .await?;
     drop_zec_dust(&mut input_pools, cost_per_action(network, target_height));
     keep_one_linkability_group(&mut input_pools);
-    let total: u64 = input_pools
-        .iter()
-        .flatten()
-        .filter(|note| is_zec_note(note))
-        .map(|note| note.amount)
-        .sum();
-    let everything = Recipient {
-        amount: total,
-        ..recipient.clone()
+
+    let sum_pool = |pool: usize| -> u64 {
+        input_pools[pool]
+            .iter()
+            .filter(|note| is_zec_note(note))
+            .map(|note| note.amount)
+            .sum()
     };
-    let package = plan_transaction(
+    let sapling_total = sum_pool(1);
+    let non_sapling_total = sum_pool(0) + sum_pool(2) + sum_pool(3);
+    let total = sapling_total + non_sapling_total;
+
+    let ironwood_active =
+        network.is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(target_height));
+    let sapling_closed = is_sapling_closed(network, target_height);
+    if sapling_closed {
+        let decomposed_pool = decompose_address(&recipient.address, network, ironwood_active)?.pool;
+        let recipient_pool = effective_recipient_pool(recipient, decomposed_pool);
+        if recipient_pool == 1 {
+            if options.external_pczt_signing {
+                external::check_recipient_pools(&[recipient_pool])?;
+            }
+            if sapling_total == 0 && non_sapling_total == 0 {
+                return Ok(MaxSendable { amount: 0, fee: 0 });
+            }
+            if sapling_total == 0 {
+                return Err(Error::SaplingPoolClosed.into());
+            }
+            if non_sapling_total == 0 {
+                return match run_max_sendable_plan(
+                    network,
+                    connection,
+                    client,
+                    account,
+                    options.src_pools,
+                    recipient,
+                    sapling_total,
+                    true,
+                    options,
+                    target_height,
+                )
+                .await
+                {
+                    Ok(package) => max_sendable_from_package(network, sapling_total, &package),
+                    Err(e) if is_zip219_or_infeasible(&e) => Ok(MaxSendable { amount: 0, fee: 0 }),
+                    Err(e) => Err(e),
+                };
+            }
+
+            // Mixed-pool Sapling send under ZIP 219: non-Sapling funds can pay fees (up to
+            // non_sapling_total) without entering the Sapling pool. Preserve the replay invariant
+            // by sourcing every non-zero MaxSendable directly from `recipient_pays_fee = true`
+            // and `smart_transparent = false`.
+            match run_max_sendable_plan(
+                network,
+                connection,
+                client,
+                account,
+                options.src_pools,
+                recipient,
+                total,
+                true,
+                options,
+                target_height,
+            )
+            .await
+            {
+                Ok(package) => return max_sendable_from_package(network, total, &package),
+                Err(e) if is_zip219_or_infeasible(&e) => {}
+                Err(e) => return Err(e),
+            }
+
+            let mut best: Option<MaxSendable> = None;
+            let hint = match run_max_sendable_plan(
+                network,
+                connection,
+                client,
+                account,
+                options.src_pools,
+                recipient,
+                sapling_total,
+                false,
+                options,
+                target_height,
+            )
+            .await
+            {
+                Ok(package) => Some(package),
+                Err(e) if is_zip219_or_infeasible(&e) => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(hint_pkg) = hint {
+                let mut fee_guess = TxPlan::from_package(network, &hint_pkg)?.fee;
+                for _ in 0..32 {
+                    let g = sapling_total.saturating_add(fee_guess).min(total);
+                    match run_max_sendable_plan(
+                        network,
+                        connection,
+                        client,
+                        account,
+                        options.src_pools,
+                        recipient,
+                        g,
+                        true,
+                        options,
+                        target_height,
+                    )
+                    .await
+                    {
+                        Ok(package) => {
+                            let candidate = max_sendable_from_package(network, g, &package)?;
+                            let observed_fee = candidate.fee;
+                            if best.as_ref().is_none_or(|b| candidate.amount > b.amount) {
+                                best = Some(candidate);
+                            }
+                            if observed_fee <= fee_guess || g == total {
+                                break;
+                            }
+                            fee_guess = observed_fee;
+                        }
+                        Err(e) if is_zip219_or_infeasible(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if let Some(found) = best {
+                return Ok(found);
+            }
+
+            return match run_max_sendable_plan(
+                network,
+                connection,
+                client,
+                account,
+                options.src_pools & 2,
+                recipient,
+                sapling_total,
+                true,
+                options,
+                target_height,
+            )
+            .await
+            {
+                Ok(package) => max_sendable_from_package(network, sapling_total, &package),
+                Err(e) if is_zip219_or_infeasible(&e) => Ok(MaxSendable { amount: 0, fee: 0 }),
+                Err(e) => Err(e),
+            };
+        }
+    }
+
+    match run_max_sendable_plan(
         network,
         connection,
         client,
         account,
         options.src_pools,
-        &[everything],
+        recipient,
+        total,
         true,
-        Some(options.confirmations),
-        false,
-        None,
-        None,
-        false,
-        None,
-        None,
-        options.hardware_signing,
-        options.external_pczt_signing,
+        options,
+        target_height,
     )
-    .await;
-    match package {
-        Ok(package) => {
-            let fee = TxPlan::from_package(network, &package)?.fee;
-            Ok(MaxSendable {
-                amount: total - fee,
-                fee,
-            })
-        }
+    .await
+    {
+        Ok(package) => max_sendable_from_package(network, total, &package),
         Err(error) if matches!(error.downcast_ref(), Some(Error::NoFeasibleSelection)) => {
             Ok(MaxSendable { amount: 0, fee: 0 })
         }
@@ -440,6 +642,48 @@ pub async fn plan_transaction(
     external_pczt_signing: bool,
 ) -> Result<PcztPackage> {
     let target_height = target_height(connection, client, account).await?;
+    plan_transaction_at_height(
+        network,
+        connection,
+        client,
+        account,
+        src_pools,
+        recipients,
+        recipient_pays_fee,
+        confirmations,
+        smart_transparent,
+        category,
+        issuance,
+        migration,
+        preselected,
+        anchor_height,
+        hardware_signing,
+        external_pczt_signing,
+        target_height,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_transaction_at_height(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    src_pools: u8,
+    recipients: &[Recipient],
+    recipient_pays_fee: bool,
+    confirmations: Option<u32>,
+    smart_transparent: bool,
+    category: Option<u32>,
+    issuance: Option<&IssuanceInfo>,
+    migration: bool,
+    preselected: Option<&[u32]>,
+    anchor_height: Option<u32>,
+    hardware_signing: bool,
+    external_pczt_signing: bool,
+    target_height: u32,
+) -> Result<PcztPackage> {
     let usable_pools = usable_pools(external_pczt_signing);
     let two_steps = zip320::plan_two_steps(
         network,
@@ -529,7 +773,13 @@ pub(crate) async fn plan_one_transaction(
         }
     }
 
-    let recipients = recipients.to_vec();
+    let recipients: Vec<Recipient> = recipients
+        .iter()
+        .map(|r| Recipient {
+            address: r.address.trim().to_string(),
+            ..r.clone()
+        })
+        .collect();
     let (mut input_pools, recipients, recipient_pays_fee) = if smart_transparent {
         let mut notes = std::mem::take(&mut input_pools[0]);
         // Group by taddress, pick one random address to shield
@@ -604,6 +854,24 @@ pub(crate) async fn plan_one_transaction(
     // ── Compute additional context ───────────────────────────────────────
     let dindex = get_account_dindex(connection, account).await?;
     let hw = get_account_hw(&mut *connection, account).await?;
+    let tkeys = select_account_transparent(connection, account, dindex).await?;
+    let svk = get_sapling_vk(connection, account).await?;
+    let ovk = get_orchard_vk(connection, account).await?;
+
+    let mut account_change_pools = 0u8;
+    if tkeys.xvk.is_some() || tkeys.address.is_some() {
+        account_change_pools |= 1 << 0;
+    }
+    if svk.is_some() {
+        account_change_pools |= 1 << 1;
+    }
+    if ovk.is_some() {
+        account_change_pools |= 1 << 2;
+        if ironwood_active {
+            account_change_pools |= 1 << 3;
+        }
+    }
+    let change_pools = change_pools & account_change_pools;
 
     // Compute weighted average price from recipients that have a price set
     let mut total_amount = 0;
@@ -705,12 +973,16 @@ pub(crate) async fn plan_one_transaction(
     let pool_prefs: Vec<u8> = recipients
         .iter()
         .zip(decomposed.iter())
-        .map(|(r, dr)| {
-            r.pools
-                .and_then(|p| PoolMask(p).to_best_pool())
-                .unwrap_or(dr.receiver.pool)
-        })
+        .map(|(r, dr)| effective_recipient_pool(r, dr.receiver.pool))
         .collect();
+    for (r, (&pool, dr)) in recipients
+        .iter()
+        .zip(pool_prefs.iter().zip(decomposed.iter()))
+    {
+        if pool == 0 && dr.receiver.pool != 0 {
+            get_transparent_address(network, &r.address)?;
+        }
+    }
     if external_pczt_signing {
         external::check_recipient_pools(&pool_prefs)?;
     }
@@ -737,16 +1009,43 @@ pub(crate) async fn plan_one_transaction(
         info!("plan: output pool={} amount={}", o.pool, o.amount);
     }
 
+    // Legacy Orchard V3 (`BundleVersion::orchard_v3()` when Nu6.3 / Ironwood is active
+    // without ZSA) disables cross-address pairing, so every spend and output needs its own
+    // Orchard action just like migration, and cannot accept a net inflow of funds.
+    let legacy_orchard_closed = ironwood_active && !has_zsa;
+    let orchard_no_cross_address = migration || legacy_orchard_closed;
+    let sapling_closed = is_sapling_closed(network, target_height);
+    let legacy_only_closed = u8::from(legacy_orchard_closed) * solve::CLOSED_LEGACY_ORCHARD;
+    let closed_pools = (u8::from(sapling_closed) * solve::CLOSED_SAPLING) | legacy_only_closed;
     let selection = solve::select_notes(
         &select_notes_input,
         &select_outputs,
         cost,
-        migration,
+        orchard_no_cross_address,
         recipient_pays_fee,
         recipients.first().map(|r| r.amount).unwrap_or(0),
         change_pools,
+        closed_pools,
     )
-    .ok_or(Error::NoFeasibleSelection)?;
+    .ok_or_else(|| {
+        if sapling_closed
+            && solve::select_notes(
+                &select_notes_input,
+                &select_outputs,
+                cost,
+                orchard_no_cross_address,
+                recipient_pays_fee,
+                recipients.first().map(|r| r.amount).unwrap_or(0),
+                change_pools,
+                legacy_only_closed,
+            )
+            .is_some()
+        {
+            anyhow::Error::from(Error::SaplingPoolClosed)
+        } else {
+            anyhow::Error::from(Error::NoFeasibleSelection)
+        }
+    })?;
     let pays_tex = decomposed
         .iter()
         .any(|recipient| is_tex(network, &recipient.address).unwrap_or(false));
@@ -912,11 +1211,14 @@ pub(crate) async fn plan_one_transaction(
     let change_scope = if use_internal { 1 } else { 0 };
     let mut change_address =
         get_account_full_address(network, connection, account, change_scope, hw).await?;
-    let tkeys = select_account_transparent(connection, account, dindex).await?;
-    if change_pool == 0 && tkeys.xvk.is_some() {
-        change_address = unused_change_address(network, connection, account)
-            .await?
-            .unwrap();
+    if change_pool == 0 {
+        if tkeys.xvk.is_some() {
+            change_address = unused_change_address(network, connection, account)
+                .await?
+                .unwrap();
+        } else if let Some(addr) = &tkeys.address {
+            change_address = addr.clone();
+        }
     }
 
     // Fill in ZSA change output addresses
@@ -926,9 +1228,6 @@ pub(crate) async fn plan_one_transaction(
         }
     }
 
-    // ── Fetch keys ───────────────────────────────────────────────────────
-    let svk = get_sapling_vk(connection, account).await?;
-    let ovk = get_orchard_vk(connection, account).await?;
     let can_sign = account_can_sign(connection, account).await?;
 
     // ── Build transaction ────────────────────────────────────────────────
@@ -1136,19 +1435,36 @@ pub(crate) async fn plan_one_transaction(
                     // O->O self-send: use change output to avoid dummy-spend
                     // fee inflation (Orchard V3 disables cross-address transfers).
                     if let Some(ref fvk) = ovk {
-                        builder.add_orchard_change_output::<Infallible>(
-                            fvk.clone(),
-                            Some(fvk.to_ovk(Scope::External)),
-                            to,
-                            value,
-                            asset_base,
-                            MemoBytes::empty(),
-                        )?;
+                        if asset_base == AssetBase::zatoshi() {
+                            builder.add_orchard_change_output::<Infallible>(
+                                fvk.clone(),
+                                Some(fvk.to_ovk(Scope::External)),
+                                to,
+                                value,
+                                MemoBytes::empty(),
+                            )?;
+                        } else {
+                            builder.add_orchard_change_output_with_asset::<Infallible>(
+                                fvk.clone(),
+                                Some(fvk.to_ovk(Scope::External)),
+                                to,
+                                value,
+                                asset_base,
+                                MemoBytes::empty(),
+                            )?;
+                        }
                     } else {
                         anyhow::bail!("No orchard key for migration change output");
                     }
-                } else {
+                } else if asset_base == AssetBase::zatoshi() {
                     builder.add_orchard_output::<Infallible>(
+                        ovk.as_ref().map(|ovk| ovk.to_ovk(Scope::External)),
+                        to,
+                        value,
+                        memo,
+                    )?;
+                } else {
+                    builder.add_orchard_output_with_asset::<Infallible>(
                         ovk.as_ref().map(|ovk| ovk.to_ovk(Scope::External)),
                         to,
                         value,
@@ -1201,7 +1517,6 @@ pub(crate) async fn plan_one_transaction(
                             Some(fvk.to_ovk(Scope::External)),
                             to,
                             Zatoshis::const_from_u64(change),
-                            AssetBase::zatoshi(),
                             MemoBytes::empty(),
                         )?;
                     } else {
@@ -1212,7 +1527,6 @@ pub(crate) async fn plan_one_transaction(
                         ovk.as_ref().map(|ovk| ovk.to_ovk(Scope::External)),
                         to,
                         Zatoshis::const_from_u64(change),
-                        AssetBase::zatoshi(),
                         MemoBytes::empty(),
                     )?;
                 }
@@ -1250,9 +1564,7 @@ pub(crate) async fn plan_one_transaction(
 
     let wants_v5 = wants_hardware_v5(hw, hardware_signing);
     let r = builder
-        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(cost), |_asset: &AssetBase| {
-            false
-        })
+        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(cost))
         .map_err(|error| build_error(wants_v5, error))?;
     let sapling_meta = &r.sapling_meta;
     let ironwood_meta = &r.ironwood_meta;
@@ -1329,9 +1641,17 @@ pub(crate) async fn plan_one_transaction(
         pczt
     };
 
-    let (pczt, shielded_sighash) = IoFinalizer::new(pczt)
-        .finalize_io(UnwrapErr(SysRng))
-        .unwrap();
+    let (pczt, shielded_sighash) = if issuance.is_some() {
+        let (pczt, sighash) = IoFinalizer::new(pczt)
+            .finalize_io_zsa(UnwrapErr(SysRng))
+            .map_err(|e| anyhow!("IoFinalizer (zsa) failed: {e:?}"))?;
+        (pczt, Some(sighash))
+    } else {
+        let pczt = IoFinalizer::new(pczt)
+            .finalize_io(UnwrapErr(SysRng))
+            .map_err(|e| anyhow!("IoFinalizer failed: {e:?}"))?;
+        (pczt, None)
+    };
     info!("IO Finalized");
     if external_pczt_signing {
         external::check_device_limits(&pczt)?;
@@ -1340,7 +1660,10 @@ pub(crate) async fn plan_one_transaction(
     // Issuer phase 2: sign the issue bundle
     let pczt = if let Some(info) = issuance {
         Issuer::new(pczt)
-            .sign(&info.isk, shielded_sighash)
+            .sign(
+                &info.isk,
+                shielded_sighash.expect("ZSA finalize_io_zsa returns shielded sighash"),
+            )
             .map_err(|e| anyhow!("Issuer (phase 2/sign) failed: {e:?}"))?
     } else {
         pczt
@@ -1396,7 +1719,7 @@ pub const NO_SPENDING_KEY: &[u8] = &[];
 /// component.
 fn signing_key_transparent(key: &SigningKey) -> Option<&AccountPrivKey> {
     match key {
-        SigningKey::Unified(usk) => Some(usk.transparent()),
+        SigningKey::Unified(usk) => usk.transparent(),
         SigningKey::Transparent(tsk) => Some(tsk),
         SigningKey::Sapling(_) => None,
     }
@@ -1406,7 +1729,7 @@ fn signing_key_transparent(key: &SigningKey) -> Option<&AccountPrivKey> {
 /// Sapling component.
 fn signing_key_sapling(key: &SigningKey) -> Option<&ExtendedSpendingKey> {
     match key {
-        SigningKey::Unified(usk) => Some(usk.sapling()),
+        SigningKey::Unified(usk) => usk.sapling(),
         SigningKey::Sapling(esk) => Some(esk),
         SigningKey::Transparent(_) => None,
     }
@@ -1416,7 +1739,7 @@ fn signing_key_sapling(key: &SigningKey) -> Option<&ExtendedSpendingKey> {
 /// component. Only [`SigningKey::Unified`] does: there is no Orchard-only variant.
 fn signing_key_orchard(key: &SigningKey) -> Option<&SpendingKey> {
     match key {
-        SigningKey::Unified(usk) => Some(usk.orchard()),
+        SigningKey::Unified(usk) => usk.orchard(),
         SigningKey::Transparent(_) | SigningKey::Sapling(_) => None,
     }
 }
@@ -1839,18 +2162,45 @@ pub fn transaction_id(raw: &[u8]) -> Result<String> {
     Ok(hex::encode(display))
 }
 
+#[derive(Debug)]
+enum TransparentConversionError {
+    Invalid,
+    PostQuantum,
+}
+
+fn extract_legacy_transparent_from_ua(
+    ua: UnifiedAddress,
+) -> std::result::Result<TransparentAddress, TransparentConversionError> {
+    if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+        return Err(TransparentConversionError::Invalid);
+    }
+    if !ua.has_orchard() && !ua.has_sapling() {
+        return Err(if ua.has_pq_p2sh() {
+            TransparentConversionError::PostQuantum
+        } else {
+            TransparentConversionError::Invalid
+        });
+    }
+    match ua.transparent() {
+        Some(TransparentReceiver::Legacy(addr)) => Ok(*addr),
+        Some(TransparentReceiver::PqP2sh(_)) => Err(TransparentConversionError::PostQuantum),
+        None => Err(TransparentConversionError::Invalid),
+    }
+}
+
 struct MyTransparentAddress(TransparentAddress);
 impl TryFromAddress for MyTransparentAddress {
-    type Error = ();
+    type Error = TransparentConversionError;
 
     fn try_from_unified(
         _net: NetworkType,
         data: zcash_address::unified::Address,
     ) -> std::result::Result<Self, ConversionError<Self::Error>> {
-        let ua = UnifiedAddress::try_from(data).unwrap();
-        ua.transparent()
-            .map(|v| MyTransparentAddress(*v))
-            .ok_or(ConversionError::User(()))
+        let ua = UnifiedAddress::try_from(data)
+            .map_err(|_| ConversionError::User(TransparentConversionError::Invalid))?;
+        extract_legacy_transparent_from_ua(ua)
+            .map(MyTransparentAddress)
+            .map_err(ConversionError::User)
     }
 
     fn try_from_transparent_p2pkh(
@@ -1883,22 +2233,53 @@ pub(super) fn get_transparent_address(
     network: &Network,
     address: &str,
 ) -> Result<TransparentAddress> {
+    use zcash_address::unified::Encoding as _;
+
+    let address = address.trim();
+    if let Ok((net, _rev, raw_ua)) = zcash_address::unified::Address::decode(address) {
+        if net != network.network_type() {
+            anyhow::bail!("Transparent address of another network: {address}");
+        }
+        let ua = UnifiedAddress::try_from(raw_ua)
+            .map_err(|_| anyhow!("Invalid transparent address: {address}"))?;
+        return match extract_legacy_transparent_from_ua(ua) {
+            Ok(taddr) => Ok(taddr),
+            Err(TransparentConversionError::PostQuantum) => {
+                Err(Error::PostQuantumAddressNotSupported.into())
+            }
+            Err(TransparentConversionError::Invalid) => {
+                anyhow::bail!("Invalid transparent address: {address}");
+            }
+        };
+    }
+
     let addr = ZcashAddress::try_from_encoded(address)?;
     if addr.can_receive_as(zcash_protocol::PoolType::Transparent) {
-        let taddr: MyTransparentAddress = addr
-            .convert_if_network(network.network_type())
-            .map_err(|_| anyhow::anyhow!("Transparent address of another network: {address}"))?;
-        return Ok(taddr.0);
+        return match addr.convert_if_network::<MyTransparentAddress>(network.network_type()) {
+            Ok(taddr) => Ok(taddr.0),
+            Err(ConversionError::User(TransparentConversionError::PostQuantum)) => {
+                Err(Error::PostQuantumAddressNotSupported.into())
+            }
+            Err(ConversionError::User(TransparentConversionError::Invalid)) => {
+                anyhow::bail!("Invalid transparent address: {address}");
+            }
+            Err(ConversionError::IncorrectNetwork { .. } | ConversionError::Unsupported(_)) => {
+                anyhow::bail!("Transparent address of another network: {address}");
+            }
+        };
     }
     anyhow::bail!("Invalid transparent address: {address}");
 }
 
 fn get_sapling_address(network: &Network, address: &str) -> Result<PaymentAddress> {
+    let address = address.trim();
     if let Ok(addr) = PaymentAddress::decode(network, address) {
         return Ok(addr);
     }
     if let Ok(addr) = UnifiedAddress::decode(network, address) {
-        let addr = addr.sapling().unwrap();
+        let addr = addr
+            .sapling()
+            .ok_or_else(|| anyhow!("Address has no sapling receiver: {address}"))?;
         Ok(*addr)
     } else {
         anyhow::bail!("Invalid sapling address: {address}");
@@ -1906,8 +2287,11 @@ fn get_sapling_address(network: &Network, address: &str) -> Result<PaymentAddres
 }
 
 fn get_orchard_address(network: &Network, address: &str) -> Result<Address> {
+    let address = address.trim();
     if let Ok(addr) = UnifiedAddress::decode(network, address) {
-        let addr = addr.orchard().unwrap();
+        let addr = addr
+            .orchard()
+            .ok_or_else(|| anyhow!("Address has no orchard receiver: {address}"))?;
         Ok(*addr)
     } else {
         anyhow::bail!("Invalid orchard address: {address}");
@@ -2019,8 +2403,17 @@ enum OrchardProvingKeyKind {
 fn orchard_proving_key_kind(branch_id: BranchId) -> OrchardProvingKeyKind {
     match branch_id {
         BranchId::Zsa => OrchardProvingKeyKind::Zsa,
-        BranchId::Nu6_3 | BranchId::Nu7 => OrchardProvingKeyKind::Ironwood,
-        _ => OrchardProvingKeyKind::Vanilla,
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => OrchardProvingKeyKind::Ironwood,
+        BranchId::Sprout
+        | BranchId::Overwinter
+        | BranchId::Sapling
+        | BranchId::Blossom
+        | BranchId::Heartwood
+        | BranchId::Canopy
+        | BranchId::Nu5
+        | BranchId::Nu6
+        | BranchId::Nu6_1
+        | BranchId::Nu6_2 => OrchardProvingKeyKind::Vanilla,
     }
 }
 
@@ -2082,7 +2475,7 @@ async fn load_transparent_change_label(
 /// What the signer derives each transparent input's key from: (pubkey, scope, dindex, address,
 /// uncompressed), in bundle order.
 pub(super) fn label_transparent_inputs(
-    u: &mut zcash_transparent::pczt::Updater<'_>,
+    u: &mut zcash_transparent::pczt::Updater<'_, Zatoshis>,
     inputs: Vec<(PublicKey, u32, u32, String, bool)>,
 ) -> std::result::Result<(), zcash_transparent::pczt::UpdaterError> {
     for (i, (pubkey, scope, dindex, address, uncompressed)) in inputs.into_iter().enumerate() {
@@ -2106,7 +2499,7 @@ pub(super) fn label_transparent_inputs(
 }
 
 pub(super) fn label_transparent_outputs(
-    mut u: zcash_transparent::pczt::Updater<'_>,
+    mut u: zcash_transparent::pczt::Updater<'_, Zatoshis>,
     recipient_addresses: Vec<String>,
     change: Option<TransparentChangeLabel>,
 ) -> std::result::Result<(), zcash_transparent::pczt::UpdaterError> {
@@ -2407,6 +2800,11 @@ pub(super) fn repackage(
     })
 }
 
+/// Returns `true` when ZIP 219 has closed Sapling pool deposits at `target_height` (NU8+).
+pub fn is_sapling_closed(network: &Network, target_height: u32) -> bool {
+    network.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from_u32(target_height))
+}
+
 pub(crate) fn get_orchard_pk(consensus_branch_id: u32) -> Result<&'static ProvingKey> {
     // ZSA and Ironwood are mutually exclusive hard forks with different
     // V6 version group IDs and circuit versions.
@@ -2432,8 +2830,8 @@ pub(crate) mod tests {
         BuilderError, Creator, OrchardProvingKeyKind, Signer, TransparentChangeLabel,
     };
     use super::{
-        AssetBase, BlockHeight, BuildConfig, Builder, BundlePadding, IoFinalizer, OutPoint,
-        SpendInfo, TransparentAddress, TransparentInputInfo, TxOut, TxVersion, Updater, Zatoshis,
+        BlockHeight, BuildConfig, Builder, BundlePadding, IoFinalizer, OutPoint, SpendInfo,
+        TransparentAddress, TransparentInputInfo, TxOut, TxVersion, Updater, Zatoshis,
     };
     use crate::account::tests::{restore, test_usk, watch_only_keys, TEST_PHRASE};
     use crate::account::{derive_spending_key, derive_transparent_sk};
@@ -2458,11 +2856,13 @@ pub(crate) mod tests {
     use std::str::FromStr as _;
     use zcash_keys::encoding::encode_extended_spending_key;
     use zcash_keys::encoding::AddressCodec as _;
-    use zcash_keys::keys::{sapling::ExtendedSpendingKey, Era, UnifiedSpendingKey};
+    use zcash_keys::keys::{
+        sapling::ExtendedSpendingKey, transparent::AccountPrivKey, Era, UnifiedSpendingKey,
+    };
     use zcash_primitives::transaction::fees::zip317::FeeRule;
     use zcash_protocol::consensus::Parameters as _;
     use zcash_protocol::memo::MemoBytes;
-    use zcash_transparent::{keys::AccountPrivKey, pczt::Bip32Derivation};
+    use zcash_transparent::pczt::Bip32Derivation;
 
     /// A second seed, built from entropy rather than a literal so it cannot rot.
     fn other_phrase() -> String {
@@ -2495,7 +2895,7 @@ pub(crate) mod tests {
         let usk = usk_of(phrase, aindex);
         let esk = encode_extended_spending_key(
             zcash_keys::constants::hrp_sapling_extended_spending_key(Network::Main.network_type()),
-            usk.sapling(),
+            usk.sapling().expect("sapling"),
         );
         signing_key::encode_sapling(&esk, &Network::Main).expect("encode")
     }
@@ -2586,7 +2986,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
@@ -2615,7 +3014,7 @@ pub(crate) mod tests {
             .expect("update transparent")
             .finish();
 
-        let (pczt, _sighash) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
         pczt.serialize().expect("serialize")
@@ -2696,7 +3095,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
@@ -2726,7 +3124,7 @@ pub(crate) mod tests {
             .expect("update transparent")
             .finish();
 
-        let (pczt, _sighash) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
         pczt.serialize().expect("serialize")
@@ -2857,7 +3255,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
@@ -2875,7 +3272,7 @@ pub(crate) mod tests {
             .expect("update sapling")
             .finish();
 
-        let (pczt, _sighash) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
         pczt.serialize().expect("serialize")
@@ -3423,11 +3820,11 @@ pub(crate) mod tests {
         let usk = usk_of(TEST_PHRASE, 0);
 
         let mut transparent = empty_package();
-        transparent.pczt = transparent_pczt_bytes(usk.transparent(), 0, 0);
+        transparent.pczt = transparent_pczt_bytes(usk.transparent().expect("transparent"), 0, 0);
         transparent.n_spends = [1, 0, 0, 0];
 
         let mut sapling = empty_package();
-        sapling.pczt = sapling_pczt_bytes_custom(usk.sapling(), 0, le_bytes(0));
+        sapling.pczt = sapling_pczt_bytes_custom(usk.sapling().expect("sapling"), 0, le_bytes(0));
         sapling.sapling_indices = vec![0];
 
         for (pool, package) in [("transparent", transparent), ("sapling", sapling)] {
@@ -3830,13 +4227,12 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         Creator::build_from_parts(r.pczt_parts).expect("creator")
     }
 
-    fn transparent_coin(value: u64) -> (TransparentInputInfo, TransparentAddress) {
+    fn transparent_coin(value: u64) -> (TransparentInputInfo<Zatoshis>, TransparentAddress) {
         let sk = SecretKey::from_secret_bytes([7u8; 32]).expect("secret key");
         let pubkey = PublicKey::from_secret_key(&sk);
         let pkh: [u8; 20] = Ripemd160::digest(Sha256::digest(pubkey.serialize())).into();
@@ -3869,7 +4265,6 @@ pub(crate) mod tests {
                 None,
                 recipient,
                 Zatoshis::const_from_u64(60_000),
-                AssetBase::zatoshi(),
                 MemoBytes::empty(),
             )
             .expect("output");
@@ -3877,7 +4272,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
@@ -4276,5 +4670,29 @@ pub(crate) mod tests {
             "textest1qyqszqgpqyqszqgpqyqszqgpqyqszqgpfcjgfy"
         )
         .is_err());
+    }
+
+    #[test]
+    fn orchard_proving_key_kind_maps_nu8_to_ironwood() {
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu8),
+            OrchardProvingKeyKind::Ironwood
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu7),
+            OrchardProvingKeyKind::Ironwood
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu6_3),
+            OrchardProvingKeyKind::Ironwood
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu6_2),
+            OrchardProvingKeyKind::Vanilla
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Zsa),
+            OrchardProvingKeyKind::Zsa
+        );
     }
 }

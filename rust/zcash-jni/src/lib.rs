@@ -24,7 +24,7 @@ use rlz::api::account::{
     delete_account, derive_unified_address, generate_next_receive_address, get_account_pools,
     get_account_ufvk, highest_stored_receive_index, highest_used_receive_index, list_accounts,
     list_tx_history, new_account, next_unused_receive_address, orchard_only_address,
-    receivers_from_ua, receivers_of, reserve_receive_addresses_through,
+    receivers_from_ua, receivers_of, reserve_receive_addresses_through, sapling_only_address,
     transparent_address_balance, transparent_address_of_tex, transparent_coverage,
     transparent_receive_index, ua_from_ufvk, unified_address, AddressKind, NewAccount,
 };
@@ -34,7 +34,7 @@ use rlz::api::key::{
     generate_seed, get_key_pools, import_spending_key, is_spending_key,
 };
 use rlz::api::migrate::{migration_status, migration_step};
-use rlz::api::network::{get_current_height, probe_server};
+use rlz::api::network::{get_current_height, is_sapling_closed_for_coin, probe_server};
 use rlz::api::pay::{
     apply_external_signatures, apply_transparent_signatures, broadcast, broadcast_package,
     external_signing_view, extract_transaction, fee_per_action, max_sendable, pack_transaction,
@@ -911,6 +911,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_addressKind<'local>(
                 Some(AddressKind::Sapling) => "sapling",
                 Some(AddressKind::Unified) => "unified",
                 Some(AddressKind::Tex) => "tex",
+                Some(AddressKind::PostQuantum) => "post_quantum",
                 None => "invalid",
             };
             Ok(env.new_string(kind)?)
@@ -935,6 +936,19 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_addressReceivers<'local>(
         .resolve::<ThrowNativeError>()
 }
 
+fn optional_ua_component<'local>(
+    env: &mut Env<'local>,
+    coin: jbyte,
+    address: JString<'local>,
+    extract: fn(u8, &str) -> Option<String>,
+) -> Result<JString<'local>, BridgeError> {
+    let address = address.try_to_string(env)?;
+    match extract(coin as u8, &address) {
+        Some(component) => Ok(env.new_string(&component)?),
+        None => Ok(JString::default()),
+    }
+}
+
 /// Stateless: needs no open wallet. The Orchard receiver of a unified `address` alone; `null` otherwise.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_orchardOnlyAddress<'local>(
@@ -944,13 +958,20 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_orchardOnlyAddress<'local>(
     address: JString<'local>,
 ) -> JString<'local> {
     unowned_env
-        .with_env(|env| -> Result<JString<'local>, BridgeError> {
-            let address = address.try_to_string(env)?;
-            match orchard_only_address(coin as u8, &address) {
-                Some(orchard) => Ok(env.new_string(&orchard)?),
-                None => Ok(JString::default()),
-            }
-        })
+        .with_env(|env| optional_ua_component(env, coin, address, orchard_only_address))
+        .resolve::<ThrowNativeError>()
+}
+
+/// Stateless: needs no open wallet. The Sapling receiver of a unified `address` alone; `null` otherwise.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_saplingOnlyAddress<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    coin: jbyte,
+    address: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| optional_ua_component(env, coin, address, sapling_only_address))
         .resolve::<ThrowNativeError>()
 }
 
@@ -1040,6 +1061,23 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_isSpendingKey<'local>(
         .with_env(|env| -> Result<jboolean, BridgeError> {
             let key = Zeroizing::new(key.try_to_string(env)?);
             Ok(is_spending_key(&key, &Coin::new(Some(coin as u8)))?)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Stateless: needs no open wallet. Whether ZIP 219 has closed Sapling pool deposits at `height`.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_isSaplingClosed<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    height: jint,
+    coin: jbyte,
+) -> jboolean {
+    unowned_env
+        .with_env(|_env| -> Result<jboolean, BridgeError> {
+            let height = u32::try_from(height)
+                .map_err(|_| anyhow::anyhow!("Height must not be negative: {height}"))?;
+            Ok(is_sapling_closed_for_coin(coin as u8, height))
         })
         .resolve::<ThrowNativeError>()
 }

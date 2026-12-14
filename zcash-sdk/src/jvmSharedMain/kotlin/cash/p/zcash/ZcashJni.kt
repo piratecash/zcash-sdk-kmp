@@ -250,8 +250,14 @@ internal object ZcashJni {
     /** Stateless: needs no open wallet. The Orchard receiver of a unified [address] alone; `null` otherwise. */
     external fun orchardOnlyAddress(coin: Byte, address: String): String?
 
+    /** Stateless: needs no open wallet. The Sapling receiver of a unified [address] alone; `null` otherwise. */
+    external fun saplingOnlyAddress(coin: Byte, address: String): String?
+
     /** Stateless: needs no open wallet. The `t1…` address a TEX [address] encodes; `null` otherwise. */
     external fun transparentAddressOfTex(coin: Byte, address: String): String?
+
+    /** Stateless: needs no open wallet. Whether ZIP 219 has closed Sapling pool deposits at [height]. */
+    external fun isSaplingClosed(height: Int, coin: Byte): Boolean
 
     /** Stateless: needs no open wallet. The component mask `key` encodes, not spendable pools. */
     external fun keyPools(coin: Byte, key: String): Int

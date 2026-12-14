@@ -214,6 +214,7 @@ pub(crate) fn network_from_coin(coin: u8) -> Network {
             nu6_3: Some(BlockHeight::from_u32(250)),
             zsa: None,
             nu7: None,
+            nu8: None,
             orchard_mode: OrchardMode::Normal,
         }),
         3 => {
@@ -232,6 +233,7 @@ pub(crate) fn network_from_coin(coin: u8) -> Network {
                 nu6_3: None,
                 zsa: Some(BlockHeight::from_u32(1)),
                 nu7: None,
+                nu8: None,
                 orchard_mode: OrchardMode::Zsa,
             })
         }
@@ -786,6 +788,26 @@ async fn http_connect_tunnel(
         anyhow::bail!("proxy CONNECT failed: {status_line}");
     }
     Ok(stream)
+}
+
+#[cfg(test)]
+pub(crate) fn local_network_with_nu8(nu8: u32) -> Network {
+    Network::Regtest(LocalNetwork {
+        overwinter: Some(BlockHeight::from_u32(1)),
+        sapling: Some(BlockHeight::from_u32(1)),
+        blossom: Some(BlockHeight::from_u32(1)),
+        heartwood: Some(BlockHeight::from_u32(1)),
+        canopy: Some(BlockHeight::from_u32(1)),
+        nu5: Some(BlockHeight::from_u32(1)),
+        nu6: Some(BlockHeight::from_u32(1)),
+        nu6_1: Some(BlockHeight::from_u32(1)),
+        nu6_2: Some(BlockHeight::from_u32(1)),
+        nu6_3: Some(BlockHeight::from_u32(250)),
+        zsa: None,
+        nu7: Some(BlockHeight::from_u32(nu8)),
+        nu8: Some(BlockHeight::from_u32(nu8)),
+        orchard_mode: OrchardMode::Normal,
+    })
 }
 
 impl Coin {
@@ -1617,5 +1639,22 @@ mod tests {
 
         assert_eq!(0, pool.size());
         assert_eq!(1, STATS.opens.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn local_network_with_nu8_activates_nu8_and_sapling_closure() {
+        use zcash_protocol::consensus::BranchId;
+        let nu8 = 500;
+        let net = local_network_with_nu8(nu8);
+        assert_eq!(
+            BranchId::for_height(&net, BlockHeight::from_u32(nu8 - 1)),
+            BranchId::Nu6_3
+        );
+        assert_eq!(
+            BranchId::for_height(&net, BlockHeight::from_u32(nu8)),
+            BranchId::Nu8
+        );
+        assert!(!crate::pay::plan::is_sapling_closed(&net, nu8 - 1));
+        assert!(crate::pay::plan::is_sapling_closed(&net, nu8));
     }
 }

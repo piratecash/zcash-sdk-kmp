@@ -3,10 +3,12 @@ use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{anyhow, ensure, Result};
 use bincode::{Decode, Encode};
-use orchard::note::AssetBase;
-use pczt::roles::{
-    creator::Creator, io_finalizer::IoFinalizer, signer::Signer, spend_finalizer::SpendFinalizer,
-    updater::Updater,
+use pczt::{
+    roles::{
+        creator::Creator, io_finalizer::IoFinalizer, signer::Signer,
+        spend_finalizer::SpendFinalizer, updater::Updater,
+    },
+    Pczt,
 };
 use rand::rngs::SysRng;
 use rand_core::UnwrapErr;
@@ -202,15 +204,57 @@ fn validate_pair<'a>(
     parent_raw: &[u8],
     follow_up: &'a FollowUp,
 ) -> Result<SignedPair<'a>> {
+    let parent = read_transaction(parent_raw)?;
+    validate_pair_parts(
+        network,
+        *parent.txid().as_ref(),
+        parent.expiry_height(),
+        transparent_outputs(&parent),
+        follow_up,
+    )
+}
+
+/// Validates a planned or signed two-step TEX PCZT package against its `follow_up`
+/// without extracting the parent PCZT into a serialized transaction.
+pub(crate) fn validate_pczt_pair(
+    network: &Network,
+    pczt: &Pczt,
+    follow_up: &FollowUp,
+) -> Result<()> {
+    let parent_txid = pczt
+        .txid()
+        .map_err(|error| anyhow!("Failed to derive parent PCZT txid: {error:?}"))?;
+    let parent_effects = pczt
+        .clone()
+        .into_effects()
+        .map_err(|error| anyhow!("Failed to extract parent PCZT effects: {error:?}"))?;
+    let parent_outputs = parent_effects
+        .transparent_bundle()
+        .map_or(&[][..], |bundle| bundle.vout());
+    validate_pair_parts(
+        network,
+        *parent_txid.as_ref(),
+        parent_effects.expiry_height(),
+        parent_outputs,
+        follow_up,
+    )?;
+    Ok(())
+}
+
+fn validate_pair_parts<'a>(
+    network: &Network,
+    parent_txid: [u8; 32],
+    parent_expiry_height: BlockHeight,
+    parent_outputs: &[TxOut<Zatoshis>],
+    follow_up: &'a FollowUp,
+) -> Result<SignedPair<'a>> {
     let child_raw = follow_up
         .child
         .as_deref()
         .ok_or(InvalidTexPackage::UnsignedChild)?;
-    let parent = read_transaction(parent_raw)?;
     let child = read_transaction(child_raw)?;
     let ephemeral = get_transparent_address(network, &follow_up.ephemeral_address)?;
     let tex = get_transparent_address(network, &follow_up.tex)?;
-    let parent_outputs = transparent_outputs(&parent);
     ensure!(
         parent_outputs
             .iter()
@@ -218,14 +262,22 @@ fn validate_pair<'a>(
         InvalidTexPackage::ParentPaysTex
     );
     let child_bundle = child.transparent_bundle();
-    let [input] = child_bundle.map_or(&[][..], |bundle| &bundle.vin[..]) else {
+    ensure!(
+        child_bundle.is_none_or(|bundle| bundle.pq_inputs().is_empty()),
+        InvalidTexPackage::ChildInput
+    );
+    ensure!(
+        child_bundle.is_none_or(|bundle| bundle.pq_outputs().is_empty()),
+        InvalidTexPackage::ChildOutput
+    );
+    let [input] = child_bundle.map_or(&[][..], |bundle| bundle.vin()) else {
         return Err(InvalidTexPackage::ChildInput.into());
     };
     let vout = input.prevout().n();
     let spent = parent_outputs
         .get(vout as usize)
         .filter(|output| output.recipient_address() == Some(ephemeral));
-    let (true, Some(spent)) = (input.prevout().hash() == parent.txid().as_ref(), spent) else {
+    let (true, Some(spent)) = (input.prevout().hash() == &parent_txid, spent) else {
         return Err(InvalidTexPackage::ChildInput.into());
     };
     let shielded = child.sapling_bundle().is_some()
@@ -239,9 +291,23 @@ fn validate_pair<'a>(
         InvalidTexPackage::ChildOutput
     );
     ensure!(
-        child.expiry_height() == parent.expiry_height(),
+        child.expiry_height() == parent_expiry_height,
         InvalidTexPackage::ChildExpiry
     );
+    ensure!(
+        child.zip233_amount() == Zatoshis::ZERO,
+        InvalidTexPackage::EnvelopeMismatch
+    );
+    if let Some(explicit_fee) = child.fee_amount() {
+        ensure!(
+            Some(explicit_fee.into_u64())
+                == spent
+                    .value()
+                    .into_u64()
+                    .checked_sub(output.value().into_u64()),
+            InvalidTexPackage::EnvelopeMismatch
+        );
+    }
     let pair = SignedPair {
         child: child_raw,
         vout,
@@ -256,10 +322,10 @@ fn validate_pair<'a>(
     Ok(pair)
 }
 
-fn transparent_outputs(transaction: &Transaction) -> &[TxOut] {
+fn transparent_outputs(transaction: &Transaction) -> &[TxOut<Zatoshis>] {
     transaction
         .transparent_bundle()
-        .map_or(&[][..], |bundle| &bundle.vout[..])
+        .map_or(&[][..], |bundle| bundle.vout())
 }
 
 /// Exposes the package's ephemeral address, refusing one already exposed or used: another
@@ -740,14 +806,14 @@ pub(crate) async fn sign_child(
     let vout = parent
         .transparent_bundle()
         .and_then(|bundle| {
-            bundle.vout.iter().position(|output| {
+            bundle.vout().iter().position(|output| {
                 output.recipient_address() == Some(ephemeral) && output.value() == value
             })
         })
         .ok_or_else(|| anyhow!("the signed parent has no output to the ephemeral address"))?;
     let coin = parent
         .transparent_bundle()
-        .map(|bundle| bundle.vout[vout].clone())
+        .map(|bundle| bundle.vout()[vout].clone())
         .ok_or_else(|| anyhow!("the signed parent has no transparent outputs"))?;
 
     let tsk = require_transparent_key(key)?;
@@ -788,7 +854,7 @@ pub(crate) async fn sign_child(
         .map_err(|error| anyhow!("{error:?}"))?;
     let cost = cost_per_action(network, follow_up.target_height);
     let built = builder
-        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(cost), |_: &AssetBase| false)
+        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(cost))
         .map_err(|error| anyhow!("failed to build the child transaction: {error:?}"))?;
 
     let pczt = Creator::build_from_parts(built.pczt_parts)
@@ -804,7 +870,7 @@ pub(crate) async fn sign_child(
         .update_transparent_with(|mut u| label_transparent_inputs(&mut u, vec![input]))
         .map_err(|error| anyhow!("failed to label the child input: {error:?}"))?
         .finish();
-    let (pczt, _) = IoFinalizer::new(pczt)
+    let pczt = IoFinalizer::new(pczt)
         .finalize_io(UnwrapErr(SysRng))
         .map_err(|error| anyhow!("failed to finalize the child PCZT: {error:?}"))?;
     let mut signer = Signer::new(pczt.clone())
@@ -1084,7 +1150,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod payment_tests {
+pub(crate) mod payment_tests {
     use super::*;
     use crate::api::pay::DEFAULT_CONFIRMATIONS;
     use crate::db::{
@@ -1110,9 +1176,10 @@ mod payment_tests {
     use crate::sync::trim_sync_data;
     use zcash_keys::encoding::AddressCodec as _;
     use zcash_protocol::consensus::NetworkType;
+    use zcash_protocol::value::{ZatBalance, Zatoshis};
     use zcash_transparent::{
         address::{Script, TransparentAddress},
-        bundle::{Authorized, Bundle, TxIn, TxOut},
+        bundle::{pq, Authorized, Bundle, TxIn, TxOut},
     };
 
     const AMOUNT: u64 = 50_000;
@@ -1145,12 +1212,12 @@ mod payment_tests {
         outputs: &[(TransparentAddress, u64)],
         shielded: bool,
     ) -> Vec<u8> {
-        let bundle = Bundle {
-            vin: inputs
+        let bundle = Bundle::from_legacy_parts(
+            inputs
                 .iter()
                 .map(|input| TxIn::from_parts(input.clone(), Script::default(), u32::MAX))
                 .collect(),
-            vout: outputs
+            outputs
                 .iter()
                 .map(|(address, value)| {
                     TxOut::new(
@@ -1159,8 +1226,8 @@ mod payment_tests {
                     )
                 })
                 .collect(),
-            authorization: Authorized,
-        };
+            Authorized,
+        );
         nu6_3_transaction(expiry, bundle, shielded)
     }
 
@@ -1173,9 +1240,7 @@ mod payment_tests {
     }
 
     fn serialized(outpoint: &OutPoint) -> Vec<u8> {
-        let mut bytes = vec![];
-        outpoint.write(&mut bytes).expect("outpoint");
-        bytes
+        crate::keys::outpoint_bytes(outpoint)
     }
 
     /// A parent and the follow-up carrying its signed child.
@@ -2353,6 +2418,206 @@ mod payment_tests {
 
         assert!(log.contains("TEX child not sent yet"), "{log}");
         assert!(!log.contains("connection reset"), "{log}");
+    }
+
+    pub(crate) fn v7_child_with_pq_output(
+        prevout: OutPoint,
+        input_value: u64,
+        tex_amount: u64,
+        pq_amount: u64,
+        fee: u64,
+    ) -> Vec<u8> {
+        let bundle = Bundle::from_parts(
+            vec![TxIn::from_parts(prevout, Script::default(), u32::MAX)],
+            vec![TxOut::new(
+                Zatoshis::from_u64(tex_amount).expect("tex_amount"),
+                Script::from(tex_receiver().script()),
+            )],
+            vec![],
+            vec![pq::Output::new(
+                Zatoshis::from_u64(pq_amount).expect("pq_amount"),
+                pq::Scheme::BONSAI,
+                pq::Commitment::from_bytes([9; 32]),
+            )],
+            Authorized,
+        );
+        let tvb = ZatBalance::from_i64(fee as i64).expect("tvb");
+        let tx = zcash_primitives::transaction::TransactionData::<
+            zcash_primitives::transaction::Authorized,
+        >::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            EXPIRY.into(),
+            tvb,
+            |_| Some(Zatoshis::from_u64(input_value).expect("input_value")),
+            Zatoshis::ZERO,
+            Zatoshis::from_u64(fee).expect("fee"),
+            Some(bundle),
+            None,
+            None,
+            None,
+        )
+        .expect("v7 child")
+        .freeze()
+        .expect("freeze");
+        let mut raw = vec![];
+        tx.write(&mut raw).expect("write");
+        raw
+    }
+
+    #[tokio::test]
+    async fn reserve_payment_rejects_v7_child_with_typed_pq_output() {
+        let mut connection = tex_wallet().await;
+        let planned = pair(&mut connection, 1).await;
+        let pq_child = v7_child_with_pq_output(
+            outpoint(&planned.parent, 0),
+            AMOUNT + CHILD_FEE,
+            AMOUNT,
+            5_000,
+            CHILD_FEE - 5_000,
+        );
+        let tampered = pair_with(&planned, Some(pq_child));
+
+        let error = reserve(&mut connection, &tampered)
+            .await
+            .expect_err("child carrying a typed PQ output must be rejected");
+
+        assert_eq!(
+            error.downcast_ref::<InvalidTexPackage>(),
+            Some(&InvalidTexPackage::ChildOutput),
+            "{error:#}"
+        );
+        assert_eq!(pending_row_counts(&mut connection, ACCOUNT).await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn validate_pair_and_from_package_reject_v7_child_with_nonzero_zip233_burn() {
+        use pczt::roles::io_finalizer::IoFinalizer;
+        use ripemd::Ripemd160;
+        use secp256k1::SecretKey;
+        use sha2::{Digest as _, Sha256};
+        use zcash_primitives::transaction::{fees::zip317::FeeRule, TransactionData, TxVersion};
+
+        let mut connection = tex_wallet().await;
+        let planned = pair(&mut connection, 1).await;
+
+        let build_v7_burn_child = |prevout: OutPoint, expiry: BlockHeight| {
+            let bundle = Bundle::from_legacy_parts(
+                vec![TxIn::from_parts(prevout, Script::default(), u32::MAX)],
+                vec![TxOut::new(
+                    Zatoshis::from_u64(AMOUNT).expect("amount"),
+                    Script::from(tex_receiver().script()),
+                )],
+                Authorized,
+            );
+            let burn = Zatoshis::from_u64(1_000).expect("burn");
+            let fee = Zatoshis::from_u64(CHILD_FEE - 1_000).expect("fee");
+            let tvb = ZatBalance::from_i64(CHILD_FEE as i64).expect("tvb");
+            let tx = TransactionData::<zcash_primitives::transaction::Authorized>::from_parts_v7(
+                BranchId::Nu8,
+                0,
+                expiry,
+                tvb,
+                |_| Some(Zatoshis::from_u64(AMOUNT + CHILD_FEE).expect("in")),
+                burn,
+                fee,
+                Some(bundle),
+                None,
+                None,
+                None,
+            )
+            .expect("v7 child")
+            .freeze()
+            .expect("freeze");
+            let mut raw = vec![];
+            tx.write(&mut raw).expect("write");
+            raw
+        };
+
+        let burn_child = build_v7_burn_child(outpoint(&planned.parent, 0), EXPIRY.into());
+        let tampered = pair_with(&planned, Some(burn_child));
+        let error = reserve(&mut connection, &tampered)
+            .await
+            .expect_err("v7 TEX child carrying non-zero ZIP 233 burn must be rejected");
+        assert_eq!(
+            error.downcast_ref::<InvalidTexPackage>(),
+            Some(&InvalidTexPackage::EnvelopeMismatch),
+            "{error:#}"
+        );
+
+        // Also verify validate_pczt_pair & TxPlan::from_package reject the same v7 ZIP 233 burn.
+        let sk = SecretKey::from_secret_bytes([7u8; 32]).expect("sk");
+        let pubkey = PublicKey::from_secret_key(&sk);
+        let pkh: [u8; 20] = Ripemd160::digest(Sha256::digest(pubkey.serialize())).into();
+        let src_addr = TransparentAddress::PublicKeyHash(pkh);
+        let mut builder = Builder::new(
+            &Network::Main,
+            BlockHeight::from_u32(3_685_000),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: None,
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding::DEFAULT,
+            },
+        );
+        builder.propose_version::<()>(TxVersion::V6).expect("v6");
+        let coin = TxOut::new(
+            Zatoshis::const_from_u64(AMOUNT + CHILD_FEE + 2_000),
+            src_addr.script().into(),
+        );
+        builder.add_transparent_input(
+            TransparentInputInfo::from_parts(
+                OutPoint::new([9u8; 32], 0),
+                coin,
+                SpendInfo::P2pkh { pubkey },
+            )
+            .expect("t_in"),
+        );
+        builder
+            .add_transparent_output(&ephemeral(), Zatoshis::const_from_u64(AMOUNT + CHILD_FEE))
+            .expect("ephem out");
+        let parts = builder
+            .build_for_pczt(UnwrapErr(SysRng), &FeeRule::standard())
+            .expect("build");
+        let pczt = Creator::build_from_parts(parts.pczt_parts).expect("creator");
+        let pczt = IoFinalizer::new(pczt)
+            .finalize_io(UnwrapErr(SysRng))
+            .expect("io_finalize");
+        let parent_txid = pczt.txid().expect("txid");
+        let parent_expiry = pczt
+            .clone()
+            .into_effects()
+            .expect("effects")
+            .expiry_height();
+        let pczt_burn_child =
+            build_v7_burn_child(OutPoint::new(*parent_txid.as_ref(), 0), parent_expiry);
+        let bad_fu = FollowUp {
+            child: Some(pczt_burn_child),
+            ..planned.follow_up.clone()
+        };
+        let pczt_err = validate_pczt_pair(&Network::Main, &pczt, &bad_fu)
+            .expect_err("validate_pczt_pair must reject ZIP 233 burn");
+        assert_eq!(
+            pczt_err.downcast_ref::<InvalidTexPackage>(),
+            Some(&InvalidTexPackage::EnvelopeMismatch),
+            "{pczt_err:#}"
+        );
+        let pkg = PcztPackage {
+            pczt: pczt.serialize().expect("serialize"),
+            n_spends: [1, 0, 0, 0],
+            sapling_indices: vec![],
+            orchard_indices: vec![],
+            ironwood_indices: vec![],
+            can_sign: true,
+            can_broadcast: true,
+            price: None,
+            category: None,
+            is_issuance: false,
+            follow_up: Some(bad_fu),
+        };
+        let plan = TxPlan::from_package(&Network::Main, &pkg).expect("plan");
+        assert!(!plan.can_broadcast);
     }
 
     #[tokio::test]

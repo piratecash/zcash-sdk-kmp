@@ -5,6 +5,8 @@ use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, Key, KeyInit, Nonce};
+use rand::rngs::SysRng;
+use rand_core::UnwrapErr;
 use rand_core_legacy::{OsRng, RngCore};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -180,7 +182,7 @@ pub fn derive_master_key(password: &str) -> Result<Vec<u8>> {
 
     let master_key = derive_key_from_password(password, &salt)?;
 
-    let sk = StaticSecret::random_from_rng(OsRng);
+    let sk = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
     let pk = PublicKey::from(&sk);
 
     // encrypt sk with master_key
@@ -277,7 +279,7 @@ pub fn encrypt_account(account: AccountPayload, pk: PublicKey) -> Result<Vec<u8>
     let mut plaintext = Vec::new();
     account.write_to(&mut plaintext)?;
 
-    let ephemeral_sk = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_sk = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
     let ephemeral_pk = PublicKey::from(&ephemeral_sk);
     let shared_secret = ephemeral_sk.diffie_hellman(&pk);
 

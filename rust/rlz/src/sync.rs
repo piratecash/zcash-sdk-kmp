@@ -518,10 +518,9 @@ async fn drain_transparent_window(
         let Some(transparent_bundle) = transaction.transparent_bundle() else {
             continue;
         };
-        for vin in transparent_bundle.vin.iter() {
+        for vin in transparent_bundle.vin().iter() {
             // The "nullifier" of a transparent input is the outpoint it spends.
-            let mut nf = vec![];
-            vin.prevout().write(&mut nf).map_err(db_error)?;
+            let nf = crate::keys::outpoint_bytes(vin.prevout());
             rows.vins.push((txid.clone(), height, nf));
             if rows.vins.len() > MAX_BUFFERED_VINS {
                 return Err(BackfillError::WindowFull(anyhow::anyhow!(
@@ -529,7 +528,7 @@ async fn drain_transparent_window(
                 )));
             }
         }
-        for (i, vout) in transparent_bundle.vout.iter().enumerate() {
+        for (i, vout) in transparent_bundle.vout().iter().enumerate() {
             if vout.recipient_address().as_ref() != Some(my_address) {
                 continue;
             }

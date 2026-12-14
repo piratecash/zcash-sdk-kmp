@@ -181,6 +181,25 @@ private const val ECC_SAPLING_RECEIVER =
 /** ZIP-320 form of [ECC_TRANSPARENT_RECEIVER] — the one address kind nothing else here produces. */
 private const val ECC_TEX_RECEIVER = "tex134f6aaltdxvueh5uwl65wwfr5n2jr4fmcakzpq"
 
+/** Synthetic ZIP-273 PQ-only Mainnet Revision-2 UA. */
+private const val PQ_ONLY_UA =
+    "tu12ch8kwtq6fmweted3urvy66fur9zmggkzemhmn9vz4cf80hz7fc33uvhsgefkvjcryd6gygsu4qwjhyvwgrw5gxm"
+
+/** Combined Mainnet Revision-2 UA holding TEST_PHRASE Orchard + ZIP-273 PQ receiver. */
+private const val COMBINED_ORCHARD_PQ_UA =
+    "tu1tj66m08f3dsmxvxr55ptyrc5kx0tns4x9u8s86eeej2g24mdznpj7s9zsk8ue8qugwaxt6a4gxf35hkupmj6kt" +
+        "zn3hhk3wnjrap2d4e7qyju643uuygcagd0040qv7f55hklgt4z75a8y3d4936ggj4mngrhjv33"
+
+/** Revision-2 Mainnet UAs carrying ZIP-316 expiry metadata or no shielded/PQ receiver. */
+private const val EXPIRING_HEIGHT_UA =
+    "tu1af2kydc8kwzhcsuxhjgu4m2huaxuqs0zlvjgrgt8e9ph6rffww77f0ku8sseemydeghsytju28357y0t5rtmfn" +
+        "ttnenfz694f3j2mp0ydnx337qxhhl0r8mvmgjlxqtgjm8ned6thc9cnwgtwjp3j"
+private const val EXPIRING_TIME_UA =
+    "zu1ylns4vns8hwvy7zpd0vkh8akt3xqnpfyykeq54ctl6nhzjul45sllszygurcemeamnj7etyhuaqpk2e7eyp9v6z" +
+        "fmjnuqtjmluplch6atvkuk68zaq90t822"
+private const val TRANSPARENT_ONLY_R2_UA =
+    "tu1metd3stt9v4wfdtt70art568ltxlrwjn0pry6r8sdxkr69w5j5xj7qz43a0sz2dppuw"
+
 /** Pinned in the Rust tests too: both sides must derive the very same spending key. */
 private const val TEST_PHRASE_USK_SHA256 =
     "3fabc1d61f40e5cb045261c10c1e0c559f48f7305d19c4200716424846fd1285"
@@ -1142,6 +1161,69 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun isSaplingClosed_matchesNu8Boundaries() {
+        assertFalse(ZcashSdk.isSaplingClosed(3_684_999, ZcashNetwork.MAIN))
+        assertTrue(ZcashSdk.isSaplingClosed(3_685_000, ZcashNetwork.MAIN))
+        assertFalse(ZcashSdk.isSaplingClosed(4_725_999, ZcashNetwork.TEST))
+        assertTrue(ZcashSdk.isSaplingClosed(4_726_000, ZcashNetwork.TEST))
+        assertFalse(ZcashSdk.isSaplingClosed(5_000_000, ZcashNetwork.REGTEST))
+    }
+
+    @Test
+    fun addressKind_handlesZip273Zip316ExpiryAndWhitespace() = runBlocking {
+        val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
+
+        assertEquals(ZcashAddressKind.POST_QUANTUM, ZcashSdk.addressKind(PQ_ONLY_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(PQ_ONLY_UA, ZcashNetwork.TEST))
+        assertEquals(ZcashAddressKind.UNIFIED, ZcashSdk.addressKind(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(EXPIRING_HEIGHT_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(EXPIRING_TIME_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(TRANSPARENT_ONLY_R2_UA, ZcashNetwork.MAIN))
+        assertEquals(ZcashAddressKind.UNIFIED, ZcashSdk.addressKind("  $unified\n", ZcashNetwork.MAIN))
+    }
+
+    @Test
+    fun addressReceivers_reportsAllPoolFlagsAndTrimsWhitespace() = runBlocking {
+        val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
+
+        assertEquals(
+            AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true),
+            ZcashSdk.addressReceivers(unified, ZcashNetwork.MAIN),
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true),
+            ZcashSdk.addressReceivers("  $unified\n", ZcashNetwork.MAIN),
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = true),
+            ZcashSdk.addressReceivers(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN),
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = false),
+            ZcashSdk.addressReceivers(PQ_ONLY_UA, ZcashNetwork.MAIN),
+        )
+        for (rejected in listOf(TRANSPARENT_ONLY_R2_UA, EXPIRING_HEIGHT_UA, EXPIRING_TIME_UA)) {
+            assertFailsWith<ZcashException> { ZcashSdk.addressReceivers(rejected, ZcashNetwork.MAIN) }
+            assertNull(ZcashSdk.orchardOnlyAddress(rejected, ZcashNetwork.MAIN))
+            assertNull(ZcashSdk.saplingOnlyAddress(rejected, ZcashNetwork.MAIN))
+        }
+    }
+
+    @Test
+    fun saplingOnlyAddress_extractsSaplingAndTrimsWhitespace() = runBlocking {
+        val derived = ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN)
+        val unified = assertNotNull(derived.unified)
+        val sapling = assertNotNull(derived.sapling)
+
+        assertEquals(sapling, ZcashSdk.saplingOnlyAddress(unified, ZcashNetwork.MAIN))
+        assertEquals(sapling, ZcashSdk.saplingOnlyAddress("  $unified\n", ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(ECC_TRANSPARENT_RECEIVER, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(ECC_SAPLING_RECEIVER, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(unified, ZcashNetwork.TEST))
+    }
+
+    @Test
     fun transparentAddressOfTex_texAddresses_areTheirP2pkhAddresses() {
         // ZIP-320, and the `tex` test of zcash_address `encoding.rs`.
         assertEquals(
@@ -1582,6 +1664,24 @@ class ZcashWalletIntegrationTest {
                     )
                 }
                 assertEquals(ExternalSigningRefusal.SAPLING, refusal.externalSigningRefusal)
+            }
+        }
+
+    @Test
+    fun prepare_pqOnlyUa_failsWithPostQuantumAddress() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                val error = assertFailsWith<ZcashException> {
+                    wallet.prepare(account, listOf(Recipient(PQ_ONLY_UA, 20_000)))
+                }
+
+                assertTrue(error.postQuantumAddress, error.message)
             }
         }
 
