@@ -36,7 +36,9 @@ use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use tracing::{event, info, span, Level};
 use zcash_address::{unified::Receiver, ConversionError, TryFromAddress, ZcashAddress};
 use zcash_keys::{
-    address::UnifiedAddress, encoding::AddressCodec as _, keys::sapling::ExtendedSpendingKey,
+    address::{TransparentReceiver, UnifiedAddress},
+    encoding::AddressCodec as _,
+    keys::{sapling::ExtendedSpendingKey, transparent::AccountPrivKey},
 };
 use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::{
@@ -54,8 +56,7 @@ use zcash_script::script;
 use zcash_transparent::{
     address::TransparentAddress,
     builder::{SpendInfo, TransparentInputInfo},
-    bundle::{OutPoint, TxOut},
-    keys::AccountPrivKey,
+    bundle::TxOut,
     pczt::Bip32Derivation,
 };
 use zip321::{Payment, TransactionRequest};
@@ -70,16 +71,21 @@ use crate::{
         issuance::IssuanceInfo,
         pay::{MaxSendable, PaymentOptions, PcztPackage},
     },
-    db::{get_account_can_sign, get_account_dindex, get_account_hw, select_account_transparent},
+    db::{
+        get_account_can_sign, get_account_dindex, get_account_fingerprint, get_account_hw,
+        select_account_transparent,
+    },
     keys::{sapling_pgk_for_scope, sapling_ssk_for_scope, SaplingFullViewingKey},
     pay::{
         error::Error,
         external,
-        fee::{cost_per_action, fee_rule},
-        pool::{PoolMask, ALL_POOLS, NUM_POOLS},
+        fee::{cost_per_action, fee_rule, pq_dust_threshold, revision_3},
+        keep_one_linkability_group,
+        pool::{PoolMask, ALL_POOLS, NUM_POOLS, PQ_SOURCE},
         prepare::to_zec,
         signing_key::SigningKey,
-        solve, DecomposedRecipient, InputNote, ReceiverOption, Recipient, RecipientState, TxPlan,
+        solve, zip320, DecomposedRecipient, InputNote, ReceiverOption, Recipient, RecipientState,
+        TxPlan,
     },
     warp::hasher::{empty_roots, OrchardHasher, SaplingHasher},
     Client,
@@ -147,8 +153,9 @@ fn attach_orchard_asset_names<D: Domain>(
 
 pub fn is_tex(network: &Network, address: &str) -> Result<bool> {
     let zaddress = ZcashAddress::from_str(address)?;
-    let zaddress: zcash_keys::address::Address =
-        zaddress.convert_if_network(network.network_type()).unwrap();
+    let zaddress: zcash_keys::address::Address = zaddress
+        .convert_if_network(network.network_type())
+        .map_err(|error| anyhow!("{error}"))?;
 
     let is_tex = matches!(zaddress, zcash_keys::address::Address::Tex(_));
     Ok(is_tex)
@@ -202,8 +209,12 @@ fn decompose_address(
     network: &Network,
     ironwood_active: bool,
 ) -> Result<ReceiverOption> {
+    let address = address.trim();
     // Decode as unified address (works for UAs and single-pool shielded)
     if let Ok(ua) = UnifiedAddress::decode(network, address) {
+        if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+            anyhow::bail!("Unified addresses with expiry metadata are not supported");
+        }
         // Prefer Orchard/Ironwood over Sapling
         if let Some(orchard) = ua.orchard() {
             return Ok(ReceiverOption {
@@ -216,6 +227,13 @@ fn decompose_address(
             return Ok(ReceiverOption {
                 receiver: Receiver::Sapling(sapling.to_bytes()),
                 pool: 1,
+                remaining: 0,
+            });
+        }
+        if let Some(pq) = crate::pq::payable_receiver(&ua)? {
+            return Ok(ReceiverOption {
+                receiver: Receiver::PqP2sh(*pq),
+                pool: PQ_SOURCE,
                 remaining: 0,
             });
         }
@@ -275,24 +293,113 @@ fn decompose_address(
 }
 
 /// Whether the app can produce a spending key for this account: from a phrase it owns, or
-/// from an imported xprv/ESK. A viewing-key-only or Ledger account cannot.
-async fn account_can_sign(connection: &mut SqliteConnection, account: u32) -> Result<bool> {
+/// from an imported xprv/ESK. A viewing-key-only or Ledger account cannot. Post-quantum
+/// inputs are signed with the seed, so only an account made from a phrase can spend them.
+async fn account_can_sign(
+    connection: &mut SqliteConnection,
+    account: u32,
+    spends_post_quantum: bool,
+) -> Result<bool> {
+    if spends_post_quantum
+        && get_account_fingerprint(connection, account)
+            .await?
+            .is_none()
+    {
+        return Ok(false);
+    }
     get_account_can_sign(connection, account).await
 }
 
 /// The candidate set a plan may spend from: only the pools in `src_pools`, and within
-/// them only notes confirmed against `max_height`.
+/// them only notes confirmed against `max_height`, coinbase only once mature.
 pub(crate) fn restrict_to_source_pools(
     input_pools: &mut [Vec<InputNote>],
     src_pools: u8,
     max_height: u32,
 ) {
-    for pool in 0..NUM_POOLS {
+    for (pool, notes) in input_pools.iter_mut().enumerate() {
         if src_pools & (1 << pool) == 0 {
-            input_pools[pool].clear();
+            notes.clear();
         } else {
-            input_pools[pool].retain(|n| n.height <= max_height);
+            notes.retain(|n| {
+                n.height <= max_height && crate::db::is_mature(n.coinbase, n.height, max_height)
+            });
         }
+    }
+}
+
+/// A mature coinbase coin may be spent only by a transaction with no transparent or post-quantum
+/// output (ZIP 213, ZIP 248), so it is kept only when change cannot go transparent either.
+fn keep_coinbase_for_shielded_only(
+    input_pools: &mut [Vec<InputNote>],
+    recipient_pools: &[u8],
+    change_pools: u8,
+) -> u8 {
+    let shielded_only = recipient_pools
+        .iter()
+        .all(|&pool| pool != 0 && pool != PQ_SOURCE)
+        && change_pools & !1 != 0;
+    let has_coinbase = input_pools.iter().flatten().any(|note| note.coinbase);
+    if !has_coinbase {
+        return change_pools;
+    }
+    if shielded_only {
+        return change_pools & !1;
+    }
+    for notes in input_pools.iter_mut() {
+        notes.retain(|note| !note.coinbase);
+    }
+    change_pools
+}
+
+/// A post-quantum output carries no memo, and below the dust threshold is not relayed (ZIP 273).
+fn check_pq_outputs(recipient_pools: &[u8], recipients: &[Recipient]) -> Result<()> {
+    check_pq_dust(
+        recipient_pools,
+        recipients.iter().map(|recipient| recipient.amount),
+    )?;
+    let pq_recipients = recipient_pools
+        .iter()
+        .zip(recipients)
+        .filter(|(&pool, _)| pool == PQ_SOURCE)
+        .map(|(_, recipient)| recipient);
+    for recipient in pq_recipients {
+        if recipient.user_memo.is_some() || recipient.memo_bytes.is_some() {
+            return Err(Error::MemoNotAllowed.into());
+        }
+    }
+    Ok(())
+}
+
+/// Checked again once a recipient-paid fee is taken off: what is relayed is the final amount.
+fn check_pq_dust(recipient_pools: &[u8], amounts: impl IntoIterator<Item = u64>) -> Result<()> {
+    let dust = recipient_pools
+        .iter()
+        .zip(amounts)
+        .any(|(&pool, amount)| pool == PQ_SOURCE && amount < pq_dust_threshold());
+    if dust {
+        return Err(Error::DustOutput.into());
+    }
+    Ok(())
+}
+
+/// A hardware or external signer is not lent the seed a post-quantum payment needs.
+fn check_device_pays(recipient_pools: &[u8], device_signer: bool) -> Result<()> {
+    if device_signer && recipient_pools.contains(&PQ_SOURCE) {
+        return Err(Error::HardwareRecipientUnsupported.into());
+    }
+    Ok(())
+}
+
+/// The source pools a payment to `recipients` may spend: no post-quantum coin pays a TEX address.
+pub(crate) fn source_pools_for(network: &Network, recipients: &[Recipient], src_pools: u8) -> u8 {
+    let pays_tex = recipients
+        .iter()
+        .any(|recipient| is_tex(network, recipient.address.trim()).unwrap_or(false));
+    if pays_tex {
+        src_pools & !(1 << PQ_SOURCE)
+    } else {
+        src_pools
     }
 }
 
@@ -305,14 +412,23 @@ pub(crate) fn drop_zec_dust(input_pools: &mut [Vec<InputNote>], cost_per_action:
 }
 
 fn is_zec_note(note: &InputNote) -> bool {
-    note.asset_base.is_empty() || note.asset_base.iter().all(|&byte| byte == 0)
+    is_zec(&note.asset_base)
 }
 
-fn usable_pools(external_pczt_signing: bool) -> u8 {
+/// An empty or all-zero asset base is ZEC.
+pub(crate) fn is_zec(asset_base: &[u8]) -> bool {
+    asset_base.iter().all(|&byte| byte == 0)
+}
+
+/// The pools a plan may touch. Post-quantum coins need the seed, which a hardware or external
+/// signer does not lend.
+fn usable_pools(hardware_signing: bool, external_pczt_signing: bool) -> u8 {
     if external_pczt_signing {
         external::USABLE_POOLS
-    } else {
+    } else if hardware_signing {
         ALL_POOLS
+    } else {
+        ALL_POOLS | 1 << PQ_SOURCE
     }
 }
 
@@ -321,15 +437,103 @@ async fn notes_in_source_pools(
     account: u32,
     src_pools: u8,
     confirmations: u32,
+    hardware: bool,
 ) -> Result<Vec<Vec<InputNote>>> {
     let mut input_pools = fetch_unspent_notes_by_pool(connection, account).await?;
     let max_height = crate::db::confirmed_height(&mut *connection, account, confirmations).await?;
     restrict_to_source_pools(&mut input_pools, src_pools, max_height);
+    // Hardware signers derive only receive and change keys.
+    if hardware {
+        input_pools[0].retain(|note| !note.ephemeral);
+    }
     Ok(input_pools)
 }
 
+/// The next block is the earliest a transaction can be mined in, so it decides the branch and the
+/// fee. A lagging server must not pull it below the height this account has already scanned.
+async fn target_height(
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+) -> Result<u32> {
+    let tip = client.latest_height().await?;
+    let scanned = crate::db::get_sync_height(connection, account)
+        .await?
+        .unwrap_or_default();
+    Ok(tip.max(scanned).saturating_add(1))
+}
+
+fn is_zip219_or_infeasible(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::NoFeasibleSelection | Error::SaplingPoolClosed)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_max_sendable_plan(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    scope: &PlanScope<'_>,
+    recipient: &Recipient,
+    amount: u64,
+    recipient_pays_fee: bool,
+    options: &PaymentOptions,
+) -> Result<PcztPackage> {
+    let req = Recipient {
+        amount,
+        ..recipient.clone()
+    };
+    plan_transaction_at_height(
+        network,
+        connection,
+        client,
+        account,
+        scope.src_pools,
+        &[req],
+        recipient_pays_fee,
+        Some(options.confirmations),
+        false,
+        None,
+        None,
+        false,
+        Some(scope.preselected),
+        None,
+        options.hardware_signing,
+        options.external_pczt_signing,
+        scope.target_height,
+    )
+    .await
+}
+
+fn effective_recipient_pool(recipient: &Recipient, decomposed_pool: u8) -> u8 {
+    recipient
+        .pools
+        .and_then(|p| PoolMask(p).to_best_pool())
+        .unwrap_or(decomposed_pool)
+}
+
+fn max_sendable_from_package(
+    network: &Network,
+    gross_amount: u64,
+    package: &PcztPackage,
+) -> Result<MaxSendable> {
+    let fee = TxPlan::from_package(network, package)?.fee;
+    let amount = gross_amount
+        .checked_sub(fee)
+        .ok_or_else(|| anyhow!("Fee {fee} exceeds available balance {gross_amount}"))?;
+    Ok(MaxSendable {
+        amount,
+        fee,
+        limited_by_size: false,
+    })
+}
+
 /// What sending every spendable ZEC note to `recipient` delivers. Reach it with
-/// `recipient_pays_fee` and `amount + fee`: a plain plan for `amount` may leave a note behind.
+/// `recipient_pays_fee` and `amount + fee` (and `smart_transparent = false`, which this quote uses):
+/// a plain plan for `amount` may leave a note behind.
 pub async fn max_sendable(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -338,54 +542,263 @@ pub async fn max_sendable(
     recipient: &Recipient,
     options: &PaymentOptions,
 ) -> Result<MaxSendable> {
-    let target_height = client.latest_height().await?.saturating_add(1);
+    let target_height = target_height(connection, client, account).await?;
+    let src_pools = source_pools_for(network, std::slice::from_ref(recipient), options.src_pools);
     let mut input_pools = notes_in_source_pools(
         connection,
         account,
-        options.src_pools & usable_pools(options.external_pczt_signing),
+        src_pools & usable_pools(options.hardware_signing, options.external_pczt_signing),
         options.confirmations,
+        options.hardware_signing || options.external_pczt_signing,
     )
     .await?;
-    drop_zec_dust(&mut input_pools, cost_per_action(network, target_height));
-    let total: u64 = input_pools
+    let cost = cost_per_action(network, target_height);
+    drop_zec_dust(&mut input_pools, cost);
+    keep_one_linkability_group(&mut input_pools);
+
+    let ironwood_active =
+        network.is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(target_height));
+    let decomposed_pool = decompose_address(&recipient.address, network, ironwood_active)?.pool;
+    let recipient_pool = effective_recipient_pool(recipient, decomposed_pool);
+    check_device_pays(
+        &[recipient_pool],
+        options.hardware_signing || options.external_pczt_signing,
+    )?;
+    keep_coinbase_for_shielded_only(&mut input_pools, &[recipient_pool], ALL_POOLS);
+    let rules = solve::Rules::new(cost, revision_3(network, target_height));
+    let candidates = solve::max_spend(&solver_notes(&input_pools), recipient_pool, rules);
+    if is_pq_dust(candidates.deliverable, recipient_pool) {
+        return Ok(MaxSendable {
+            limited_by_size: candidates.limited_by_size,
+            ..MaxSendable::default()
+        });
+    }
+    let ids: Vec<u32> = candidates
+        .notes
         .iter()
-        .flatten()
-        .filter(|note| is_zec_note(note))
-        .map(|note| note.amount)
-        .sum();
-    let everything = Recipient {
-        amount: total,
-        ..recipient.clone()
-    };
-    let package = plan_transaction(
+        .map(|note| input_pools[note.pool as usize][note.pool_index].id)
+        .collect();
+    for notes in input_pools.iter_mut() {
+        notes.retain(|note| ids.contains(&note.id));
+    }
+
+    let max = max_sendable_from_candidates(
         network,
         connection,
         client,
         account,
-        options.src_pools,
-        &[everything],
-        true,
-        Some(options.confirmations),
-        false,
-        None,
-        None,
-        false,
-        None,
-        None,
-        options.hardware_signing,
-        options.external_pczt_signing,
+        recipient,
+        recipient_pool,
+        options,
+        &PlanScope {
+            src_pools,
+            preselected: &ids,
+            target_height,
+        },
+        &input_pools,
     )
-    .await;
-    match package {
-        Ok(package) => {
-            let fee = TxPlan::from_package(network, &package)?.fee;
-            Ok(MaxSendable {
-                amount: total - fee,
-                fee,
-            })
+    .await?;
+    Ok(without_pq_dust(
+        MaxSendable {
+            limited_by_size: candidates.limited_by_size,
+            ..max
+        },
+        recipient_pool,
+    ))
+}
+
+/// Max to a post-quantum recipient below the dust threshold cannot be sent (ZIP 273).
+fn without_pq_dust(max: MaxSendable, recipient_pool: u8) -> MaxSendable {
+    if is_pq_dust(max.amount.into(), recipient_pool) {
+        MaxSendable {
+            amount: 0,
+            fee: 0,
+            ..max
         }
+    } else {
+        max
+    }
+}
+
+fn is_pq_dust(amount: i128, recipient_pool: u8) -> bool {
+    recipient_pool == PQ_SOURCE && amount < i128::from(pq_dust_threshold())
+}
+
+/// ZEC notes per group as the solver sees them, `pool_index` into their group.
+fn solver_notes(input_pools: &[Vec<InputNote>]) -> Vec<solve::Note> {
+    input_pools
+        .iter()
+        .enumerate()
+        .flat_map(|(pool, notes)| {
+            notes
+                .iter()
+                .enumerate()
+                .filter(|(_, note)| is_zec_note(note))
+                .map(move |(pool_index, note)| solve::Note {
+                    pool: pool as u8,
+                    amount: note.amount,
+                    pool_index,
+                    asset_index: 0,
+                })
+        })
+        .collect()
+}
+
+/// What every Max plan shares: the source pools, the notes Max spends, the height.
+struct PlanScope<'a> {
+    src_pools: u8,
+    preselected: &'a [u32],
+    target_height: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn max_sendable_from_candidates(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    recipient: &Recipient,
+    recipient_pool: u8,
+    options: &PaymentOptions,
+    scope: &PlanScope<'_>,
+    input_pools: &[Vec<InputNote>],
+) -> Result<MaxSendable> {
+    let target_height = scope.target_height;
+    let sum_pool = |pool: usize| -> u64 {
+        input_pools[pool]
+            .iter()
+            .filter(|note| is_zec_note(note))
+            .map(|note| note.amount)
+            .sum()
+    };
+    let sapling_total = sum_pool(1);
+    let non_sapling_total = sum_pool(0) + sum_pool(2) + sum_pool(3) + sum_pool(PQ_SOURCE as usize);
+    let total = sapling_total + non_sapling_total;
+
+    let sapling_closed = is_sapling_closed(network, target_height);
+    if sapling_closed {
+        if recipient_pool == 1 {
+            if options.external_pczt_signing {
+                external::check_recipient_pools(&[recipient_pool])?;
+            }
+            if sapling_total == 0 && non_sapling_total == 0 {
+                return Ok(MaxSendable::default());
+            }
+            if sapling_total == 0 {
+                return Err(Error::SaplingPoolClosed.into());
+            }
+            if non_sapling_total == 0 {
+                return match run_max_sendable_plan(
+                    network,
+                    connection,
+                    client,
+                    account,
+                    scope,
+                    recipient,
+                    sapling_total,
+                    true,
+                    options,
+                )
+                .await
+                {
+                    Ok(package) => max_sendable_from_package(network, sapling_total, &package),
+                    Err(e) if is_zip219_or_infeasible(&e) => Ok(MaxSendable::default()),
+                    Err(e) => Err(e),
+                };
+            }
+
+            // Mixed-pool Sapling send under ZIP 219: non-Sapling funds can pay fees (up to
+            // non_sapling_total) without entering the Sapling pool. Preserve the replay invariant
+            // by sourcing every non-zero MaxSendable directly from `recipient_pays_fee = true`
+            // and `smart_transparent = false`.
+            match run_max_sendable_plan(
+                network, connection, client, account, scope, recipient, total, true, options,
+            )
+            .await
+            {
+                Ok(package) => return max_sendable_from_package(network, total, &package),
+                Err(e) if is_zip219_or_infeasible(&e) => {}
+                Err(e) => return Err(e),
+            }
+
+            let mut best: Option<MaxSendable> = None;
+            let hint = match run_max_sendable_plan(
+                network,
+                connection,
+                client,
+                account,
+                scope,
+                recipient,
+                sapling_total,
+                false,
+                options,
+            )
+            .await
+            {
+                Ok(package) => Some(package),
+                Err(e) if is_zip219_or_infeasible(&e) => None,
+                Err(e) => return Err(e),
+            };
+            if let Some(hint_pkg) = hint {
+                let mut fee_guess = TxPlan::from_package(network, &hint_pkg)?.fee;
+                for _ in 0..32 {
+                    let g = sapling_total.saturating_add(fee_guess).min(total);
+                    match run_max_sendable_plan(
+                        network, connection, client, account, scope, recipient, g, true, options,
+                    )
+                    .await
+                    {
+                        Ok(package) => {
+                            let candidate = max_sendable_from_package(network, g, &package)?;
+                            let observed_fee = candidate.fee;
+                            if best.as_ref().is_none_or(|b| candidate.amount > b.amount) {
+                                best = Some(candidate);
+                            }
+                            if observed_fee <= fee_guess || g == total {
+                                break;
+                            }
+                            fee_guess = observed_fee;
+                        }
+                        Err(e) if is_zip219_or_infeasible(&e) => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if let Some(found) = best {
+                return Ok(found);
+            }
+
+            return match run_max_sendable_plan(
+                network,
+                connection,
+                client,
+                account,
+                &PlanScope {
+                    src_pools: scope.src_pools & 2,
+                    ..*scope
+                },
+                recipient,
+                sapling_total,
+                true,
+                options,
+            )
+            .await
+            {
+                Ok(package) => max_sendable_from_package(network, sapling_total, &package),
+                Err(e) if is_zip219_or_infeasible(&e) => Ok(MaxSendable::default()),
+                Err(e) => Err(e),
+            };
+        }
+    }
+
+    match run_max_sendable_plan(
+        network, connection, client, account, scope, recipient, total, true, options,
+    )
+    .await
+    {
+        Ok(package) => max_sendable_from_package(network, total, &package),
         Err(error) if matches!(error.downcast_ref(), Some(Error::NoFeasibleSelection)) => {
-            Ok(MaxSendable { amount: 0, fee: 0 })
+            Ok(MaxSendable::default())
         }
         Err(error) => Err(error),
     }
@@ -407,33 +820,149 @@ pub async fn plan_transaction(
     migration: bool,
     preselected: Option<&[u32]>,
     anchor_height: Option<u32>,
+    hardware_signing: bool,
+    external_pczt_signing: bool,
+) -> Result<PcztPackage> {
+    let target_height = target_height(connection, client, account).await?;
+    plan_transaction_at_height(
+        network,
+        connection,
+        client,
+        account,
+        src_pools,
+        recipients,
+        recipient_pays_fee,
+        confirmations,
+        smart_transparent,
+        category,
+        issuance,
+        migration,
+        preselected,
+        anchor_height,
+        hardware_signing,
+        external_pczt_signing,
+        target_height,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_transaction_at_height(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    src_pools: u8,
+    recipients: &[Recipient],
+    recipient_pays_fee: bool,
+    confirmations: Option<u32>,
+    smart_transparent: bool,
+    category: Option<u32>,
+    issuance: Option<&IssuanceInfo>,
+    migration: bool,
+    preselected: Option<&[u32]>,
+    anchor_height: Option<u32>,
+    hardware_signing: bool,
+    external_pczt_signing: bool,
+    target_height: u32,
+) -> Result<PcztPackage> {
+    let src_pools = source_pools_for(network, recipients, src_pools);
+    let usable_pools = usable_pools(hardware_signing, external_pczt_signing);
+    let two_steps = zip320::plan_two_steps(
+        network,
+        connection,
+        account,
+        src_pools,
+        usable_pools,
+        recipients,
+        hardware_signing || external_pczt_signing,
+        target_height,
+    )
+    .await?;
+    let (recipients, change_pools) = match &two_steps {
+        Some(two_steps) => (
+            vec![two_steps.parent_recipient(recipient_pays_fee)],
+            two_steps.change_pools,
+        ),
+        None => (recipients.to_vec(), usable_pools),
+    };
+    let package = plan_one_transaction(
+        network,
+        connection,
+        client,
+        account,
+        src_pools,
+        &recipients,
+        recipient_pays_fee,
+        confirmations,
+        smart_transparent,
+        category,
+        issuance,
+        migration,
+        preselected,
+        anchor_height,
+        hardware_signing,
+        external_pczt_signing,
+        target_height,
+        change_pools,
+    )
+    .await?;
+    match two_steps {
+        Some(two_steps) => two_steps.attach(network, package),
+        None => Ok(package),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_one_transaction(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    src_pools: u8,
+    recipients: &[Recipient],
+    recipient_pays_fee: bool,
+    confirmations: Option<u32>,
+    smart_transparent: bool,
+    category: Option<u32>,
+    issuance: Option<&IssuanceInfo>,
+    migration: bool,
+    preselected: Option<&[u32]>,
+    anchor_height: Option<u32>,
     // Forces a v5 (ZIP-244) transaction, the only version an external hardware signer
     // (e.g. Trezor) currently understands, regardless of the account's own `hw` flag.
     hardware_signing: bool,
     // Plans for a signer that takes the PCZT field by field (e.g. Ledger): no Sapling, within
     // the device's limits, and - unlike `hardware_signing` - the branch's own tx version.
     external_pczt_signing: bool,
+    target_height: u32,
+    change_pools: u8,
 ) -> Result<PcztPackage> {
-    let usable_pools = usable_pools(external_pczt_signing);
-    // The next block is the earliest this can be mined in, so it decides the branch and the fee.
-    let target_height = client.latest_height().await?.saturating_add(1);
+    let usable_pools = usable_pools(hardware_signing, external_pczt_signing);
     let cost = cost_per_action(network, target_height);
     let mut input_pools = notes_in_source_pools(
         connection,
         account,
         src_pools & usable_pools,
         confirmations.unwrap_or_default(),
+        hardware_signing || external_pczt_signing,
     )
     .await?;
 
     // Preselected filter: restrict to specific note IDs (e.g. migration)
     if let Some(ids) = preselected {
-        for pool in 0..NUM_POOLS {
-            input_pools[pool].retain(|n| ids.contains(&n.id));
+        for notes in input_pools.iter_mut() {
+            notes.retain(|n| ids.contains(&n.id));
         }
     }
 
-    let recipients = recipients.to_vec();
+    let recipients: Vec<Recipient> = recipients
+        .iter()
+        .map(|r| Recipient {
+            address: r.address.trim().to_string(),
+            ..r.clone()
+        })
+        .collect();
     let (mut input_pools, recipients, recipient_pays_fee) = if smart_transparent {
         let mut notes = std::mem::take(&mut input_pools[0]);
         // Group by taddress, pick one random address to shield
@@ -455,7 +984,7 @@ pub async fn plan_transaction(
             amount: max,
             ..recipients.first().cloned().unwrap_or_default()
         };
-        let mut pools = vec![vec![]; NUM_POOLS as usize];
+        let mut pools = vec![vec![]; solve::N_POOLS];
         pools[0] = notes;
         (pools, vec![recipient], true)
     } else {
@@ -508,6 +1037,37 @@ pub async fn plan_transaction(
     // ── Compute additional context ───────────────────────────────────────
     let dindex = get_account_dindex(connection, account).await?;
     let hw = get_account_hw(&mut *connection, account).await?;
+    let tkeys = select_account_transparent(connection, account, dindex).await?;
+    let svk = get_sapling_vk(connection, account).await?;
+    let ovk = get_orchard_vk(connection, account).await?;
+
+    let mut account_change_pools = 0u8;
+    if tkeys.xvk.is_some() || tkeys.address.is_some() {
+        account_change_pools |= 1 << 0;
+    }
+    if svk.is_some() {
+        account_change_pools |= 1 << 1;
+    }
+    if ovk.is_some() {
+        account_change_pools |= 1 << 2;
+        if ironwood_active {
+            account_change_pools |= 1 << 3;
+        }
+    }
+    // Compute pool preference per recipient once (explicit pool hint, or
+    // fall back to the address-derived pool from decompose_address).
+    let pool_prefs: Vec<u8> = recipients
+        .iter()
+        .zip(decomposed.iter())
+        .map(|(r, dr)| effective_recipient_pool(r, dr.receiver.pool))
+        .collect();
+    check_device_pays(&pool_prefs, hardware_signing || external_pczt_signing)?;
+    check_pq_outputs(&pool_prefs, &recipients)?;
+    let change_pools = keep_coinbase_for_shielded_only(
+        &mut input_pools,
+        &pool_prefs,
+        change_pools & account_change_pools,
+    );
 
     // Compute weighted average price from recipients that have a price set
     let mut total_amount = 0;
@@ -532,6 +1092,7 @@ pub async fn plan_transaction(
 
     let before_dust: [usize; NUM_POOLS] = std::array::from_fn(|p| input_pools[p].len());
     drop_zec_dust(&mut input_pools, cost);
+    keep_one_linkability_group(&mut input_pools);
     info!(
         "plan: after dust filter — t:{}→{}, s:{}→{}, o:{}→{}, iw:{}→{}",
         before_dust[0],
@@ -603,17 +1164,14 @@ pub async fn plan_transaction(
         })
         .collect();
 
-    // Compute pool preference per recipient once (explicit pool hint, or
-    // fall back to the address-derived pool from decompose_address).
-    let pool_prefs: Vec<u8> = recipients
+    for (r, (&pool, dr)) in recipients
         .iter()
-        .zip(decomposed.iter())
-        .map(|(r, dr)| {
-            r.pools
-                .and_then(|p| PoolMask(p).to_best_pool())
-                .unwrap_or(dr.receiver.pool)
-        })
-        .collect();
+        .zip(pool_prefs.iter().zip(decomposed.iter()))
+    {
+        if pool == 0 && dr.receiver.pool != 0 {
+            get_transparent_address(network, &r.address)?;
+        }
+    }
     if external_pczt_signing {
         external::check_recipient_pools(&pool_prefs)?;
     }
@@ -640,16 +1198,46 @@ pub async fn plan_transaction(
         info!("plan: output pool={} amount={}", o.pool, o.amount);
     }
 
-    let selection = solve::select_notes(
-        &select_notes_input,
-        &select_outputs,
-        cost,
-        migration,
-        recipient_pays_fee,
-        recipients.first().map(|r| r.amount).unwrap_or(0),
-        usable_pools,
-    )
-    .ok_or(Error::NoFeasibleSelection)?;
+    // Legacy Orchard V3 (`BundleVersion::orchard_v3()` when Nu6.3 / Ironwood is active
+    // without ZSA) disables cross-address pairing, so every spend and output needs its own
+    // Orchard action just like migration, and cannot accept a net inflow of funds.
+    let legacy_orchard_closed = ironwood_active && !has_zsa;
+    let orchard_no_cross_address = migration || legacy_orchard_closed;
+    let sapling_closed = is_sapling_closed(network, target_height);
+    let legacy_only_closed = u8::from(legacy_orchard_closed) * solve::CLOSED_LEGACY_ORCHARD;
+    let closed_pools = (u8::from(sapling_closed) * solve::CLOSED_SAPLING) | legacy_only_closed;
+    let rules = solve::Rules::new(cost, revision_3(network, target_height));
+    let select = |rules: solve::Rules, closed_pools: u8| {
+        solve::select_notes(
+            &select_notes_input,
+            &select_outputs,
+            rules,
+            orchard_no_cross_address,
+            recipient_pays_fee,
+            recipients.first().map(|r| r.amount).unwrap_or(0),
+            change_pools,
+            closed_pools,
+        )
+    };
+    let selection = select(rules, closed_pools).ok_or_else(|| {
+        let failure = if select(rules.unbounded(), closed_pools).is_some() {
+            Error::TransactionTooLarge
+        } else if select(rules.allowing_pq_dust_change(), closed_pools).is_some() {
+            Error::DustChange
+        } else if sapling_closed && select(rules, legacy_only_closed).is_some() {
+            Error::SaplingPoolClosed
+        } else {
+            Error::NoFeasibleSelection
+        };
+        anyhow::Error::from(failure)
+    })?;
+    let pays_tex = decomposed
+        .iter()
+        .any(|recipient| is_tex(network, &recipient.address).unwrap_or(false));
+    if pays_tex && selection.inputs.iter().any(|note| note.pool != 0) {
+        return Err(Error::PaysTexFromShielded.into());
+    }
+    let spends_pq = !selection.per_pool_indices[PQ_SOURCE as usize].is_empty();
 
     info!(
         "plan: select_notes succeeded — fee={}, change_pool={}, selected_inputs={}",
@@ -659,9 +1247,9 @@ pub async fn plan_transaction(
     );
 
     // Mark selected notes as fully consumed (select_notes uses 0/1 knapsack)
-    for pool in 0..NUM_POOLS {
-        for &idx in &selection.per_pool_indices[pool] {
-            input_pools[pool][idx].remaining = 0;
+    for (notes, indices) in input_pools.iter_mut().zip(&selection.per_pool_indices) {
+        for &idx in indices {
+            notes[idx].remaining = 0;
         }
     }
 
@@ -747,6 +1335,10 @@ pub async fn plan_transaction(
         if let Some(first) = recipient_states.first_mut() {
             first.recipient.amount = first.recipient.amount.saturating_sub(fee);
         }
+        check_pq_dust(
+            &pool_prefs,
+            recipient_states.iter().map(|state| state.recipient.amount),
+        )?;
     }
 
     let total_output: u64 = recipient_states.iter().map(|r| r.recipient.amount).sum();
@@ -809,11 +1401,18 @@ pub async fn plan_transaction(
     let change_scope = if use_internal { 1 } else { 0 };
     let mut change_address =
         get_account_full_address(network, connection, account, change_scope, hw).await?;
-    let tkeys = select_account_transparent(connection, account, dindex).await?;
-    if change_pool == 0 && tkeys.xvk.is_some() {
-        change_address = unused_change_address(network, connection, account)
-            .await?
-            .unwrap();
+    if change_pool == 0 {
+        if spends_pq {
+            change_address = crate::pq::stored_address(connection, account)
+                .await?
+                .ok_or_else(|| anyhow!("post-quantum coins without a post-quantum address"))?;
+        } else if tkeys.xvk.is_some() {
+            change_address = unused_change_address(network, connection, account)
+                .await?
+                .unwrap();
+        } else if let Some(addr) = &tkeys.address {
+            change_address = addr.clone();
+        }
     }
 
     // Fill in ZSA change output addresses
@@ -822,11 +1421,6 @@ pub async fn plan_transaction(
             rs.recipient.address = change_address.clone();
         }
     }
-
-    // ── Fetch keys ───────────────────────────────────────────────────────
-    let svk = get_sapling_vk(connection, account).await?;
-    let ovk = get_orchard_vk(connection, account).await?;
-    let can_sign = account_can_sign(connection, account).await?;
 
     // ── Build transaction ────────────────────────────────────────────────
     let build_config = BuildConfig::Standard {
@@ -860,6 +1454,12 @@ pub async fn plan_transaction(
             .propose_version::<()>(TxVersion::V5)
             .map_err(|e| anyhow!("failed to force v5 for hardware signing: {e:?}"))?;
     }
+    // ZIP 248: only a post-quantum input or output needs v7.
+    if spends_pq || pool_prefs.contains(&PQ_SOURCE) {
+        builder
+            .propose_version::<()>(TxVersion::V7)
+            .map_err(|e| anyhow!("failed to build a post-quantum transaction: {e:?}"))?;
+    }
 
     let es = es.to_auth_path(&SaplingHasher::default());
     let eo = eo.to_auth_path(&OrchardHasher::default());
@@ -872,7 +1472,7 @@ pub async fn plan_transaction(
 
     event!(Level::INFO, "Adding Inputs");
 
-    let mut n_spends: [usize; NUM_POOLS as usize] = [0; NUM_POOLS as usize];
+    let mut n_spends = [0usize; solve::N_POOLS];
 
     for pool in input_pools.iter() {
         for inp in pool.iter() {
@@ -892,7 +1492,7 @@ pub async fn plan_transaction(
                         .fetch_one(&mut *connection)
                         .await?;
 
-                        let _nf: Vec<u8> = row.get(0);
+                        let nf: Vec<u8> = row.get(0);
                         let pk: Vec<u8> = row.get(1);
                         let scope: u32 = row.get(3);
                         let dindex_t: u32 = row.get(4);
@@ -900,10 +1500,7 @@ pub async fn plan_transaction(
                         let uncompressed: bool = row.get(6);
 
                         let pubkey = PublicKey::from_slice(&pk).unwrap();
-                        let mut hash = [0u8; 32];
-                        hash.copy_from_slice(&_nf[0..32]);
-                        let n = u32::from_le_bytes(_nf[32..36].try_into().unwrap());
-                        let utxo = OutPoint::new(hash, n);
+                        let utxo = crate::keys::outpoint_from_bytes(&nf)?;
                         let pk_bytes = if uncompressed {
                             pubkey.serialize_uncompressed().to_vec()
                         } else {
@@ -978,6 +1575,21 @@ pub async fn plan_transaction(
                             merkle_path,
                         )?;
                     }
+                    &PQ_SOURCE => {
+                        let (outpoint, pk): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+                            "SELECT n.nullifier, t.pk FROM notes n
+                            JOIN transparent_address_accounts t ON n.taddress = t.id_taddress
+                            WHERE n.id_note = ?",
+                        )
+                        .bind(*id)
+                        .fetch_one(&mut *connection)
+                        .await?;
+                        builder.add_transparent_pq_input(crate::pq::input(
+                            &outpoint,
+                            &pk,
+                            Zatoshis::from_u64(*amount)?,
+                        )?);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -986,7 +1598,7 @@ pub async fn plan_transaction(
 
     // ── Add outputs ──────────────────────────────────────────────────────
     event!(Level::INFO, "Adding Outputs");
-    let mut n_outputs: [usize; NUM_POOLS as usize] = [0; NUM_POOLS as usize];
+    let mut n_outputs = [0usize; solve::N_POOLS];
     // In transparent-bundle order: the address every transparent output actually pays,
     // for `label_transparent_outputs` to attach to the equivalent PCZT output.
     let mut transparent_output_addresses: Vec<String> = Vec::new();
@@ -1033,19 +1645,36 @@ pub async fn plan_transaction(
                     // O->O self-send: use change output to avoid dummy-spend
                     // fee inflation (Orchard V3 disables cross-address transfers).
                     if let Some(ref fvk) = ovk {
-                        builder.add_orchard_change_output::<Infallible>(
-                            fvk.clone(),
-                            Some(fvk.to_ovk(Scope::External)),
-                            to,
-                            value,
-                            asset_base,
-                            MemoBytes::empty(),
-                        )?;
+                        if asset_base == AssetBase::zatoshi() {
+                            builder.add_orchard_change_output::<Infallible>(
+                                fvk.clone(),
+                                Some(fvk.to_ovk(Scope::External)),
+                                to,
+                                value,
+                                MemoBytes::empty(),
+                            )?;
+                        } else {
+                            builder.add_orchard_change_output_with_asset::<Infallible>(
+                                fvk.clone(),
+                                Some(fvk.to_ovk(Scope::External)),
+                                to,
+                                value,
+                                asset_base,
+                                MemoBytes::empty(),
+                            )?;
+                        }
                     } else {
                         anyhow::bail!("No orchard key for migration change output");
                     }
-                } else {
+                } else if asset_base == AssetBase::zatoshi() {
                     builder.add_orchard_output::<Infallible>(
+                        ovk.as_ref().map(|ovk| ovk.to_ovk(Scope::External)),
+                        to,
+                        value,
+                        memo,
+                    )?;
+                } else {
+                    builder.add_orchard_output_with_asset::<Infallible>(
                         ovk.as_ref().map(|ovk| ovk.to_ovk(Scope::External)),
                         to,
                         value,
@@ -1063,6 +1692,13 @@ pub async fn plan_transaction(
                     memo,
                 )?;
             }
+            PQ_SOURCE => {
+                builder.add_transparent_pq_output(crate::pq::output_to(
+                    network,
+                    &r.recipient.address,
+                    value,
+                )?);
+            }
             _ => {}
         }
     }
@@ -1072,6 +1708,13 @@ pub async fn plan_transaction(
     if change > 0 {
         let change_addr = change_address.clone();
         match change_pool {
+            0 if spends_pq => {
+                builder.add_transparent_pq_output(crate::pq::output_to(
+                    network,
+                    &change_addr,
+                    Zatoshis::const_from_u64(change),
+                )?);
+            }
             0 => {
                 let to = get_transparent_address(network, &change_addr)?;
                 builder
@@ -1098,7 +1741,6 @@ pub async fn plan_transaction(
                             Some(fvk.to_ovk(Scope::External)),
                             to,
                             Zatoshis::const_from_u64(change),
-                            AssetBase::zatoshi(),
                             MemoBytes::empty(),
                         )?;
                     } else {
@@ -1109,7 +1751,6 @@ pub async fn plan_transaction(
                         ovk.as_ref().map(|ovk| ovk.to_ovk(Scope::External)),
                         to,
                         Zatoshis::const_from_u64(change),
-                        AssetBase::zatoshi(),
                         MemoBytes::empty(),
                     )?;
                 }
@@ -1147,14 +1788,13 @@ pub async fn plan_transaction(
 
     let wants_v5 = wants_hardware_v5(hw, hardware_signing);
     let r = builder
-        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(cost), |_asset: &AssetBase| {
-            false
-        })
+        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(network, target_height))
         .map_err(|error| build_error(wants_v5, error))?;
     let sapling_meta = &r.sapling_meta;
     let ironwood_meta = &r.ironwood_meta;
 
-    let pczt = Creator::build_from_parts(r.pczt_parts).unwrap();
+    let pczt = Creator::build_from_parts(r.pczt_parts)
+        .map_err(|error| anyhow!("failed to create PCZT: {error:?}"))?;
     info!("Created");
 
     let mut asset_names = sqlx::query(
@@ -1187,29 +1827,10 @@ pub async fn plan_transaction(
         }
     }
 
-    let updater = Updater::new(pczt);
+    let updater = Updater::new(pczt)?;
     let updater = updater
         .update_transparent_with(|mut u| {
-            for (i, (pubkey, scope, dindex_t, taddress, uncompressed)) in
-                tsk_dindex.into_iter().enumerate()
-            {
-                u.update_input_with(i, |mut u| {
-                    let derivation_path = vec![scope, dindex_t];
-                    let path = Bip32Derivation::parse([0u8; 32], derivation_path).unwrap();
-                    u.set_bip32_derivation(pubkey.serialize(), path);
-                    u.set_proprietary("scope".to_string(), scope.to_le_bytes().to_vec());
-                    u.set_proprietary("dindex".to_string(), dindex_t.to_le_bytes().to_vec());
-                    u.set_proprietary("address".to_string(), taddress.into_bytes());
-                    u.set_proprietary("uncompressed".to_string(), vec![uncompressed as u8]);
-                    let pk_bytes = if uncompressed {
-                        pubkey.serialize_uncompressed().to_vec()
-                    } else {
-                        pubkey.serialize().to_vec()
-                    };
-                    u.set_hash160_preimage(pk_bytes);
-                    Ok(())
-                })?;
-            }
+            label_transparent_inputs(&mut u, tsk_dindex)?;
             label_transparent_outputs(u, transparent_output_addresses, transparent_change_label)
         })
         .unwrap();
@@ -1245,9 +1866,17 @@ pub async fn plan_transaction(
         pczt
     };
 
-    let (pczt, shielded_sighash) = IoFinalizer::new(pczt)
-        .finalize_io(UnwrapErr(SysRng))
-        .unwrap();
+    let (pczt, shielded_sighash) = if issuance.is_some() {
+        let (pczt, sighash) = IoFinalizer::new(pczt)
+            .finalize_io_zsa(UnwrapErr(SysRng))
+            .map_err(|e| anyhow!("IoFinalizer (zsa) failed: {e:?}"))?;
+        (pczt, Some(sighash))
+    } else {
+        let pczt = IoFinalizer::new(pczt)
+            .finalize_io(UnwrapErr(SysRng))
+            .map_err(|e| anyhow!("IoFinalizer failed: {e:?}"))?;
+        (pczt, None)
+    };
     info!("IO Finalized");
     if external_pczt_signing {
         external::check_device_limits(&pczt)?;
@@ -1256,12 +1885,21 @@ pub async fn plan_transaction(
     // Issuer phase 2: sign the issue bundle
     let pczt = if let Some(info) = issuance {
         Issuer::new(pczt)
-            .sign(&info.isk, shielded_sighash)
+            .sign(
+                &info.isk,
+                shielded_sighash.expect("ZSA finalize_io_zsa returns shielded sighash"),
+            )
             .map_err(|e| anyhow!("Issuer (phase 2/sign) failed: {e:?}"))?
     } else {
         pczt
     };
 
+    let can_sign = account_can_sign(
+        connection,
+        account,
+        !pczt.transparent().pq_inputs().is_empty(),
+    )
+    .await?;
     let orchard_indices = pczt
         .orchard()
         .actions()
@@ -1270,7 +1908,9 @@ pub async fn plan_transaction(
         .filter_map(|(index, action)| action.spend().spend_auth_sig().is_none().then_some(index))
         .collect();
     let pczt_package = PcztPackage {
-        pczt: pczt.serialize().unwrap(),
+        pczt: pczt
+            .serialize()
+            .map_err(|error| anyhow!("failed to serialize PCZT: {error:?}"))?,
         n_spends: [n_spends[0], n_spends[1], n_spends[2], n_spends[3]],
         sapling_indices: (0..n_spends[1])
             .map(|n| sapling_meta.spend_index(n).unwrap())
@@ -1284,6 +1924,7 @@ pub async fn plan_transaction(
         price,
         category,
         is_issuance: issuance.is_some(),
+        follow_up: None,
     };
 
     Ok(pczt_package)
@@ -1311,7 +1952,7 @@ pub const NO_SPENDING_KEY: &[u8] = &[];
 /// component.
 fn signing_key_transparent(key: &SigningKey) -> Option<&AccountPrivKey> {
     match key {
-        SigningKey::Unified(usk) => Some(usk.transparent()),
+        SigningKey::Unified(usk) => usk.transparent(),
         SigningKey::Transparent(tsk) => Some(tsk),
         SigningKey::Sapling(_) => None,
     }
@@ -1321,7 +1962,7 @@ fn signing_key_transparent(key: &SigningKey) -> Option<&AccountPrivKey> {
 /// Sapling component.
 fn signing_key_sapling(key: &SigningKey) -> Option<&ExtendedSpendingKey> {
     match key {
-        SigningKey::Unified(usk) => Some(usk.sapling()),
+        SigningKey::Unified(usk) => usk.sapling(),
         SigningKey::Sapling(esk) => Some(esk),
         SigningKey::Transparent(_) => None,
     }
@@ -1331,7 +1972,7 @@ fn signing_key_sapling(key: &SigningKey) -> Option<&ExtendedSpendingKey> {
 /// component. Only [`SigningKey::Unified`] does: there is no Orchard-only variant.
 fn signing_key_orchard(key: &SigningKey) -> Option<&SpendingKey> {
     match key {
-        SigningKey::Unified(usk) => Some(usk.orchard()),
+        SigningKey::Unified(usk) => usk.orchard(),
         SigningKey::Transparent(_) | SigningKey::Sapling(_) => None,
     }
 }
@@ -1349,7 +1990,7 @@ fn signing_key_orchard_fvk(key: &SigningKey) -> Option<Vec<u8>> {
 }
 
 /// [`signing_key_transparent`], failing with a message naming the missing pool.
-fn require_transparent_key(key: &SigningKey) -> Result<&AccountPrivKey> {
+pub(super) fn require_transparent_key(key: &SigningKey) -> Result<&AccountPrivKey> {
     signing_key_transparent(key).ok_or_else(|| anyhow!("spending key has no transparent component"))
 }
 
@@ -1432,9 +2073,21 @@ async fn verify_spending_key(
 pub async fn sign_transaction(
     connection: &mut SqliteConnection,
     account: u32,
-    _network: &crate::api::coin::Network,
+    network: &crate::api::coin::Network,
     pczt: &PcztPackage,
     usk_bytes: &[u8],
+) -> Result<PcztPackage> {
+    sign_transaction_with_seed(connection, account, network, pczt, usk_bytes, None).await
+}
+
+/// `pq_seed`, the account's BIP-39 seed, is needed only when `pczt` spends post-quantum inputs.
+pub async fn sign_transaction_with_seed(
+    connection: &mut SqliteConnection,
+    account: u32,
+    network: &crate::api::coin::Network,
+    pczt: &PcztPackage,
+    usk_bytes: &[u8],
+    pq_seed: Option<&[u8]>,
 ) -> Result<PcztPackage> {
     let span = span!(Level::INFO, "transaction");
 
@@ -1452,10 +2105,16 @@ pub async fn sign_transaction(
         price,
         category,
         is_issuance,
+        follow_up,
         ..
     } = pczt;
     let pczt = Pczt::parse(pczt)
         .map_err(|error| anyhow!("failed to parse PCZT for signing: {error:?}"))?;
+    let pq_signer = if pczt.transparent().pq_inputs().is_empty() {
+        None
+    } else {
+        Some(crate::pq::account_signer(connection, network, account, pq_seed).await?)
+    };
     let orchard_pk = get_orchard_pk(*pczt.global().consensus_branch_id())?;
 
     // Bounds-check every sapling spend and read its scope before `pczt` is consumed by the
@@ -1473,7 +2132,7 @@ pub async fn sign_transaction(
         sapling_scopes.push((*bundle_index, scope));
     }
 
-    let updater = Updater::new(pczt);
+    let updater = Updater::new(pczt)?;
     let updater = if sapling_scopes.is_empty() {
         updater
     } else {
@@ -1501,92 +2160,12 @@ pub async fn sign_transaction(
     info!("Updated");
 
     let mut signer = Signer::new(pczt.clone()).unwrap();
-    let tbundle = pczt.transparent();
-
-    let transparent_inputs_len = tbundle.inputs().len();
-    if n_spends[0] > transparent_inputs_len {
-        return Err(anyhow!(
-            "transparent spend count {} exceeds the bundle's {transparent_inputs_len} inputs",
-            n_spends[0]
-        ));
-    }
-    for index in 0..n_spends[0] {
-        info!("signing transparent {index}");
-        let inp = &tbundle.inputs()[index];
-        let scope = read_proprietary_u32(inp.proprietary(), "scope", "transparent", index)?;
-        if scope > 1 {
-            return Err(anyhow!(
-                "transparent input {index} has an unknown scope {scope}, expected 0 or 1"
-            ));
-        }
-        let dindex = read_proprietary_u32(inp.proprietary(), "dindex", "transparent", index)?;
-        if dindex >= (1 << 31) {
-            return Err(anyhow!(
-                "transparent input {index} has a hardened dindex {dindex}, cannot derive a non-hardened key"
-            ));
-        }
-        // Check if "uncompressed" flag exists in proprietary, default to false (compressed)
-        let uncompressed_flag = if let Some(val) = inp.proprietary().get("uncompressed") {
-            if !val.is_empty() {
-                val[0] != 0
-            } else {
-                info!(
-                    "Invalid uncompressed flag length: {}, defaulting to compressed",
-                    val.len()
-                );
-                false
-            }
-        } else {
-            info!("No 'uncompressed' proprietary field found, defaulting to compressed");
-            false
-        };
-        info!(
-            "Signing transparent input {}: scope={}, dindex={}, uncompressed={}",
-            index, scope, dindex, uncompressed_flag
-        );
-
-        // Get the signing key from the derivation path
-        let tsk = require_transparent_key(&key)?;
-        let sk = derive_transparent_sk(tsk, scope, dindex)?;
-        let sk: [u8; 32] = sk.try_into().map_err(|sk: Vec<u8>| {
-            anyhow!(
-                "transparent input {index} derived a {}-byte key, expected 32",
-                sk.len()
-            )
-        })?;
-        let sk = SecretKey::from_bytes(&sk).map_err(|_| Error::NoSigningKey)?;
-
-        // Derive pubkey from secret key to check
-        let derived_pubkey = secp256k1::PublicKey::from_secret_key(&sk);
-        let derived_compressed = derived_pubkey.serialize();
-        let derived_uncompressed = derived_pubkey.serialize_uncompressed();
-        let hash_compressed = zcash_transparent::util::hash160::hash(&derived_compressed);
-        let hash_uncompressed = zcash_transparent::util::hash160::hash(&derived_uncompressed);
-        info!(
-            "Derived pubkey (compressed): hash={}, len={}",
-            hex::encode(hash_compressed),
-            derived_compressed.len()
-        );
-        info!(
-            "Derived pubkey (uncompressed): hash={}, len={}",
-            hex::encode(hash_uncompressed),
-            65
-        );
-
-        // Get the sighash and sign manually
-        let sighash = signer.transparent_sighash(index).map_err(|e| {
-            anyhow!("failed to compute sighash for transparent input {index}: {e:?}")
-        })?;
-        let msg = secp256k1::Message::from_digest(sighash);
-        let sig = secp256k1::ecdsa::sign(msg, &sk);
-
-        // Append the signature - the pubkey will be retrieved from hash160_preimages
-        info!("Appending signature for input {}", index);
+    sign_transparent_inputs(&mut signer, &pczt, n_spends[0], &key)?;
+    if let Some(pq_signer) = &pq_signer {
+        // One atomic batch over every post-quantum input; it fails on a PCZT without any.
         signer
-            .append_transparent_signature(index, sig)
-            .map_err(|e| {
-                anyhow!("failed to append signature for transparent input {index}: {e:?}")
-            })?;
+            .sign_pq(pq_signer)
+            .map_err(|e| anyhow!("failed to sign the post-quantum inputs: {e:?}"))?;
     }
     for (index, (bundle_index, scope)) in sapling_scopes.iter().enumerate() {
         info!("signing sapling {index}");
@@ -1634,10 +2213,19 @@ pub async fn sign_transaction(
         .map_err(|error| anyhow!("failed to finalize PCZT spends: {error:?}"))?;
     info!("Spend Finalized");
 
+    let pczt = pczt
+        .serialize()
+        .map_err(|error| anyhow!("failed to serialize signed PCZT: {error:?}"))?;
+    let follow_up = match follow_up {
+        Some(follow_up) => Some(zip320::FollowUp {
+            child: Some(zip320::sign_child(network, &pczt, follow_up, &key).await?),
+            ..follow_up.clone()
+        }),
+        None => None,
+    };
+
     Ok(PcztPackage {
-        pczt: pczt
-            .serialize()
-            .map_err(|error| anyhow!("failed to serialize signed PCZT: {error:?}"))?,
+        pczt,
         n_spends: *n_spends,
         sapling_indices: sapling_indices.clone(),
         orchard_indices: orchard_indices.clone(),
@@ -1647,12 +2235,109 @@ pub async fn sign_transaction(
         price: *price,
         category: *category,
         is_issuance: *is_issuance,
+        follow_up,
     })
+}
+
+/// Signs the first `count` transparent inputs with the keys their `scope`/`dindex` fields name.
+pub(super) fn sign_transparent_inputs(
+    signer: &mut Signer,
+    pczt: &Pczt,
+    count: usize,
+    key: &SigningKey,
+) -> Result<()> {
+    let tbundle = pczt.transparent();
+    let transparent_inputs_len = tbundle.inputs().len();
+    if count > transparent_inputs_len {
+        return Err(anyhow!(
+            "transparent spend count {} exceeds the bundle's {transparent_inputs_len} inputs",
+            count
+        ));
+    }
+    for index in 0..count {
+        info!("signing transparent {index}");
+        let inp = &tbundle.inputs()[index];
+        let scope = read_proprietary_u32(inp.proprietary(), "scope", "transparent", index)?;
+        if scope > 2 {
+            return Err(anyhow!(
+                "transparent input {index} has an unknown scope {scope}, expected 0, 1 or 2"
+            ));
+        }
+        let dindex = read_proprietary_u32(inp.proprietary(), "dindex", "transparent", index)?;
+        if dindex >= (1 << 31) {
+            return Err(anyhow!(
+                "transparent input {index} has a hardened dindex {dindex}, cannot derive a non-hardened key"
+            ));
+        }
+        // Check if "uncompressed" flag exists in proprietary, default to false (compressed)
+        let uncompressed_flag = if let Some(val) = inp.proprietary().get("uncompressed") {
+            if !val.is_empty() {
+                val[0] != 0
+            } else {
+                info!(
+                    "Invalid uncompressed flag length: {}, defaulting to compressed",
+                    val.len()
+                );
+                false
+            }
+        } else {
+            info!("No 'uncompressed' proprietary field found, defaulting to compressed");
+            false
+        };
+        info!(
+            "Signing transparent input {}: scope={}, dindex={}, uncompressed={}",
+            index, scope, dindex, uncompressed_flag
+        );
+
+        // Get the signing key from the derivation path
+        let tsk = require_transparent_key(key)?;
+        let sk = derive_transparent_sk(tsk, scope, dindex)?;
+        let sk: [u8; 32] = sk.try_into().map_err(|sk: Vec<u8>| {
+            anyhow!(
+                "transparent input {index} derived a {}-byte key, expected 32",
+                sk.len()
+            )
+        })?;
+        let sk = SecretKey::from_bytes(&sk).map_err(|_| Error::NoSigningKey)?;
+
+        // Derive pubkey from secret key to check
+        let derived_pubkey = secp256k1::PublicKey::from_secret_key(&sk);
+        let derived_compressed = derived_pubkey.serialize();
+        let derived_uncompressed = derived_pubkey.serialize_uncompressed();
+        let hash_compressed = zcash_transparent::util::hash160::hash(&derived_compressed);
+        let hash_uncompressed = zcash_transparent::util::hash160::hash(&derived_uncompressed);
+        info!(
+            "Derived pubkey (compressed): hash={}, len={}",
+            hex::encode(hash_compressed),
+            derived_compressed.len()
+        );
+        info!(
+            "Derived pubkey (uncompressed): hash={}, len={}",
+            hex::encode(hash_uncompressed),
+            65
+        );
+
+        // Get the sighash and sign manually
+        let sighash = signer.transparent_sighash(index).map_err(|e| {
+            anyhow!("failed to compute sighash for transparent input {index}: {e:?}")
+        })?;
+        let msg = secp256k1::Message::from_digest(sighash);
+        let sig = secp256k1::ecdsa::sign(msg, &sk);
+
+        // Append the signature - the pubkey will be retrieved from hash160_preimages
+        info!("Appending signature for input {}", index);
+        signer
+            .append_transparent_signature(index, sig)
+            .map_err(|e| {
+                anyhow!("failed to append signature for transparent input {index}: {e:?}")
+            })?;
+    }
+    Ok(())
 }
 
 /// The Prover role: needs no spending key, only the PCZT and the circuit parameters.
 pub(super) async fn prove(pczt: Pczt, orchard_pk: &ProvingKey) -> Result<Pczt> {
-    let prover = Prover::new(pczt);
+    let prover = Prover::new(pczt)?;
     let prover = if prover.requires_sapling_proofs() {
         let sapling_prover = get_sapling_prover().await?;
         prover
@@ -1673,13 +2358,17 @@ pub(super) async fn prove(pczt: Pczt, orchard_pk: &ProvingKey) -> Result<Pczt> {
 }
 
 pub async fn extract_transaction(package: &PcztPackage) -> Result<Vec<u8>> {
+    zip320::ensure_one_step(package, "send the package with broadcast(package)")?;
+    extract_pczt(&package.pczt).await
+}
+
+pub(crate) async fn extract_pczt(pczt: &[u8]) -> Result<Vec<u8>> {
     let span = span!(Level::INFO, "transaction");
     span.in_scope(|| {
         info!("Extracting Tx");
     });
 
-    let pczt =
-        Pczt::parse(&package.pczt).map_err(|error| anyhow!("failed to parse PCZT: {error:?}"))?;
+    let pczt = Pczt::parse(pczt).map_err(|error| anyhow!("failed to parse PCZT: {error:?}"))?;
 
     let needs_sapling = !pczt.sapling().spends().is_empty() || !pczt.sapling().outputs().is_empty();
     let keys = if needs_sapling {
@@ -1729,18 +2418,39 @@ pub fn transaction_id(raw: &[u8]) -> Result<String> {
     Ok(hex::encode(display))
 }
 
+#[derive(Debug)]
+enum TransparentConversionError {
+    Invalid,
+}
+
+fn extract_legacy_transparent_from_ua(
+    ua: UnifiedAddress,
+) -> std::result::Result<TransparentAddress, TransparentConversionError> {
+    if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+        return Err(TransparentConversionError::Invalid);
+    }
+    if !ua.has_orchard() && !ua.has_sapling() {
+        return Err(TransparentConversionError::Invalid);
+    }
+    match ua.transparent() {
+        Some(TransparentReceiver::Legacy(addr)) => Ok(*addr),
+        Some(TransparentReceiver::PqP2sh(_)) | None => Err(TransparentConversionError::Invalid),
+    }
+}
+
 struct MyTransparentAddress(TransparentAddress);
 impl TryFromAddress for MyTransparentAddress {
-    type Error = ();
+    type Error = TransparentConversionError;
 
     fn try_from_unified(
         _net: NetworkType,
         data: zcash_address::unified::Address,
     ) -> std::result::Result<Self, ConversionError<Self::Error>> {
-        let ua = UnifiedAddress::try_from(data).unwrap();
-        ua.transparent()
-            .map(|v| MyTransparentAddress(*v))
-            .ok_or(ConversionError::User(()))
+        let ua = UnifiedAddress::try_from(data)
+            .map_err(|_| ConversionError::User(TransparentConversionError::Invalid))?;
+        extract_legacy_transparent_from_ua(ua)
+            .map(MyTransparentAddress)
+            .map_err(ConversionError::User)
     }
 
     fn try_from_transparent_p2pkh(
@@ -1769,21 +2479,51 @@ impl TryFromAddress for MyTransparentAddress {
     }
 }
 
-fn get_transparent_address(network: &Network, address: &str) -> Result<TransparentAddress> {
+pub(super) fn get_transparent_address(
+    network: &Network,
+    address: &str,
+) -> Result<TransparentAddress> {
+    use zcash_address::unified::Encoding as _;
+
+    let address = address.trim();
+    if let Ok((net, _rev, raw_ua)) = zcash_address::unified::Address::decode(address) {
+        if net != network.network_type() {
+            anyhow::bail!("Transparent address of another network: {address}");
+        }
+        let ua = UnifiedAddress::try_from(raw_ua)
+            .map_err(|_| anyhow!("Invalid transparent address: {address}"))?;
+        return match extract_legacy_transparent_from_ua(ua) {
+            Ok(taddr) => Ok(taddr),
+            Err(TransparentConversionError::Invalid) => {
+                anyhow::bail!("Invalid transparent address: {address}");
+            }
+        };
+    }
+
     let addr = ZcashAddress::try_from_encoded(address)?;
     if addr.can_receive_as(zcash_protocol::PoolType::Transparent) {
-        let taddr: MyTransparentAddress = addr.convert_if_network(network.network_type()).unwrap();
-        return Ok(taddr.0);
+        return match addr.convert_if_network::<MyTransparentAddress>(network.network_type()) {
+            Ok(taddr) => Ok(taddr.0),
+            Err(ConversionError::User(TransparentConversionError::Invalid)) => {
+                anyhow::bail!("Invalid transparent address: {address}");
+            }
+            Err(ConversionError::IncorrectNetwork { .. } | ConversionError::Unsupported(_)) => {
+                anyhow::bail!("Transparent address of another network: {address}");
+            }
+        };
     }
     anyhow::bail!("Invalid transparent address: {address}");
 }
 
 fn get_sapling_address(network: &Network, address: &str) -> Result<PaymentAddress> {
+    let address = address.trim();
     if let Ok(addr) = PaymentAddress::decode(network, address) {
         return Ok(addr);
     }
     if let Ok(addr) = UnifiedAddress::decode(network, address) {
-        let addr = addr.sapling().unwrap();
+        let addr = addr
+            .sapling()
+            .ok_or_else(|| anyhow!("Address has no sapling receiver: {address}"))?;
         Ok(*addr)
     } else {
         anyhow::bail!("Invalid sapling address: {address}");
@@ -1791,8 +2531,11 @@ fn get_sapling_address(network: &Network, address: &str) -> Result<PaymentAddres
 }
 
 fn get_orchard_address(network: &Network, address: &str) -> Result<Address> {
+    let address = address.trim();
     if let Ok(addr) = UnifiedAddress::decode(network, address) {
-        let addr = addr.orchard().unwrap();
+        let addr = addr
+            .orchard()
+            .ok_or_else(|| anyhow!("Address has no orchard receiver: {address}"))?;
         Ok(*addr)
     } else {
         anyhow::bail!("Invalid orchard address: {address}");
@@ -1813,8 +2556,14 @@ async fn fetch_unspent_notes(
     account: u32,
 ) -> Result<Vec<InputNote>> {
     sqlx::query(
-        "SELECT a.id_note, a.height, a.pool, a.value, a.id_asset, a.taddress,
-                COALESCE(ast.asset_base, X'0000000000000000000000000000000000000000000000000000000000000000') as asset_base
+        "SELECT a.id_note, a.height,
+                CASE WHEN EXISTS(SELECT 1 FROM transparent_address_accounts ta
+                    WHERE ta.id_taddress = a.taddress AND ta.scope = 3) THEN ?2 ELSE a.pool END,
+                a.value, a.id_asset, a.taddress,
+                COALESCE(ast.asset_base, X'0000000000000000000000000000000000000000000000000000000000000000') as asset_base,
+                EXISTS(SELECT 1 FROM transparent_address_accounts ta
+                    WHERE ta.id_taddress = a.taddress AND ta.scope = 2) AS ephemeral,
+                a.coinbase
         FROM notes a
         LEFT JOIN spends b ON a.id_note = b.id_note
         LEFT JOIN assets ast ON a.id_asset = ast.id_asset
@@ -1823,9 +2572,11 @@ async fn fetch_unspent_notes(
             AND p.nullifier = a.nullifier
         WHERE b.id_note IS NULL AND a.account = ?1
         AND locked = 0
-        AND p.nullifier IS NULL",
+        AND p.nullifier IS NULL
+        AND a.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)",
     )
     .bind(account)
+    .bind(PQ_SOURCE)
     .map(|row: SqliteRow| {
         let id_note: u32 = row.get(0);
         let height: u32 = row.get(1);
@@ -1834,6 +2585,8 @@ async fn fetch_unspent_notes(
         let id_asset: Option<i64> = row.get(4);
         let taddress: Option<i64> = row.get(5);
         let asset_base: Vec<u8> = row.get(6);
+        let ephemeral: bool = row.get(7);
+        let coinbase: bool = row.get(8);
         InputNote {
             id: id_note,
             height,
@@ -1843,6 +2596,8 @@ async fn fetch_unspent_notes(
             id_asset: id_asset.map(|v| v as u32),
             asset_base,
             taddress: taddress.map(|v| v as u32),
+            ephemeral,
+            coinbase,
         }
     })
     .fetch_all(connection)
@@ -1856,10 +2611,10 @@ pub async fn fetch_unspent_notes_by_pool(
 ) -> Result<Vec<Vec<InputNote>>> {
     let unspent_notes = fetch_unspent_notes(connection, account).await?;
 
-    let mut result: Vec<Vec<InputNote>> = vec![vec![]; NUM_POOLS as usize];
+    let mut result: Vec<Vec<InputNote>> = vec![vec![]; solve::N_POOLS];
     for note in unspent_notes {
         let pool = note.pool as usize;
-        anyhow::ensure!(pool < NUM_POOLS, "unexpected pool {pool}");
+        anyhow::ensure!(pool < solve::N_POOLS, "unexpected pool {pool}");
         result[pool].push(note);
     }
     Ok(result)
@@ -1899,8 +2654,17 @@ enum OrchardProvingKeyKind {
 fn orchard_proving_key_kind(branch_id: BranchId) -> OrchardProvingKeyKind {
     match branch_id {
         BranchId::Zsa => OrchardProvingKeyKind::Zsa,
-        BranchId::Nu6_3 | BranchId::Nu7 => OrchardProvingKeyKind::Ironwood,
-        _ => OrchardProvingKeyKind::Vanilla,
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => OrchardProvingKeyKind::Ironwood,
+        BranchId::Sprout
+        | BranchId::Overwinter
+        | BranchId::Sapling
+        | BranchId::Blossom
+        | BranchId::Heartwood
+        | BranchId::Canopy
+        | BranchId::Nu5
+        | BranchId::Nu6
+        | BranchId::Nu6_1
+        | BranchId::Nu6_2 => OrchardProvingKeyKind::Vanilla,
     }
 }
 
@@ -1959,8 +2723,34 @@ async fn load_transparent_change_label(
 /// Labels a planned transparent bundle's outputs for an external signer: each recipient
 /// output gets the user-facing address it pays, and the change output (if any) gets its
 /// own BIP-32 derivation so the signer can recognise it as change rather than a payment.
+/// What the signer derives each transparent input's key from: (pubkey, scope, dindex, address,
+/// uncompressed), in bundle order.
+pub(super) fn label_transparent_inputs(
+    u: &mut zcash_transparent::pczt::Updater<'_, Zatoshis>,
+    inputs: Vec<(PublicKey, u32, u32, String, bool)>,
+) -> std::result::Result<(), zcash_transparent::pczt::UpdaterError> {
+    for (i, (pubkey, scope, dindex, address, uncompressed)) in inputs.into_iter().enumerate() {
+        u.update_input_with(i, |mut u| {
+            let path = Bip32Derivation::parse([0u8; 32], vec![scope, dindex]).unwrap();
+            u.set_bip32_derivation(pubkey.serialize(), path);
+            u.set_proprietary("scope".to_string(), scope.to_le_bytes().to_vec());
+            u.set_proprietary("dindex".to_string(), dindex.to_le_bytes().to_vec());
+            u.set_proprietary("address".to_string(), address.into_bytes());
+            u.set_proprietary("uncompressed".to_string(), vec![uncompressed as u8]);
+            let pk_bytes = if uncompressed {
+                pubkey.serialize_uncompressed().to_vec()
+            } else {
+                pubkey.serialize().to_vec()
+            };
+            u.set_hash160_preimage(pk_bytes);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn label_transparent_outputs(
-    mut u: zcash_transparent::pczt::Updater<'_>,
+    mut u: zcash_transparent::pczt::Updater<'_, Zatoshis>,
     recipient_addresses: Vec<String>,
     change: Option<TransparentChangeLabel>,
 ) -> std::result::Result<(), zcash_transparent::pczt::UpdaterError> {
@@ -2077,12 +2867,13 @@ pub fn transparent_signing_request(
     network: &Network,
     package: &PcztPackage,
 ) -> Result<TransparentSigningRequest> {
+    zip320::ensure_one_step(package, "plan it with hardwareSigning to sign on a device")?;
     let pczt =
         Pczt::parse(&package.pczt).map_err(|error| anyhow!("failed to parse PCZT: {error:?}"))?;
     let global = pczt.global();
     let tbundle = pczt.transparent();
 
-    let lock_time = determine_lock_time(global, tbundle.inputs())
+    let lock_time = determine_lock_time(global, tbundle.inputs(), tbundle.pq_inputs())
         .ok_or_else(|| anyhow!("transparent inputs do not agree on a lock time"))?;
 
     let inputs = tbundle
@@ -2225,11 +3016,16 @@ pub(super) fn append_transparent_signature(
 }
 
 /// Finalizes the spends of a fully signed PCZT; the result is ready for [`extract_transaction`].
+/// A two-step package can be broadcast only with its child signed too.
 pub(super) fn finalize_signed(package: &PcztPackage, signer: Signer) -> Result<PcztPackage> {
     let pczt = SpendFinalizer::new(signer.finish())
         .finalize_spends()
         .map_err(|error| anyhow!("failed to finalize PCZT spends: {error:?}"))?;
-    repackage(package, pczt, true)
+    let child_signed = package
+        .follow_up
+        .as_ref()
+        .is_none_or(|follow_up| follow_up.child.is_some());
+    repackage(package, pczt, child_signed)
 }
 
 /// `package` with its PCZT replaced; every other field is carried over.
@@ -2251,7 +3047,13 @@ pub(super) fn repackage(
         price: package.price,
         category: package.category,
         is_issuance: package.is_issuance,
+        follow_up: package.follow_up.clone(),
     })
+}
+
+/// Returns `true` when ZIP 219 has closed Sapling pool deposits at `target_height` (NU8+).
+pub fn is_sapling_closed(network: &Network, target_height: u32) -> bool {
+    network.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from_u32(target_height))
 }
 
 pub(crate) fn get_orchard_pk(consensus_branch_id: u32) -> Result<&'static ProvingKey> {
@@ -2267,7 +3069,7 @@ pub(crate) fn get_orchard_pk(consensus_branch_id: u32) -> Result<&'static Provin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         account_can_sign, apply_transparent_signatures, determine_lock_time, extract_transaction,
         require_orchard_key, require_sapling_key, require_transparent_key, sign_transaction,
@@ -2278,9 +3080,10 @@ mod tests {
         orchard_note_version_at, orchard_proving_key_kind, wants_hardware_v5, BranchId,
         BuilderError, Creator, OrchardProvingKeyKind, Signer, TransparentChangeLabel,
     };
+    use super::{source_pools_for, without_pq_dust, MaxSendable, Recipient, ALL_POOLS, PQ_SOURCE};
     use super::{
-        AssetBase, BlockHeight, BuildConfig, Builder, BundlePadding, IoFinalizer, OutPoint,
-        SpendInfo, TransparentAddress, TransparentInputInfo, TxOut, TxVersion, Updater, Zatoshis,
+        BlockHeight, BuildConfig, Builder, BundlePadding, IoFinalizer, SpendInfo,
+        TransparentAddress, TransparentInputInfo, TxOut, TxVersion, Updater, Zatoshis,
     };
     use crate::account::tests::{restore, test_usk, watch_only_keys, TEST_PHRASE};
     use crate::account::{derive_spending_key, derive_transparent_sk};
@@ -2289,6 +3092,7 @@ mod tests {
     use crate::keys::SaplingFullViewingKey as _;
     use crate::pay::external::tests::{planned_package, speculos_keys, Fixture};
     use crate::pay::signing_key::{self, SigningKey};
+    use crate::pay::zip320::FollowUp;
     use crate::pay::TxPlan;
     use bip32::{ExtendedPrivateKey, Prefix};
     use incrementalmerkletree::{Hashable, Level, Position};
@@ -2304,11 +3108,14 @@ mod tests {
     use std::str::FromStr as _;
     use zcash_keys::encoding::encode_extended_spending_key;
     use zcash_keys::encoding::AddressCodec as _;
-    use zcash_keys::keys::{sapling::ExtendedSpendingKey, Era, UnifiedSpendingKey};
+    use zcash_keys::keys::{
+        sapling::ExtendedSpendingKey, transparent::AccountPrivKey, Era, UnifiedSpendingKey,
+    };
     use zcash_primitives::transaction::fees::zip317::FeeRule;
     use zcash_protocol::consensus::Parameters as _;
     use zcash_protocol::memo::MemoBytes;
-    use zcash_transparent::{keys::AccountPrivKey, pczt::Bip32Derivation};
+    use zcash_transparent::bundle::OutPoint;
+    use zcash_transparent::pczt::Bip32Derivation;
 
     /// A second seed, built from entropy rather than a literal so it cannot rot.
     fn other_phrase() -> String {
@@ -2341,7 +3148,7 @@ mod tests {
         let usk = usk_of(phrase, aindex);
         let esk = encode_extended_spending_key(
             zcash_keys::constants::hrp_sapling_extended_spending_key(Network::Main.network_type()),
-            usk.sapling(),
+            usk.sapling().expect("sapling"),
         );
         signing_key::encode_sapling(&esk, &Network::Main).expect("encode")
     }
@@ -2366,7 +3173,7 @@ mod tests {
     /// account when it is `restore`d from a raw `tprv`: `new_account` stores this exact
     /// `AccountPrivKey`'s pubkey as `transparent_accounts.xvk`, matching `watch_only_keys`'s
     /// own "tprv" fixture in `account.rs`.
-    fn transparent_only_tprv() -> String {
+    pub(crate) fn transparent_only_tprv() -> String {
         let seed = bip39::Mnemonic::from_str(TEST_PHRASE)
             .expect("phrase")
             .to_seed("");
@@ -2432,12 +3239,12 @@ mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
 
         let pczt = Updater::new(pczt)
+            .expect("updater")
             .update_transparent_with(|mut u| {
                 u.update_input_with(0, |mut u| {
                     let path = Bip32Derivation::parse([0u8; 32], vec![scope, dindex])
@@ -2461,7 +3268,7 @@ mod tests {
             .expect("update transparent")
             .finish();
 
-        let (pczt, _sighash) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
         pczt.serialize().expect("serialize")
@@ -2542,12 +3349,12 @@ mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
 
         let pczt = Updater::new(pczt)
+            .expect("updater")
             .update_transparent_with(|mut u| {
                 u.update_input_with(0, |mut u| {
                     let path = Bip32Derivation::parse([0u8; 32], vec![scope, dindex])
@@ -2572,7 +3379,7 @@ mod tests {
             .expect("update transparent")
             .finish();
 
-        let (pczt, _sighash) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
         pczt.serialize().expect("serialize")
@@ -2624,6 +3431,7 @@ mod tests {
             .expect("change secret key");
         let change_pubkey = PublicKey::from_secret_key(&change_sk);
         Verifier::new(pczt)
+            .expect("verifier")
             .with_transparent(|bundle| {
                 let derivations = bundle.outputs()[1].bip32_derivation();
                 assert_eq!(
@@ -2703,12 +3511,12 @@ mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
 
         let pczt = Updater::new(pczt)
+            .expect("updater")
             .update_sapling_with(|mut u| {
                 u.update_spend_with(0, |mut u| {
                     if let Some(bytes) = scope_field.clone() {
@@ -2721,7 +3529,7 @@ mod tests {
             .expect("update sapling")
             .finish();
 
-        let (pczt, _sighash) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
         pczt.serialize().expect("serialize")
@@ -2739,6 +3547,7 @@ mod tests {
             price: None,
             category: None,
             is_issuance: false,
+            follow_up: None,
         }
     }
 
@@ -2897,7 +3706,7 @@ mod tests {
         let account = restore(&mut connection, TEST_PHRASE, 0, None)
             .await
             .expect("restore");
-        assert!(account_can_sign(&mut connection, account)
+        assert!(account_can_sign(&mut connection, account, false)
             .await
             .expect("can sign"));
 
@@ -2912,7 +3721,7 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", key.label));
 
             assert!(
-                account_can_sign(&mut connection, account)
+                account_can_sign(&mut connection, account, false)
                     .await
                     .expect("can sign"),
                 "{}",
@@ -2931,7 +3740,33 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{}: {error}", key.label));
 
             assert!(
-                !account_can_sign(&mut connection, account)
+                !account_can_sign(&mut connection, account, false)
+                    .await
+                    .expect("can sign"),
+                "{}",
+                key.label
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn account_can_sign_post_quantum_inputs_only_for_an_account_with_a_seed() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        assert!(account_can_sign(&mut connection, account, true)
+            .await
+            .expect("can sign"));
+
+        for key in watch_only_keys() {
+            let mut connection = memory_db().await;
+            let account = restore(&mut connection, &key.key, 0, None)
+                .await
+                .unwrap_or_else(|error| panic!("{}: {error}", key.label));
+
+            assert!(
+                !account_can_sign(&mut connection, account, true)
                     .await
                     .expect("can sign"),
                 "{}",
@@ -3022,6 +3857,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_transaction_ephemeral_scope_input_signs_with_the_ephemeral_key() {
+        let mut connection = memory_db().await;
+        let tprv = transparent_only_tprv();
+        let account = restore(&mut connection, &tprv, 0, None)
+            .await
+            .expect("restore");
+        let usk_bytes = signing_key::encode_transparent(&tprv).expect("encode");
+        let tsk = AccountPrivKey::from_extended_privkey(
+            ExtendedPrivateKey::<SecretKey>::from_str(&tprv).expect("parse"),
+        );
+
+        let mut package = empty_package();
+        package.pczt = transparent_pczt_bytes(&tsk, 2, 3);
+        package.n_spends = [1, 0, 0, 0];
+
+        let signed = sign_transaction(
+            &mut connection,
+            account,
+            &Network::Main,
+            &package,
+            &usk_bytes,
+        )
+        .await;
+
+        if let Err(error) = signed {
+            panic!("an ephemeral input must be signed with its own key: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn sign_transaction_rejects_a_transparent_input_missing_its_scope_field() {
         let mut connection = memory_db().await;
         let tprv = transparent_only_tprv();
@@ -3054,7 +3919,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_transaction_rejects_a_transparent_scope_outside_external_and_internal() {
+    async fn sign_transaction_rejects_a_transparent_scope_outside_the_known_scopes() {
         let mut connection = memory_db().await;
         let tprv = transparent_only_tprv();
         let account = restore(&mut connection, &tprv, 0, None)
@@ -3068,7 +3933,7 @@ mod tests {
         let mut package = empty_package();
         // The key is derived at scope 0; only the PCZT's advertised scope is out of range,
         // which is exactly what an attacker-supplied PCZT can do.
-        package.pczt = transparent_pczt_bytes_custom(&tsk, 0, 0, le_bytes(2), le_bytes(0), true);
+        package.pczt = transparent_pczt_bytes_custom(&tsk, 0, 0, le_bytes(3), le_bytes(0), true);
         package.n_spends = [1, 0, 0, 0];
 
         let signed = sign_transaction(
@@ -3238,11 +4103,11 @@ mod tests {
         let usk = usk_of(TEST_PHRASE, 0);
 
         let mut transparent = empty_package();
-        transparent.pczt = transparent_pczt_bytes(usk.transparent(), 0, 0);
+        transparent.pczt = transparent_pczt_bytes(usk.transparent().expect("transparent"), 0, 0);
         transparent.n_spends = [1, 0, 0, 0];
 
         let mut sapling = empty_package();
-        sapling.pczt = sapling_pczt_bytes_custom(usk.sapling(), 0, le_bytes(0));
+        sapling.pczt = sapling_pczt_bytes_custom(usk.sapling().expect("sapling"), 0, le_bytes(0));
         sapling.sapling_indices = vec![0];
 
         for (pool, package) in [("transparent", transparent), ("sapling", sapling)] {
@@ -3580,6 +4445,8 @@ mod tests {
                 id_asset: None,
                 asset_base: vec![],
                 taddress: None,
+                ephemeral: false,
+                coinbase: false,
             };
             let mut pools = vec![vec![note(999), note(1_000), note(4_999), note(5_000)]];
             super::drop_zec_dust(&mut pools, cost);
@@ -3588,6 +4455,89 @@ mod tests {
 
         assert_eq!(kept(LEGACY_COST_PER_ACTION), [5_000]);
         assert_eq!(kept(REDUCED_COST_PER_ACTION), [1_000, 4_999, 5_000]);
+    }
+
+    fn coinbase_note(pool: u8, coinbase: bool) -> crate::pay::InputNote {
+        crate::pay::InputNote {
+            id: u32::from(coinbase),
+            height: 0,
+            amount: 100_000,
+            remaining: 100_000,
+            pool,
+            id_asset: None,
+            asset_base: vec![],
+            taddress: None,
+            ephemeral: false,
+            coinbase,
+        }
+    }
+
+    fn coinbase_kept(recipient_pool: u8, change_pools: u8) -> (Vec<u32>, u8) {
+        let mut pools = vec![vec![coinbase_note(0, true), coinbase_note(0, false)]];
+        let change_pools =
+            super::keep_coinbase_for_shielded_only(&mut pools, &[recipient_pool], change_pools);
+        (pools[0].iter().map(|n| n.id).collect(), change_pools)
+    }
+
+    #[test]
+    fn keep_coinbase_for_shielded_only_transparent_or_pq_output_drops_it() {
+        assert_eq!(coinbase_kept(0, ALL_POOLS), (vec![0], ALL_POOLS));
+        assert_eq!(coinbase_kept(PQ_SOURCE, ALL_POOLS), (vec![0], ALL_POOLS));
+        assert_eq!(coinbase_kept(2, 1), (vec![0], 1));
+    }
+
+    #[test]
+    fn keep_coinbase_for_shielded_only_shielded_payment_keeps_it_and_shields_the_change() {
+        assert_eq!(coinbase_kept(2, ALL_POOLS), (vec![1, 0], ALL_POOLS & !1));
+    }
+
+    #[test]
+    fn source_pools_for_tex_recipient_strips_only_the_pq_bit() {
+        let with_pq = ALL_POOLS | 1 << PQ_SOURCE;
+        let to = |address: &str| Recipient {
+            address: address.to_string(),
+            ..Recipient::default()
+        };
+        let tex = to("tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte");
+        let plain = to("t1VmmGiyjVNeCjxDZzg7vZmd99WyzVby9yC");
+
+        assert_eq!(
+            source_pools_for(&Network::Main, &[plain.clone()], with_pq),
+            with_pq
+        );
+        assert_eq!(
+            source_pools_for(&Network::Main, &[plain, tex], with_pq),
+            ALL_POOLS
+        );
+    }
+
+    #[test]
+    fn pq_only_address_with_a_scheme_the_builder_cannot_pay_is_refused_before_planning() {
+        let network = Network::Main;
+        let receiver = zcash_address::unified::PqP2shReceiver::from_parts(
+            zcash_address::unified::PqScheme::from_u8(0xFF),
+            [0x5A; 32],
+        );
+        let address =
+            zcash_keys::address::UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
+                .encode(&network);
+
+        assert_eq!(crate::api::account::address_kind(0, &address), None);
+        assert!(crate::pay::pool::PoolMask::from_address(&address).is_err());
+        assert!(super::decompose_address(&address, &network, true).is_err());
+    }
+
+    #[test]
+    fn without_pq_dust_max_below_the_threshold_to_a_pq_recipient_is_zero() {
+        let max = |amount| MaxSendable {
+            amount,
+            fee: 12_000,
+            limited_by_size: true,
+        };
+
+        assert_eq!(without_pq_dust(max(56), PQ_SOURCE).amount, 0);
+        assert_eq!(without_pq_dust(max(57), PQ_SOURCE), max(57));
+        assert_eq!(without_pq_dust(max(56), 2), max(56));
     }
 
     #[test]
@@ -3644,13 +4594,12 @@ mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         Creator::build_from_parts(r.pczt_parts).expect("creator")
     }
 
-    fn transparent_coin(value: u64) -> (TransparentInputInfo, TransparentAddress) {
+    fn transparent_coin(value: u64) -> (TransparentInputInfo<Zatoshis>, TransparentAddress) {
         let sk = SecretKey::from_secret_bytes([7u8; 32]).expect("secret key");
         let pubkey = PublicKey::from_secret_key(&sk);
         let pkh: [u8; 20] = Ripemd160::digest(Sha256::digest(pubkey.serialize())).into();
@@ -3683,7 +4632,6 @@ mod tests {
                 None,
                 recipient,
                 Zatoshis::const_from_u64(60_000),
-                AssetBase::zatoshi(),
                 MemoBytes::empty(),
             )
             .expect("output");
@@ -3691,7 +4639,6 @@ mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(r.pczt_parts).expect("creator");
@@ -3706,6 +4653,7 @@ mod tests {
             price: None,
             category: None,
             is_issuance: false,
+            follow_up: None,
         };
         (package, network)
     }
@@ -3742,7 +4690,7 @@ mod tests {
         let pczt = Pczt::parse(&nu7_orchard_spend_package().pczt).expect("parse");
 
         let result = attach_asset_names(
-            Updater::new(pczt),
+            Updater::new(pczt).expect("updater"),
             &Network::Main,
             MAINNET_NU7_HEIGHT,
             &HashMap::new(),
@@ -3756,7 +4704,12 @@ mod tests {
         let (package, network) = coin_three_orchard_output_package();
         let pczt = Pczt::parse(&package.pczt).expect("parse");
 
-        let result = attach_asset_names(Updater::new(pczt), &network, 1, &HashMap::new());
+        let result = attach_asset_names(
+            Updater::new(pczt).expect("updater"),
+            &network,
+            1,
+            &HashMap::new(),
+        );
 
         assert!(result.is_ok());
     }
@@ -3822,7 +4775,8 @@ mod tests {
         let parsed = Pczt::parse(&bytes).expect("parse pczt");
         let global = parsed.global();
         let tbundle = parsed.transparent();
-        let expected_lock_time = determine_lock_time(global, tbundle.inputs()).expect("lock time");
+        let expected_lock_time =
+            determine_lock_time(global, tbundle.inputs(), tbundle.pq_inputs()).expect("lock time");
 
         let mut package = empty_package();
         package.pczt = bytes;
@@ -3894,8 +4848,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn apply_transparent_signatures_accepts_a_valid_signature_and_can_broadcast() {
+    /// A one-input transparent package and a valid DER signature of its input.
+    fn device_signable_package() -> (PcztPackage, Vec<u8>) {
         let tprv = transparent_only_tprv();
         let tsk = AccountPrivKey::from_extended_privkey(
             ExtendedPrivateKey::<SecretKey>::from_str(&tprv).expect("parse"),
@@ -3913,16 +4867,40 @@ mod tests {
         let mut package = empty_package();
         package.pczt = bytes;
         package.n_spends = [1, 0, 0, 0];
+        (package, signature.serialize_der()[..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn apply_transparent_signatures_accepts_a_valid_signature_and_can_broadcast() {
+        let (package, signature) = device_signable_package();
         assert!(!package.can_broadcast);
 
         let signed =
-            apply_transparent_signatures(&package, &[0], &[signature.serialize_der()[..].to_vec()])
-                .expect("apply signatures");
+            apply_transparent_signatures(&package, &[0], &[signature]).expect("apply signatures");
 
         assert!(signed.can_broadcast);
         extract_transaction(&signed)
             .await
             .expect("signed transaction must extract");
+    }
+
+    #[test]
+    fn apply_transparent_signatures_two_steps_without_a_signed_child_cannot_broadcast() {
+        let (mut package, signature) = device_signable_package();
+        package.follow_up = Some(FollowUp {
+            ephemeral_index: 0,
+            ephemeral_address: String::new(),
+            tex: String::new(),
+            amount: 1,
+            fee: 1,
+            target_height: 1,
+            child: None,
+        });
+
+        let signed =
+            apply_transparent_signatures(&package, &[0], &[signature]).expect("apply signatures");
+
+        assert!(!signed.can_broadcast);
     }
 
     #[test]
@@ -4048,5 +5026,46 @@ mod tests {
         )
         .unwrap());
         assert!(!is_tex(&Network::Test, "tm9ofD7kHR7AF8MsJomEzLqGcrLCBkD9gDj").unwrap());
+        assert!(is_tex(
+            &Network::Main,
+            "textest1qyqszqgpqyqszqgpqyqszqgpqyqszqgpfcjgfy"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn get_transparent_address_of_another_network_is_an_error() {
+        assert!(
+            get_transparent_address(&Network::Main, "tm9ofD7kHR7AF8MsJomEzLqGcrLCBkD9gDj").is_err()
+        );
+        assert!(get_transparent_address(
+            &Network::Main,
+            "textest1qyqszqgpqyqszqgpqyqszqgpqyqszqgpfcjgfy"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn orchard_proving_key_kind_maps_nu8_to_ironwood() {
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu8),
+            OrchardProvingKeyKind::Ironwood
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu7),
+            OrchardProvingKeyKind::Ironwood
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu6_3),
+            OrchardProvingKeyKind::Ironwood
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Nu6_2),
+            OrchardProvingKeyKind::Vanilla
+        );
+        assert_eq!(
+            orchard_proving_key_kind(BranchId::Zsa),
+            OrchardProvingKeyKind::Zsa
+        );
     }
 }

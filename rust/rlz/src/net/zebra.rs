@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Context, Result};
 use futures::{Stream, StreamExt};
 use httparse::Status;
+use prost::Message as _;
 use reqwest::Url;
 use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
 use serde::Deserialize;
@@ -22,7 +23,6 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use webpki_roots::TLS_SERVER_ROOTS;
-use zcash_primitives::transaction::OrchardBundle;
 use zcash_primitives::{block::BlockHeader, transaction::Transaction};
 
 use byteorder::{ReadBytesExt, LE};
@@ -35,7 +35,7 @@ const COMPACT_NOTE_SIZE: usize = 52;
 use crate::{
     api::coin::Network,
     lwd::*,
-    net::{forward_stream, BroadcastOutcome, LwdServer},
+    net::{forward_stream, BroadcastOutcome, LwdServer, TRANSPORT_2_UNSUPPORTED},
     Client, IntoAnyhow,
 };
 
@@ -54,6 +54,9 @@ pub struct ZebraClient {
 
 impl ZebraClient {
     pub fn new(network: &Network, url: &str, transport: u8, proxy: &str) -> Result<Self> {
+        if transport == 2 {
+            anyhow::bail!(TRANSPORT_2_UNSUPPORTED);
+        }
         // Direct/proxy Zebra JSON-RPC uses reqwest; the proxy applies only
         // when the Proxy transport (3) is selected.
         // reqwest natively supports socks5/socks5h/http/https proxy URLs.
@@ -124,23 +127,16 @@ impl ZebraClient {
     {
         let method = req["method"].as_str().unwrap_or("?").to_string();
         let rep = match self.transport {
-            // Tor and Nym hand a raw stream to post_stream; Direct and
-            // Proxy keep the reqwest path.
+            // Tor hands a raw stream to post_stream; Direct and Proxy keep
+            // the reqwest path.
             1 => {
-                let tor_client = crate::api::coin::get_tor_client().await.lock().await;
+                let tor_client = crate::api::coin::get_tor_client().await?;
                 let stream = tor_client.connect((self.host.clone(), self.port)).await?;
-                drop(tor_client);
-                self.post_stream(Box::pin(stream), req).await?
-            }
-            #[cfg(feature = "nym")]
-            2 => {
-                let stream = crate::net::nym::nym_connect(&self.host, self.port).await?;
                 self.post_stream(Box::pin(stream), req).await?
             }
             // Never remove: without this arm transport 2 falls into `_` and goes
             // out over plain reqwest.
-            #[cfg(not(feature = "nym"))]
-            2 => anyhow::bail!("nym feature disabled: transport 2 is unavailable"),
+            2 => anyhow::bail!(TRANSPORT_2_UNSUPPORTED),
             _ => {
                 // The URL may carry credentials; keep it out of every error.
                 let response = self
@@ -235,11 +231,7 @@ impl LwdServer for ZebraClient {
         let tx_hex = hex::encode(tx);
         let rep = jsonrpc!(self, "sendrawtransaction", [tx_hex], String)?;
         // A rejection surfaces as a JSON-RPC error, so reaching here means the node accepted it.
-        Ok(BroadcastOutcome {
-            error_code: 0,
-            message: rep,
-            inputs_released: false,
-        })
+        Ok(BroadcastOutcome::verdict(0, rep))
     }
 
     async fn transaction(&mut self, network: &Network, txid: &[u8]) -> Result<(u32, Transaction)> {
@@ -255,7 +247,8 @@ impl LwdServer for ZebraClient {
             .as_u64()
             .ok_or_else(|| anyhow::anyhow!("Invalid response from node: No height field"))?;
         let branch_id = BranchId::for_height(network, BlockHeight::from_u32(height as u32));
-        let tx = Transaction::read(&mut hex::decode(data)?.as_slice(), branch_id)?;
+        let raw = hex::decode(data)?;
+        let tx = crate::net::read_transaction(raw.as_slice(), branch_id)?;
         Ok((height as u32, tx))
     }
 
@@ -384,7 +377,7 @@ pub fn parse_block(
     let tx_count = read_compact_u32(&mut block_bytes)?;
     let mut vtx = vec![];
     for ivtx in 0..tx_count {
-        let tx = Transaction::read(&mut block_bytes, branch_id)?;
+        let tx = crate::net::read_transaction(&mut block_bytes, branch_id)?;
         let txid = tx.txid().as_ref().to_vec();
         let tx_data = tx.into_data();
         // Skip fully transparent transactions
@@ -411,12 +404,18 @@ pub fn parse_block(
             }
         }
         macro_rules! push_actions {
-            ($bundle:expr, $actions:expr) => {{
+            ($bundle:expr, $actions:expr, $zsa_ciphers:expr) => {{
                 let bundle = $bundle;
-                for action in bundle.actions().iter() {
-                    let ciphertext = action.encrypted_note().enc_ciphertext.as_ref()
-                        [..COMPACT_NOTE_SIZE]
-                        .to_vec();
+                let zsa_ciphers: Option<&[Vec<u8>]> = $zsa_ciphers;
+                for (i, action) in bundle.actions().iter().enumerate() {
+                    let ciphertext = zsa_ciphers
+                        .and_then(|ciphers| ciphers.get(i))
+                        .filter(|raw| raw.len() >= 84)
+                        .map(|raw| raw[..84].to_vec())
+                        .unwrap_or_else(|| {
+                            action.encrypted_note().enc_ciphertext.as_ref()[..COMPACT_NOTE_SIZE]
+                                .to_vec()
+                        });
                     $actions.push(CompactOrchardAction {
                         nullifier: action.nullifier().to_bytes().to_vec(),
                         cmx: action.cmx().to_bytes().to_vec(),
@@ -426,18 +425,14 @@ pub fn parse_block(
                 }
             }};
         }
+        let zsa_ciphers = tx_data.zsa_action_enc_ciphertexts();
         let mut actions = vec![];
-        if let Some(orchard_bundle) = tx_data.orchard_bundle() {
-            match orchard_bundle {
-                OrchardBundle::OrchardVanilla(b) => push_actions!(b, actions),
-                OrchardBundle::OrchardZSA(_b) => {
-                    // TODO: ZSA compact action extraction
-                }
-            }
+        if let Some(b) = tx_data.orchard_bundle() {
+            push_actions!(b, actions, Some(zsa_ciphers));
         }
         let mut ironwood_actions = vec![];
         if let Some(ironwood_bundle) = tx_data.ironwood_bundle() {
-            push_actions!(ironwood_bundle, ironwood_actions);
+            push_actions!(ironwood_bundle, ironwood_actions, None);
         }
 
         // Extract ZSA issuance data from the issue bundle.
@@ -456,13 +451,14 @@ pub fn parse_block(
                         rseed: note.rseed().as_bytes().to_vec(),
                     })
                     .collect();
-                issuances.push(CompactIssuance {
+                let issuance = CompactIssuance {
                     asset_desc_hash: action.asset_desc_hash().to_vec(),
                     finalize: action.is_finalized(),
                     ik: ik.clone(),
                     issued_amount,
                     notes,
-                });
+                };
+                issuances.push(issuance.encode_to_vec());
             }
         }
 
@@ -509,7 +505,7 @@ pub fn read_compact_u32<R: Read>(mut reader: R) -> Result<u32> {
     anyhow::bail!("Invalid compact u32 type: {tpe}");
 }
 
-#[cfg(all(test, not(feature = "nym")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::coin::Network;
@@ -523,13 +519,27 @@ mod tests {
         // library init installs it.
         let _ = rustls::crypto::ring::default_provider().install_default();
 
-        let client = ZebraClient::new(&Network::Main, "https://203.0.113.1:8232", 2, "")
+        let mut client = ZebraClient::new(&Network::Main, "https://203.0.113.1:8232", 0, "")
             .expect("constructing the client must not need the network");
+        // `new` rejects 2, so only a field write reaches the inner arm.
+        client.transport = 2;
         let err = client
             .jsonrpc_impl::<serde_json::Value>(serde_json::json!({}))
             .await
             .unwrap_err()
             .to_string();
+        assert!(err.contains("nym"), "{err}");
+        assert!(err.contains("transport 2"), "{err}");
+    }
+
+    #[test]
+    fn new_rejects_transport_2() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let Err(err) = ZebraClient::new(&Network::Main, "https://203.0.113.1:8232", 2, "") else {
+            panic!("constructor returned Ok for transport 2");
+        };
+        let err = err.to_string();
         assert!(err.contains("nym"), "{err}");
         assert!(err.contains("transport 2"), "{err}");
     }
@@ -710,11 +720,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            BroadcastOutcome {
-                error_code: 0,
-                message: TxId::from_bytes(local).to_string(),
-                inputs_released: false,
-            }
+            BroadcastOutcome::verdict(0, TxId::from_bytes(local).to_string())
         );
     }
 
@@ -801,5 +807,67 @@ mod tests {
         forward_stream(source, sender).await;
 
         assert_eq!(1, calls.load(Ordering::Relaxed));
+    }
+
+    fn raw_block(txs: &[&[u8]]) -> Vec<u8> {
+        let mut block = vec![0u8; 141]; // minimal BlockHeader with empty solution
+        assert!(txs.len() < 0xFD);
+        block.push(txs.len() as u8);
+        for tx in txs {
+            block.extend_from_slice(tx);
+        }
+        block
+    }
+
+    #[test]
+    fn parse_block_advances_cursor_and_rejects_opaque_v7() {
+        let clean = crate::net::tests::v7_clean_bytes();
+        let opaque = crate::net::tests::v7_opaque_bytes();
+        let (shielded, _) = crate::pay::reserve::tests::padded_spend_transaction(9, 0);
+
+        // Multi-tx block advances cursor past transparent tx 0 to decode shielded tx 1.
+        let parsed =
+            parse_block(BranchId::Nu8, 4_726_000, &raw_block(&[&clean, &shielded])).expect("block");
+        assert_eq!(parsed.vtx.len(), 1);
+        assert_eq!(parsed.vtx[0].index, 1);
+
+        // Opaque v7 at index 0 OR index 1 must fail closed.
+        assert!(parse_block(BranchId::Nu8, 4_726_000, &raw_block(&[&opaque, &shielded])).is_err());
+        assert!(parse_block(BranchId::Nu8, 4_726_000, &raw_block(&[&clean, &opaque])).is_err());
+    }
+
+    #[test]
+    fn parse_block_preserves_orchard_actions_on_zsa_transactions() {
+        let usk = crate::account::tests::test_usk(0);
+        let fvk = orchard::keys::FullViewingKey::from(usk.orchard().expect("orchard"));
+        let ivk = fvk.to_ivk(orchard::keys::Scope::External);
+        let zsa_network = crate::api::coin::Coin::new(Some(3)).network();
+        let (zsa_wire, expected_cmx) =
+            crate::net::tests::v6_zsa_tx_with_orchard_note(Some(&fvk), 42_000);
+        let parsed = parse_block(BranchId::Zsa, 10, &raw_block(&[&zsa_wire])).expect("zsa block");
+        assert_eq!(
+            parsed.vtx.len(),
+            1,
+            "ZSA Orchard actions must not be dropped"
+        );
+        assert_eq!(parsed.vtx[0].actions.len(), 1);
+        assert_eq!(parsed.vtx[0].actions[0].cmx, expected_cmx);
+        assert_eq!(parsed.vtx[0].actions[0].ciphertext.len(), 84);
+
+        let decrypted = crate::warp::decrypt_orchard_batch(
+            &zsa_network,
+            &[(1, 0, &ivk)],
+            &[(10, 0, 0, &parsed.vtx[0].actions[0])],
+        );
+        assert_eq!(
+            decrypted.len(),
+            1,
+            "genuine V3ZSA note must decrypt via scanner"
+        );
+        assert_eq!(decrypted[0].1.value().inner(), 42_000);
+        assert_eq!(
+            decrypted[0].2.asset_base,
+            crate::net::tests::zsa_test_asset_base().to_bytes().to_vec()
+        );
     }
 }

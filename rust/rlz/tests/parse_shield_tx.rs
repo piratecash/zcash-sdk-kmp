@@ -1,6 +1,6 @@
 use rlz::api::pay::transaction_id;
 use zcash_primitives::transaction::{Transaction, TxVersion};
-use zcash_protocol::consensus::{BlockHeight, BranchId, OrchardMode};
+use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkUpgrade};
 use zcash_protocol::local_consensus::LocalNetwork;
 use zcash_trees::network::Network;
 
@@ -14,21 +14,8 @@ fn parse_shield_tx() {
     let data = hex::decode(hex).unwrap();
     println!("Total bytes: {}", data.len());
 
-    let network = LocalNetwork {
-        overwinter: Some(BlockHeight::from_u32(1)),
-        sapling: Some(BlockHeight::from_u32(1)),
-        blossom: Some(BlockHeight::from_u32(1)),
-        heartwood: Some(BlockHeight::from_u32(1)),
-        canopy: Some(BlockHeight::from_u32(1)),
-        nu5: Some(BlockHeight::from_u32(1)),
-        nu6: Some(BlockHeight::from_u32(1)),
-        nu6_1: Some(BlockHeight::from_u32(1)),
-        nu6_2: Some(BlockHeight::from_u32(1)),
-        nu6_3: None,
-        zsa: None,
-        nu7: None,
-        orchard_mode: OrchardMode::Normal,
-    };
+    let network = LocalNetwork::new(&[(NetworkUpgrade::Nu6_2, BlockHeight::from_u32(1))])
+        .expect("the heights are in activation order");
 
     let height = BlockHeight::from_u32(152);
     let branch_id = BranchId::for_height(&network, height);
@@ -44,9 +31,9 @@ fn parse_shield_tx() {
 
     println!("\n=== Transparent Bundle ===");
     if let Some(tb) = tx.transparent_bundle() {
-        println!("vins: {}", tb.vin.len());
-        println!("vouts: {}", tb.vout.len());
-        for (i, vout) in tb.vout.iter().enumerate() {
+        println!("vins: {}", tb.vin().len());
+        println!("vouts: {}", tb.vout().len());
+        for (i, vout) in tb.vout().iter().enumerate() {
             println!("  vout[{}]: value={}", i, vout.value().into_u64());
         }
     } else {

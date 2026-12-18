@@ -15,11 +15,12 @@ class PoolSetTest {
         assertEquals(0b0010, PoolSet.of(Pool.SAPLING).mask)
         assertEquals(0b0100, PoolSet.of(Pool.ORCHARD).mask)
         assertEquals(0b1000, PoolSet.of(Pool.IRONWOOD).mask)
+        assertEquals(0b10000, PoolSet.of(Pool.POST_QUANTUM).mask)
     }
 
     @Test
     fun constants_matchNativeAliases() {
-        assertEquals(0b1111, PoolSet.ALL.mask)
+        assertEquals(0b11111, PoolSet.ALL.mask)
         assertEquals(0b1110, PoolSet.SHIELDED.mask)
         assertTrue(PoolSet.NONE.isEmpty)
     }

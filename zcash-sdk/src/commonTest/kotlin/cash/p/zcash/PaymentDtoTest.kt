@@ -82,6 +82,16 @@ class PaymentDtoTest {
 
     @Test
     fun parseMaxSendable_readsAmountAndFee() {
-        assertEquals(MaxSendable(amount = 85_000, fee = 20_000), parseMaxSendable("""{"amount":85000,"fee":20000}"""))
+        assertEquals(
+            MaxSendable(amount = 85_000, fee = 20_000, limitedBySize = false),
+            parseMaxSendable("""{"amount":85000,"fee":20000,"limitedBySize":false}"""),
+        )
+    }
+
+    @Test
+    fun parseMaxSendable_limitedBySize_reachesTheCaller() {
+        val max = parseMaxSendable("""{"amount":85000,"fee":20000,"limitedBySize":true}""")
+
+        assertTrue(max.limitedBySize)
     }
 }

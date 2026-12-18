@@ -77,7 +77,15 @@ class DtoTest {
         assertEquals("o1abc", addresses.orchard)
         assertNull(addresses.sapling)
         assertNull(addresses.transparent)
+        assertNull(addresses.postQuantum)
         assertEquals(2, addresses.diversifierIndex)
+    }
+
+    @Test
+    fun parseAddresses_postQuantum_isMapped() {
+        val addresses = parseAddresses("""{"unified":"u1abc","diversifierIndex":0,"postQuantum":"u1pq"}""")
+
+        assertEquals("u1pq", addresses.postQuantum)
     }
 
     @Test
@@ -95,6 +103,25 @@ class DtoTest {
         assertEquals(8L, balance[Pool.IRONWOOD].total)
         assertEquals(15L, balance.total)
         assertEquals(14L, balance.shielded)
+        assertEquals(Balance(), balance[Pool.POST_QUANTUM])
+    }
+
+    @Test
+    fun toPoolBalance_postQuantumEntry_isItsOwnPoolAndNotShielded() {
+        val balance = longArrayOf(
+            1L, 0L, 0L, 0L,
+            2L, 0L, 0L, 0L,
+            4L, 0L, 0L, 0L,
+            8L, 0L, 0L, 0L,
+            16L, 0L, 0L, 0L,
+            3L,
+        ).toPoolBalance()
+
+        assertEquals(16L, balance[Pool.POST_QUANTUM].total)
+        assertEquals(1L, balance[Pool.TRANSPARENT].total)
+        assertEquals(14L, balance.shielded)
+        assertEquals(31L, balance.total)
+        assertEquals(3, balance[Pool.TRANSPARENT].transparentGroups)
     }
 
     @Test

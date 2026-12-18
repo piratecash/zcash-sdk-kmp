@@ -37,6 +37,12 @@ pub fn remove(handle: i64) {
     handles().remove(&handle);
 }
 
+pub fn holds_path(db_filepath: &str) -> bool {
+    handles()
+        .values()
+        .any(|coin| coin.db_filepath == db_filepath)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +103,17 @@ mod tests {
         let coin = get(handle).unwrap();
         assert_eq!(coin.url, "https://b.example");
         assert_eq!(coin.account, account);
+    }
+
+    #[test]
+    fn holds_path_only_while_a_wallet_on_it_is_open() {
+        let handle = insert(coin("i.db"));
+        assert!(holds_path("i.db"));
+        assert!(!holds_path("j.db"));
+
+        remove(handle);
+
+        assert!(!holds_path("i.db"));
     }
 
     #[test]

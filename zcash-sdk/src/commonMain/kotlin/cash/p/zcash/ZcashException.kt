@@ -24,13 +24,47 @@ public class ZcashException(
 
     /** Set when the native side refused a plan the external signing device cannot sign. */
     public val externalSigningRefusal: ExternalSigningRefusal?
-        get() {
-            val code = EXTERNAL_SIGNING_MARKER.find(message.orEmpty())?.groupValues?.get(1)
-            return ExternalSigningRefusal.entries.firstOrNull { it.code == code }
+        get() = refusalCode(EXTERNAL_SIGNING_MARKER)?.let { code ->
+            ExternalSigningRefusal.entries.firstOrNull { it.code == code }
         }
+
+    /** Set when the native side refused a payment to a TEX address. */
+    public val texRefusal: TexRefusal?
+        get() = refusalCode(TEX_MARKER)?.let { code -> TexRefusal.entries.firstOrNull { it.code == code } }
+
+    /** Set when ZIP 219 rejected a Sapling deposit at or after NU8 activation. */
+    public val saplingPoolClosed: Boolean
+        get() = "[sapling-closed]" in message.orEmpty()
+
+    /** Set when a hardware or external signer was asked to pay a post-quantum address. */
+    public val postQuantumAddress: Boolean
+        get() = "[post-quantum-address]" in message.orEmpty()
+
+    /** Set when the seed passed for an account was not the one the account was made from. */
+    public val seedMismatch: Boolean
+        get() = "[seed-mismatch]" in message.orEmpty()
+
+    /** Set when the transaction spends post-quantum coins and no seed of the account was passed. */
+    public val postQuantumKeyRequired: Boolean
+        get() = "[post-quantum-key-required]" in message.orEmpty()
+
+    /** Set when the transaction would exceed [ZcashSdk.MAX_RELAY_TX_SIZE]: nothing was reserved or sent. */
+    public val transactionTooLarge: Boolean
+        get() = "[tx-too-large]" in message.orEmpty()
+
+    /** Set when a post-quantum recipient's amount is below the ZIP 273 dust threshold. */
+    public val dustOutput: Boolean
+        get() = "[dust-output]" in message.orEmpty()
+
+    /** Set when the post-quantum change would be below the ZIP 273 dust threshold. */
+    public val dustChange: Boolean
+        get() = "[dust-change]" in message.orEmpty()
+
+    private fun refusalCode(marker: Regex): String? = marker.find(message.orEmpty())?.groupValues?.get(1)
 }
 
 private val EXTERNAL_SIGNING_MARKER = Regex("""\[external-signing:([a-z-]+)]""")
+private val TEX_MARKER = Regex("""\[tex:([a-z-]+)]""")
 
 /** Starts the tail the native side appends to a database error. */
 private const val SQLITE_LOG_MARKER = " [sqlite: "

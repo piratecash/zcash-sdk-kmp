@@ -7,10 +7,11 @@ use crate::{
     },
     bip38,
     db::{
-        init_account_orchard, init_account_sapling, init_account_transparent,
+        ephemeral_gap_end, ephemeral_high_water, highest_stored_dindex, init_account_orchard,
+        init_account_sapling, init_account_transparent, mark_ephemeral_addresses_used,
         read_transparent_coverage, store_account_orchard_vk, store_account_sapling_vk,
         store_account_seed_fingerprint, store_account_transparent_addr,
-        store_account_transparent_vk, transparent_address_is_used, update_dindex,
+        store_account_transparent_vk, transparent_address_is_used, update_dindex, EPHEMERAL_SCOPE,
     },
     key::{
         is_account_xprv, is_sapling_esk, is_valid_phrase, is_valid_sapling_key,
@@ -27,9 +28,10 @@ use crate::{
         key::generate_seed,
     },
     db::{get_account_hw, select_account_transparent, store_account_hw, store_account_metadata},
-    pay::pool::ALL_POOLS,
+    pay::pool::{ALL_POOLS, PQ_SOURCE},
 };
 use secp256k1::{PublicKey, SecretKey};
+use secrecy::zeroize::Zeroizing;
 use secrecy::ExposeSecret as _;
 use zcash_keys::keys::{Era, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_transparent::address::TransparentAddress;
@@ -50,12 +52,14 @@ use sapling_crypto::{zip32::DiversifiableFullViewingKey, PaymentAddress};
 use sha2::Sha256;
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection};
 use zcash_keys::{
-    address::UnifiedAddress, encoding::AddressCodec as _, keys::UnifiedAddressRequest,
+    address::UnifiedAddress,
+    encoding::AddressCodec as _,
+    keys::{
+        transparent::{AccountPrivKey, AccountPubKey, NonHardenedChildIndex, TransparentKeyScope},
+        UnifiedAddressRequest,
+    },
 };
 use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
-use zcash_transparent::keys::{
-    AccountPrivKey, AccountPubKey, NonHardenedChildIndex, TransparentKeyScope,
-};
 use zcash_trees::warp::FragmentAuthPath;
 use zip32::{fingerprint::SeedFingerprint, AccountId};
 
@@ -65,6 +69,26 @@ use crate::{
     warp::{AuthPath, Witness, MERKLE_DEPTH},
 };
 
+pub(crate) fn seed_from_phrase(phrase: &str, passphrase: &str) -> Result<Zeroizing<[u8; 64]>> {
+    Ok(Zeroizing::new(
+        crate::key::parse_mnemonic(phrase)?.to_seed(passphrase),
+    ))
+}
+
+/// Seed -> USK, plus the seed fingerprint used to identify the account.
+/// `aindex` is already range-checked by the caller.
+fn usk_from_seed(
+    network: &Network,
+    seed: &[u8],
+    aindex: AccountId,
+) -> Result<(UnifiedSpendingKey, SeedFingerprint)> {
+    let usk = UnifiedSpendingKey::from_seed(network, seed, aindex)?;
+    let fingerprint =
+        SeedFingerprint::from_seed(seed).ok_or_else(|| anyhow!("invalid seed length"))?;
+
+    Ok((usk, fingerprint))
+}
+
 /// Mnemonic -> USK, plus the seed fingerprint used to identify the account.
 /// `aindex` is already range-checked by the caller.
 fn usk_from_phrase(
@@ -73,12 +97,11 @@ fn usk_from_phrase(
     passphrase: &str,
     aindex: AccountId,
 ) -> Result<(UnifiedSpendingKey, SeedFingerprint)> {
-    let seed = crate::key::parse_mnemonic(phrase)?.to_seed(passphrase);
-    let usk = UnifiedSpendingKey::from_seed(network, &seed, aindex)?;
-    let fingerprint =
-        SeedFingerprint::from_seed(&seed).ok_or_else(|| anyhow!("invalid seed length"))?;
-
-    Ok((usk, fingerprint))
+    usk_from_seed(
+        network,
+        seed_from_phrase(phrase, passphrase)?.as_slice(),
+        aindex,
+    )
 }
 
 /// Derives the spending key outside the database: the SDK never stores it.
@@ -110,7 +133,10 @@ pub(crate) fn derive_transparent_account_key(
 
     let (xprv_prefix, _) = crate::key::transparent_prefixes(network);
     let mut bytes = xprv_prefix.to_bytes().to_vec();
-    bytes.extend_from_slice(&usk.transparent().to_bytes());
+    let tsk = usk
+        .transparent()
+        .ok_or_else(|| anyhow!("no transparent key"))?;
+    bytes.extend_from_slice(&tsk.to_bytes());
 
     Ok(bs58::encode(bytes).with_check().into_string())
 }
@@ -224,12 +250,13 @@ pub async fn new_account(
         update_dindex(&mut db_tx, account, dindex, true).await?;
     } else if is_valid_phrase(&key) {
         let passphrase = na.passphrase.clone().unwrap_or_default();
-        let (usk, seed_fingerprint) = usk_from_phrase(
+        let seed = seed_from_phrase(&key, &passphrase)?;
+        let (usk, seed_fingerprint) = usk_from_seed(
             &network,
-            &key,
-            &passphrase,
+            seed.as_slice(),
             AccountId::try_from(na.aindex).unwrap(),
         )?;
+        crate::pq::store_address(&mut db_tx, network, account, seed.as_slice(), na.aindex).await?;
 
         store_account_seed_fingerprint(
             &mut db_tx,
@@ -244,7 +271,9 @@ pub async fn new_account(
 
         if pools & 1 != 0 {
             init_account_transparent(&mut db_tx, account, birth).await?;
-            let tsk = usk.transparent();
+            let tsk = usk
+                .transparent()
+                .ok_or_else(|| anyhow!("no transparent key"))?;
             let tvk = &tsk.to_account_pubkey();
             store_account_transparent_vk(&mut db_tx, account, tvk).await?;
             for di in &[0, dindex] {
@@ -269,7 +298,7 @@ pub async fn new_account(
 
         if pools & 2 != 0 {
             init_account_sapling(network, &mut db_tx, account, birth).await?;
-            let sxsk = usk.sapling();
+            let sxsk = usk.sapling().ok_or_else(|| anyhow!("no sapling key"))?;
             let sxvk = sxsk.to_diversifiable_full_viewing_key();
             let address = derive_sapling_address(network, &sxvk, dindex);
             store_account_sapling_vk(&mut db_tx, account, &sxvk, &address).await?;
@@ -277,7 +306,7 @@ pub async fn new_account(
 
         if pools & 4 != 0 {
             init_account_orchard(network, &mut db_tx, account, birth).await?;
-            let oxsk = usk.orchard();
+            let oxsk = usk.orchard().ok_or_else(|| anyhow!("no orchard key"))?;
             let oxvk = FullViewingKey::from(oxsk);
             store_account_orchard_vk(&mut db_tx, account, &oxvk).await?;
         }
@@ -443,8 +472,55 @@ pub async fn new_account(
     } else {
         anyhow::bail!("Unsupported key");
     }
+    ensure_ephemeral_addresses(network, &mut db_tx, account).await?;
     db_tx.commit().await?;
     Ok(account)
+}
+
+/// Stores every ephemeral address up to the gap past the last used one. An account without a
+/// transparent key has none.
+async fn ensure_ephemeral_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    let (xsk, xvk) = get_transparent_keys(connection, account).await?;
+    let Some(tvk) = xvk else {
+        return Ok(());
+    };
+    let (last_used, _) = ephemeral_high_water(connection, account).await?;
+    let first = highest_stored_dindex(connection, account, EPHEMERAL_SCOPE)
+        .await?
+        .map_or(0, |dindex| dindex + 1);
+    for dindex in first..=ephemeral_gap_end(last_used) {
+        let (pk, address) = derive_transparent_address(&tvk, EPHEMERAL_SCOPE, dindex, false)?;
+        store_derived_transparent_address(
+            connection,
+            account,
+            xsk.as_ref(),
+            EPHEMERAL_SCOPE,
+            dindex,
+            &pk,
+            &address.encode(network),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Marks the ephemeral addresses the stored history reached, growing the gap until a pass marks
+/// nothing new: an address past the old gap is only marked once the rows below it are used.
+pub(crate) async fn refresh_ephemeral_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    loop {
+        ensure_ephemeral_addresses(network, connection, account).await?;
+        if !mark_ephemeral_addresses_used(connection, account).await? {
+            return Ok(());
+        }
+    }
 }
 
 pub fn derive_transparent_sk(tsk: &AccountPrivKey, scope: u32, dindex: u32) -> Result<Vec<u8>> {
@@ -462,10 +538,11 @@ pub fn derive_transparent_address(
     dindex: u32,
     uncompressed: bool,
 ) -> Result<(Vec<u8>, TransparentAddress)> {
-    let sindex = TransparentKeyScope::custom(scope).unwrap();
-    let pk = tvk
-        .derive_address_pubkey(sindex, NonHardenedChildIndex::from_index(dindex).unwrap())
-        .unwrap();
+    let sindex =
+        TransparentKeyScope::custom(scope).ok_or_else(|| anyhow!("invalid key scope {scope}"))?;
+    let dindex = NonHardenedChildIndex::from_index(dindex)
+        .ok_or_else(|| anyhow!("hardened address index {dindex}"))?;
+    let pk = tvk.derive_address_pubkey(sindex, dindex)?;
     let tpk = if uncompressed {
         pk.serialize_uncompressed().to_vec()
     } else {
@@ -883,8 +960,9 @@ pub struct NextUnusedAddress {
     pub gap: u32,
 }
 
-/// The lowest receive-scope index of `account` that is neither used nor in `excluded`, stored so
-/// `transparent_sync` picks it up. `None` when the account has no transparent key.
+/// The lowest receive-scope index of `account` above `min_index_exclusive` that is neither used
+/// nor in `excluded`, stored so `transparent_sync` picks it up. `None` when the account has no
+/// transparent key.
 ///
 /// Candidates are derived, not read: discovery only stores addresses with history, so a wallet
 /// used at 0 and 2 has no row for 1 and a stored-rows-only query would answer 3.
@@ -898,6 +976,7 @@ pub async fn next_unused_receive_address(
     connection: &mut SqliteConnection,
     account: u32,
     excluded: &[String],
+    min_index_exclusive: Option<u32>,
 ) -> Result<Option<NextUnusedAddress>> {
     let (xsk, xvk) = get_transparent_keys(connection, account).await?;
     let Some(tvk) = xvk.as_ref() else {
@@ -911,11 +990,15 @@ pub async fn next_unused_receive_address(
     .fetch_one(&mut *connection)
     .await?;
 
-    // Pigeonhole bound, and the reason there is no fallback branch: at most `MAX(stored dindex)
-    // + 1` candidates can be used and at most `excluded.len()` more reserved, so the last index
-    // of this range can be neither.
-    let last = max_stored.map_or(0, |dindex| dindex + 1) + excluded.len() as u32;
-    for dindex in 0..=last {
+    // Pigeonhole bound, and the reason there is no fallback branch: above the floor at most
+    // `MAX(stored dindex) - floor` candidates can be used and at most `excluded.len()` more
+    // reserved, so the last index of this range can be neither.
+    let last = max_stored
+        .max(min_index_exclusive)
+        .map_or(0, |dindex| dindex + 1)
+        + excluded.len() as u32;
+    let first = min_index_exclusive.map_or(0, |floor| floor + 1);
+    for dindex in first..=last {
         let (pk, address) = derive_transparent_address(tvk, 0, dindex, false)?;
         let address = address.encode(network);
         if excluded.iter().any(|reserved| reserved == &address)
@@ -924,19 +1007,14 @@ pub async fn next_unused_receive_address(
             continue;
         }
 
-        let sk = xsk
-            .as_ref()
-            .map(|tsk| derive_transparent_sk(tsk, 0, dindex))
-            .transpose()?;
-        store_account_transparent_addr(
+        store_derived_transparent_address(
             &mut *connection,
             account,
+            xsk.as_ref(),
             0,
             dindex,
-            sk,
             &pk,
             &address,
-            false,
         )
         .await?;
         let coverage = read_transparent_coverage(&mut *connection, account).await?;
@@ -976,21 +1054,17 @@ async fn generate_next_transparent_address(
             .await?
             .map_or(0, |dindex| dindex + 1);
 
-            let sk = xsk
-                .as_ref()
-                .map(|tsk| derive_transparent_sk(tsk, scope, dindex).unwrap());
             let (pk, address) = derive_transparent_address(tvk, scope, dindex, false)?;
             let address = address.encode(network);
 
-            let stored = store_account_transparent_addr(
+            let stored = store_derived_transparent_address(
                 &mut *connection,
                 account,
+                xsk.as_ref(),
                 scope,
                 dindex,
-                sk,
                 &pk,
                 &address,
-                false,
             )
             .await?;
 
@@ -1005,6 +1079,62 @@ async fn generate_next_transparent_address(
     }
 
     Ok(None)
+}
+
+/// Stores every receive-scope address of `account` above the highest stored index through
+/// `through`, in one transaction, so `transparent_sync` polls them. Returns how many rows it
+/// created; 0 when the account has no transparent key.
+pub async fn reserve_receive_addresses_through(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+    through: u32,
+) -> Result<u32> {
+    let mut db_tx = connection.begin().await?;
+    let (xsk, xvk) = get_transparent_keys(&mut db_tx, account).await?;
+    let Some(tvk) = xvk.as_ref() else {
+        return Ok(0);
+    };
+
+    let first = highest_stored_dindex(&mut db_tx, account, 0)
+        .await?
+        .map_or(0, |dindex| dindex + 1);
+    let mut created = 0;
+    for dindex in first..=through {
+        let (pk, address) = derive_transparent_address(tvk, 0, dindex, false)?;
+        if store_derived_transparent_address(
+            &mut db_tx,
+            account,
+            xsk.as_ref(),
+            0,
+            dindex,
+            &pk,
+            &address.encode(network),
+        )
+        .await?
+        {
+            created += 1;
+        }
+    }
+    db_tx.commit().await?;
+
+    Ok(created)
+}
+
+/// Stores the row of an address the caller has already derived; `false` when it exists already.
+async fn store_derived_transparent_address(
+    connection: &mut SqliteConnection,
+    account: u32,
+    xsk: Option<&AccountPrivKey>,
+    scope: u32,
+    dindex: u32,
+    pk: &[u8],
+    address: &str,
+) -> Result<bool> {
+    let sk = xsk
+        .map(|tsk| derive_transparent_sk(tsk, scope, dindex))
+        .transpose()?;
+    store_account_transparent_addr(connection, account, scope, dindex, sk, pk, address, false).await
 }
 
 async fn get_transparent_keys(
@@ -1056,13 +1186,14 @@ pub async fn get_addresses(
 
     let ua_orchard = UnifiedAddress::from_receivers(oaddr, None, None, None, None);
 
-    let ua = UnifiedAddress::from_receivers(
-        if ua_pools & 4 != 0 { oaddr } else { None },
-        if ua_pools & 2 != 0 { saddr } else { None },
-        if ua_pools & 1 != 0 { taddr } else { None },
-        None,
-        None,
-    );
+    let ua_o = if ua_pools & 4 != 0 { oaddr } else { None };
+    let ua_s = if ua_pools & 2 != 0 { saddr } else { None };
+    let ua_t = if ua_pools & 1 != 0 { taddr } else { None };
+    let ua = if ua_o.is_some() || ua_s.is_some() {
+        UnifiedAddress::from_receivers(ua_o, ua_s, ua_t, None, None)
+    } else {
+        None
+    };
 
     // final fallback if we have a transparent address from a BIP 38 secret key
     let taddr = taddr.map(|x| x.encode(&network)).or(tkeys.address);
@@ -1506,6 +1637,9 @@ pub async fn has_pool(connection: &mut SqliteConnection, account: u32, pool: u8)
             .fetch_optional(connection)
             .await?
             .is_some(),
+        PQ_SOURCE => crate::pq::stored_address(connection, account)
+            .await?
+            .is_some(),
         _ => unreachable!(),
     };
     Ok(has_pool)
@@ -1566,6 +1700,151 @@ pub(crate) mod tests {
         new_account(&Network::Main, connection, &na).await
     }
 
+    fn ephemeral_address(dindex: u32) -> String {
+        let tvk = test_usk(0)
+            .transparent()
+            .expect("transparent")
+            .to_account_pubkey();
+        let (_, address) = derive_transparent_address(&tvk, 2, dindex, false).expect("derive");
+        address.encode(&Network::Main)
+    }
+
+    async fn stored_ephemeral_addresses(
+        connection: &mut SqliteConnection,
+        account: u32,
+    ) -> Vec<(u32, String)> {
+        sqlx::query_as(
+            "SELECT dindex, address FROM transparent_address_accounts
+            WHERE account = ? AND scope = 2 ORDER BY dindex",
+        )
+        .bind(account)
+        .fetch_all(connection)
+        .await
+        .expect("ephemeral rows")
+    }
+
+    /// An own transaction with one transparent output to `address`, as its details store it.
+    async fn own_output_to(
+        connection: &mut SqliteConnection,
+        account: u32,
+        txid: u8,
+        address: &str,
+    ) {
+        let id_tx: u32 = sqlx::query_scalar(
+            "INSERT INTO transactions(txid, height, account) VALUES (?, 100, ?) RETURNING id_tx",
+        )
+        .bind(vec![txid])
+        .bind(account)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("transaction");
+        sqlx::query(
+            "INSERT INTO outputs(account, height, tx, pool, vout, value, address)
+            VALUES (?, 100, ?, 0, 0, 1000, ?)",
+        )
+        .bind(account)
+        .bind(id_tx)
+        .bind(address)
+        .execute(connection)
+        .await
+        .expect("output");
+    }
+
+    #[tokio::test]
+    async fn new_account_phrase_account_stores_ten_ephemeral_addresses() {
+        let mut connection = memory_db().await;
+
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+
+        let expected: Vec<_> = (0..10).map(|d| (d, ephemeral_address(d))).collect();
+        assert_eq!(
+            stored_ephemeral_addresses(&mut connection, account).await,
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn new_account_without_transparent_pool_stores_no_ephemeral_address() {
+        let mut connection = memory_db().await;
+
+        let account = restore(&mut connection, TEST_PHRASE, 0, Some(6))
+            .await
+            .expect("restore");
+
+        assert!(stored_ephemeral_addresses(&mut connection, account)
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_ephemeral_addresses_index_eleven_seen_first_is_marked_once_the_gap_reaches_it()
+    {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        own_output_to(&mut connection, account, 1, &ephemeral_address(11)).await;
+
+        refresh_ephemeral_addresses(&Network::Main, &mut connection, account)
+            .await
+            .expect("refresh");
+        let before = ephemeral_high_water(&mut connection, account)
+            .await
+            .unwrap();
+        for dindex in 0..=10 {
+            own_output_to(
+                &mut connection,
+                account,
+                dindex as u8 + 2,
+                &ephemeral_address(dindex),
+            )
+            .await;
+        }
+        refresh_ephemeral_addresses(&Network::Main, &mut connection, account)
+            .await
+            .expect("refresh");
+
+        assert_eq!(before, (None, None));
+        assert_eq!(
+            ephemeral_high_water(&mut connection, account)
+                .await
+                .unwrap(),
+            (Some(11), Some(11))
+        );
+        assert_eq!(
+            highest_stored_dindex(&mut connection, account, 2)
+                .await
+                .unwrap(),
+            Some(21)
+        );
+    }
+
+    #[test]
+    fn derive_transparent_sk_ephemeral_scope_matches_the_ephemeral_address() {
+        let tsk = test_usk(0).transparent().expect("transparent").clone();
+
+        let sk: [u8; 32] = derive_transparent_sk(&tsk, 2, 3)
+            .expect("secret key")
+            .try_into()
+            .expect("32 bytes");
+        let (pk, _) =
+            derive_transparent_address(&tsk.to_account_pubkey(), 2, 3, false).expect("address");
+
+        let sk = SecretKey::from_bytes(&sk).expect("valid key");
+        assert_eq!(PublicKey::from_secret_key(&sk).serialize().to_vec(), pk);
+    }
+
+    #[test]
+    fn derive_transparent_address_hardened_index_is_an_error() {
+        let pubkey = test_usk(0)
+            .transparent()
+            .expect("transparent")
+            .to_account_pubkey();
+        assert!(derive_transparent_address(&pubkey, 2, 1 << 31, false).is_err());
+    }
+
     pub(crate) fn test_usk(aindex: u32) -> UnifiedSpendingKey {
         let aindex = AccountId::try_from(aindex).expect("account index");
         usk_from_phrase(&Network::Main, TEST_PHRASE, "", aindex)
@@ -1576,7 +1855,11 @@ pub(crate) mod tests {
     /// Account-level transparent `xpub` for `test_usk(0)` — the viewing-only counterpart
     /// `watch_only_keys` does not carry, since it only exercises what `new_account` stores.
     pub(crate) fn account_xpub() -> String {
-        let data = test_usk(0).transparent().to_account_pubkey().serialize();
+        let data = test_usk(0)
+            .transparent()
+            .expect("transparent")
+            .to_account_pubkey()
+            .serialize();
         let chain_code: [u8; 32] = data[..32].try_into().expect("chain code");
         let public_key = PublicKey::from_slice(&data[32..]).expect("pubkey");
         let xpub = ExtendedPublicKey::new(
@@ -1595,7 +1878,10 @@ pub(crate) mod tests {
     /// `watch_only_keys` does not carry.
     #[allow(deprecated)]
     pub(crate) fn account_efvk() -> String {
-        let efvk = test_usk(0).sapling().to_extended_full_viewing_key();
+        let efvk = test_usk(0)
+            .sapling()
+            .expect("sapling")
+            .to_extended_full_viewing_key();
         encode_extended_full_viewing_key(
             zcash_keys::constants::hrp_sapling_extended_full_viewing_key(
                 Network::Main.network_type(),
@@ -1613,7 +1899,9 @@ pub(crate) mod tests {
             .to_seed("");
 
         let mut wif = vec![0x80u8];
-        wif.extend_from_slice(&derive_transparent_sk(usk.transparent(), 0, 0).expect("tsk"));
+        wif.extend_from_slice(
+            &derive_transparent_sk(usk.transparent().expect("transparent"), 0, 0).expect("tsk"),
+        );
         wif.push(0x01);
 
         vec![
@@ -1644,7 +1932,7 @@ pub(crate) mod tests {
                     zcash_keys::constants::hrp_sapling_extended_spending_key(
                         network.network_type(),
                     ),
-                    usk.sapling(),
+                    usk.sapling().expect("sapling"),
                 ),
                 viewing: ("sapling_accounts", "xvk"),
             },
@@ -1830,7 +2118,12 @@ pub(crate) mod tests {
 
         assert_eq!(
             imported_taddr(&exported),
-            account_key_taddr(&test_usk(0).transparent().to_account_pubkey())
+            account_key_taddr(
+                &test_usk(0)
+                    .transparent()
+                    .expect("transparent")
+                    .to_account_pubkey()
+            )
         );
     }
 
@@ -1854,7 +2147,7 @@ pub(crate) mod tests {
 
             assert_eq!(
                 imported_taddr(&exported_account_key(phrase, None)),
-                account_key_taddr(&usk.transparent().to_account_pubkey()),
+                account_key_taddr(&usk.transparent().expect("transparent").to_account_pubkey()),
                 "{phrase}"
             );
         }
@@ -1877,7 +2170,7 @@ pub(crate) mod tests {
         assert_ne!(peppered, exported_account_key(TEST_PHRASE, None));
         assert_eq!(
             imported_taddr(&peppered),
-            account_key_taddr(&usk.transparent().to_account_pubkey())
+            account_key_taddr(&usk.transparent().expect("transparent").to_account_pubkey())
         );
     }
 
@@ -2085,10 +2378,25 @@ pub(crate) mod tests {
         account: u32,
         excluded: &[String],
     ) -> NextUnusedAddress {
-        next_unused_receive_address(&Network::Main, connection, account, excluded)
-            .await
-            .expect("select")
-            .expect("the fixture account has a transparent key")
+        select_above(connection, account, excluded, None).await
+    }
+
+    async fn select_above(
+        connection: &mut SqliteConnection,
+        account: u32,
+        excluded: &[String],
+        min_index_exclusive: Option<u32>,
+    ) -> NextUnusedAddress {
+        next_unused_receive_address(
+            &Network::Main,
+            connection,
+            account,
+            excluded,
+            min_index_exclusive,
+        )
+        .await
+        .expect("select")
+        .expect("the fixture account has a transparent key")
     }
 
     #[tokio::test]
@@ -2221,9 +2529,10 @@ pub(crate) mod tests {
             .await
             .expect("restore sapling-only account");
 
-        let answer = next_unused_receive_address(&Network::Main, &mut connection, account, &[])
-            .await
-            .expect("select");
+        let answer =
+            next_unused_receive_address(&Network::Main, &mut connection, account, &[], None)
+                .await
+                .expect("select");
 
         assert!(answer.is_none());
     }
@@ -2281,6 +2590,172 @@ pub(crate) mod tests {
 
         assert!(!answer.certified);
         assert_eq!(answer.gap, 0);
+    }
+
+    #[tokio::test]
+    async fn next_unused_receive_address_with_a_floor_above_the_stored_rows_stores_the_next_index()
+    {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let expected = receive_address_at(&mut connection, account, 6).await;
+
+        let answer = select_above(&mut connection, account, &[], Some(5)).await;
+
+        assert_eq!(answer.address, expected);
+        assert!(
+            crate::db::transparent_address_row(&mut connection, account, 0, 6)
+                .await
+                .expect("row query")
+                .is_some(),
+            "the answer must be stored so transparent_sync picks it up"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_unused_receive_address_skips_an_unused_row_at_the_floor() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        store_receive_row(&mut connection, account, 1).await;
+        let expected = receive_address_at(&mut connection, account, 2).await;
+
+        let answer = select_above(&mut connection, account, &[], Some(1)).await;
+
+        assert_eq!(answer.address, expected);
+    }
+
+    #[tokio::test]
+    async fn next_unused_receive_address_with_a_floor_still_skips_an_excluded_address() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let excluded = receive_address_at(&mut connection, account, 6).await;
+        let expected = receive_address_at(&mut connection, account, 7).await;
+
+        let answer = select_above(&mut connection, account, &[excluded], Some(5)).await;
+
+        assert_eq!(answer.address, expected);
+    }
+
+    async fn receive_rows(
+        connection: &mut SqliteConnection,
+        account: u32,
+    ) -> Vec<(u32, String, Vec<u8>, Option<Vec<u8>>)> {
+        sqlx::query_as(
+            "SELECT dindex, address, pk, sk FROM transparent_address_accounts
+            WHERE account = ? AND scope = 0 ORDER BY dindex",
+        )
+        .bind(account)
+        .fetch_all(&mut *connection)
+        .await
+        .expect("receive rows")
+    }
+
+    async fn reserve_through(connection: &mut SqliteConnection, account: u32, through: u32) -> u32 {
+        reserve_receive_addresses_through(&Network::Main, connection, account, through)
+            .await
+            .expect("reserve")
+    }
+
+    #[tokio::test]
+    async fn reserve_receive_addresses_through_creates_only_the_missing_rows() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+
+        assert_eq!(reserve_through(&mut connection, account, 3).await, 3);
+        let mut expected = vec![];
+        for dindex in 0..=3 {
+            expected.push(receive_address_at(&mut connection, account, dindex).await);
+        }
+        let stored: Vec<String> = receive_rows(&mut connection, account)
+            .await
+            .into_iter()
+            .map(|(_, address, _, _)| address)
+            .collect();
+        assert_eq!(stored, expected);
+    }
+
+    #[tokio::test]
+    async fn reserve_receive_addresses_through_is_idempotent() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        reserve_through(&mut connection, account, 3).await;
+
+        assert_eq!(reserve_through(&mut connection, account, 3).await, 0);
+        assert_eq!(reserve_through(&mut connection, account, 1).await, 0);
+        assert_eq!(reserve_through(&mut connection, account, 5).await, 2);
+        let dindexes: Vec<u32> = receive_rows(&mut connection, account)
+            .await
+            .into_iter()
+            .map(|(dindex, _, _, _)| dindex)
+            .collect();
+        assert_eq!(dindexes, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn reserve_receive_addresses_through_stores_the_row_the_allocator_would() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        reserve_through(&mut connection, account, 1).await;
+        let reserved = receive_rows(&mut connection, account).await;
+        sqlx::query("DELETE FROM transparent_address_accounts WHERE account = ? AND dindex = 1")
+            .bind(account)
+            .execute(&mut connection)
+            .await
+            .expect("drop the reserved row");
+
+        generate_next_receive_address(&Network::Main, &mut connection, account)
+            .await
+            .expect("allocate")
+            .expect("transparent key");
+
+        assert_eq!(receive_rows(&mut connection, account).await, reserved);
+    }
+
+    #[tokio::test]
+    async fn reserve_receive_addresses_through_rows_are_scanned_by_transparent_sync() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        reserve_through(&mut connection, account, 4).await;
+
+        let scanned: Vec<String> =
+            crate::db::transparent_addresses_to_scan(&mut connection, account, 0)
+                .await
+                .expect("scan set")
+                .into_iter()
+                .map(|(_, address)| address)
+                .collect();
+
+        for dindex in 0..=4 {
+            let address = receive_address_at(&mut connection, account, dindex).await;
+            assert!(
+                scanned.contains(&address),
+                "d{dindex} missing from {scanned:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reserve_receive_addresses_through_without_a_transparent_key_creates_nothing() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, Some(2))
+            .await
+            .expect("restore sapling-only account");
+
+        assert_eq!(reserve_through(&mut connection, account, 3).await, 0);
+        assert!(receive_rows(&mut connection, account).await.is_empty());
     }
 
     #[tokio::test]
@@ -2556,6 +3031,7 @@ pub(crate) mod tests {
             let unified_di: u32 = di.try_into().expect("unified diversifier");
             let (di, _) = usk
                 .sapling()
+                .expect("sapling")
                 .to_diversifiable_full_viewing_key()
                 .default_address();
             let sapling_di: u32 = di.try_into().expect("sapling diversifier");
@@ -2567,5 +3043,28 @@ pub(crate) mod tests {
         }
 
         assert!(non_zero > 0, "the sweep must cover non-zero diversifiers");
+    }
+
+    #[tokio::test]
+    async fn get_addresses_transparent_only_omits_unified_address() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+
+        let t_only = get_addresses(&Network::Main, &mut connection, account, 1)
+            .await
+            .expect("get_addresses(ua_pools=1)");
+        assert!(t_only.taddr.is_some());
+        assert!(
+            t_only.ua.is_none(),
+            "transparent-only ua_pools=1 must not emit a transparent-only tu1... UA, got {:?}",
+            t_only.ua
+        );
+
+        let full = get_addresses(&Network::Main, &mut connection, account, 7)
+            .await
+            .expect("get_addresses(ua_pools=7)");
+        assert!(full.ua.is_some());
     }
 }

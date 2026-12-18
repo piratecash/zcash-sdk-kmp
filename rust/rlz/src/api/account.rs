@@ -9,23 +9,20 @@ use bip39::Mnemonic;
 use csv_async::AsyncWriter;
 #[cfg(feature = "flutter")]
 use flutter_rust_bridge::frb;
-use sapling_crypto::{zip32::sapling_derive_internal_fvk, PaymentAddress};
+use sapling_crypto::zip32::sapling_derive_internal_fvk;
 use secp256k1::{PublicKey, SecretKey};
 use sqlx::{sqlite::SqliteRow, Connection, Row, SqliteConnection};
-use zcash_address::{
-    unified::{Container, Encoding},
-    ZcashAddress,
-};
+use zcash_address::{unified::Encoding, ZcashAddress};
 use zcash_keys::{
-    address::{Address, UnifiedAddress},
+    address::{Address, TransparentReceiver, UnifiedAddress},
     encoding::{decode_extended_full_viewing_key, decode_extended_spending_key, AddressCodec},
-    keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedSpendingKey},
+    keys::{
+        transparent::{AccountPrivKey, AccountPubKey},
+        UnifiedAddressRequest, UnifiedSpendingKey,
+    },
 };
 use zcash_protocol::consensus::Parameters as ZkParams;
-use zcash_transparent::{
-    address::TransparentAddress,
-    keys::{AccountPrivKey, AccountPubKey},
-};
+use zcash_transparent::address::TransparentAddress;
 use zip32::AccountId;
 
 use crate::{
@@ -33,11 +30,11 @@ use crate::{
     api::{
         coin::{network_from_coin, Coin},
         pay::SigningEvent,
-        sync::locked_connection,
+        sync::{locked_connection, PoolBalanceBreakdown},
     },
     db::{
-        clear_transparent_coverage, get_account_dindex, get_account_hw, read_transparent_coverage,
-        TransparentCoverage,
+        calculate_balance_breakdown, clear_transparent_coverage, get_account_dindex,
+        get_account_hw, read_transparent_coverage, transparent_groups, TransparentCoverage,
     },
     io::{decrypt, encrypt},
     ledger::HWAPI,
@@ -112,7 +109,8 @@ pub fn ua_from_ufvk(ufvk: &str, di: Option<u32>, c: &Coin) -> Result<String> {
 pub fn unified_address(coin: u8, ufvk: &str, di: Option<u32>) -> Result<(String, u32)> {
     let network = network_from_coin(coin);
 
-    let ufvk = UnifiedFullViewingKey::decode(&network, ufvk).map_err(|_| anyhow!("Invalid Key"))?;
+    let ufvk =
+        crate::key::decode_supported_ufvk(&network, ufvk).ok_or_else(|| anyhow!("Invalid Key"))?;
     let (ua, di) = match di {
         Some(di) => (
             ufvk.address(di.into(), UnifiedAddressRequest::AllAvailableKeys)?,
@@ -139,46 +137,84 @@ pub fn derive_unified_address(
     unified_address(coin, &ufvk, None)
 }
 
+/// The ZIP 333 post-quantum address of `aindex` for the wallet `phrase` describes, derived
+/// without a database; `None` on a network without NU8.
+pub fn derive_post_quantum_address(
+    coin: u8,
+    phrase: &str,
+    passphrase: Option<&str>,
+    aindex: u32,
+) -> Result<Option<String>> {
+    let seed = crate::account::seed_from_phrase(phrase, passphrase.unwrap_or_default())?;
+    crate::pq::derive_address(&network_from_coin(coin), seed.as_slice(), aindex)
+}
+
+/// The account's stored post-quantum address, if it has one.
+pub async fn post_quantum_address(account: u32, c: &Coin) -> Result<Option<String>> {
+    let mut connection = c.get_connection().await?;
+    crate::pq::stored_address(&mut connection, account).await
+}
+
+/// Stores the post-quantum address of an account made from `seed`; see [`crate::pq::register_pq_key`].
+pub async fn register_post_quantum_key(
+    account: u32,
+    seed: &[u8],
+    c: &Coin,
+) -> Result<Option<String>> {
+    let mut connection = c.get_connection().await?;
+    crate::pq::register_pq_key(&mut connection, &c.network(), account, seed).await
+}
+
 #[cfg_attr(feature = "flutter", frb(sync))]
 pub fn receivers_from_ua(ua: &str, c: &Coin) -> Result<Receivers> {
     receivers_of(c.coin, ua)
+}
+
+pub(crate) enum ValidatedUaKind {
+    PostQuantumOnly,
+    Unified,
+}
+
+pub(crate) fn validate_unified_address(ua: &UnifiedAddress) -> Result<ValidatedUaKind> {
+    if ua.expiry_height().is_some() || ua.expiry_time().is_some() {
+        anyhow::bail!("Expiring unified addresses are not supported");
+    }
+    if !ua.has_orchard() && !ua.has_sapling() {
+        if crate::pq::payable_receiver(ua)?.is_some() {
+            return Ok(ValidatedUaKind::PostQuantumOnly);
+        }
+        anyhow::bail!("Unified address has no shielded receivers");
+    }
+    Ok(ValidatedUaKind::Unified)
 }
 
 /// [`receivers_from_ua`] without a [`Coin`]; opens no database.
 pub fn receivers_of(coin: u8, ua: &str) -> Result<Receivers> {
     let network = network_from_coin(coin);
 
-    let (net, _revision, ua) = zcash_address::unified::Address::decode(ua)?;
+    let (net, _revision, ua) = zcash_address::unified::Address::decode(ua.trim())?;
     if net != network.network_type() {
         anyhow::bail!("Invalid Network");
     }
+    let parsed = UnifiedAddress::try_from(ua).map_err(|e| anyhow!(e))?;
+    if matches!(
+        validate_unified_address(&parsed)?,
+        ValidatedUaKind::PostQuantumOnly
+    ) {
+        return Ok(Receivers::default());
+    }
 
     let mut receivers = Receivers::default();
-    for item in ua.items() {
-        match item {
-            zcash_address::unified::Receiver::P2pkh(pkh) => {
-                let taddr = TransparentAddress::PublicKeyHash(pkh);
-                receivers.taddr = Some(taddr.encode(&network));
-            }
-            zcash_address::unified::Receiver::P2sh(sh) => {
-                let taddr = TransparentAddress::ScriptHash(sh);
-                receivers.taddr = Some(taddr.encode(&network));
-            }
-            zcash_address::unified::Receiver::Sapling(s) => {
-                let saddr = PaymentAddress::from_bytes(&s)
-                    .ok_or_else(|| anyhow!("invalid Sapling receiver in unified address"))?;
-                receivers.saddr = Some(saddr.encode(&network));
-            }
-            zcash_address::unified::Receiver::Orchard(o) => {
-                let oaddr = orchard::Address::from_raw_address_bytes(&o)
-                    .into_option()
-                    .ok_or_else(|| anyhow!("invalid Orchard receiver in unified address"))?;
-                let oaddr = UnifiedAddress::from_receivers(Some(oaddr), None, None, None, None)
-                    .ok_or_else(|| anyhow!("failed to wrap Orchard receiver"))?;
-                receivers.oaddr = Some(oaddr.encode(&network));
-            }
-            _ => {}
-        }
+    if let Some(TransparentReceiver::Legacy(taddr)) = parsed.transparent() {
+        receivers.taddr = Some(taddr.encode(&network));
+    }
+    if let Some(saddr) = parsed.sapling() {
+        receivers.saddr = Some(saddr.encode(&network));
+    }
+    if let Some(oaddr) = parsed.orchard() {
+        let oaddr = UnifiedAddress::from_receivers(Some(*oaddr), None, None, None, None)
+            .ok_or_else(|| anyhow!("failed to wrap Orchard receiver"))?;
+        receivers.oaddr = Some(oaddr.encode(&network));
     }
 
     Ok(receivers)
@@ -191,6 +227,7 @@ pub enum AddressKind {
     Sapling,
     Unified,
     Tex,
+    PostQuantum,
 }
 
 /// The kind of `address`, or `None` when it is not a valid address of `coin`'s network.
@@ -207,7 +244,10 @@ pub fn address_kind(coin: u8, address: &str) -> Option<AddressKind> {
     {
         Address::Transparent(_) => Some(AddressKind::Transparent),
         Address::Sapling(_) => Some(AddressKind::Sapling),
-        Address::Unified(_) => Some(AddressKind::Unified),
+        Address::Unified(ua) => match validate_unified_address(&ua).ok()? {
+            ValidatedUaKind::PostQuantumOnly => Some(AddressKind::PostQuantum),
+            ValidatedUaKind::Unified => Some(AddressKind::Unified),
+        },
         Address::Tex(_) => Some(AddressKind::Tex),
     }
 }
@@ -222,6 +262,8 @@ pub struct Receivers {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct AddressReceiversDto {
     has_transparent: bool,
+    has_sapling: bool,
+    has_orchard: bool,
 }
 
 /// JSON summary of which receivers `address` carries. Needed because [`address_kind`]
@@ -232,6 +274,8 @@ pub fn address_receivers(coin: u8, address: &str) -> Result<String> {
     let receivers = receivers_of(coin, address)?;
     let dto = AddressReceiversDto {
         has_transparent: receivers.taddr.is_some(),
+        has_sapling: receivers.saddr.is_some(),
+        has_orchard: receivers.oaddr.is_some(),
     };
     Ok(serde_json::to_string(&dto)?)
 }
@@ -240,6 +284,12 @@ pub fn address_receivers(coin: u8, address: &str) -> Result<String> {
 /// an Orchard or Ironwood recipient; `None` for any other address.
 pub fn orchard_only_address(coin: u8, address: &str) -> Option<String> {
     receivers_of(coin, address).ok()?.oaddr
+}
+
+/// Standalone Sapling address encoded from the Sapling receiver of `address` if it is a
+/// unified address carrying a Sapling receiver; `None` for any other address or network.
+pub fn sapling_only_address(coin: u8, address: &str) -> Option<String> {
+    receivers_of(coin, address).ok()?.saddr
 }
 
 /// The `t1…` address a ZIP-320 TEX `address` encodes, which is what the Ledger Zcash app shows
@@ -380,18 +430,54 @@ pub async fn generate_next_receive_address(c: &Coin) -> Result<Option<String>> {
     crate::account::generate_next_receive_address(&c.network(), &mut connection, c.account).await
 }
 
-/// The lowest receive-scope address that is neither used nor in `excluded`, with the coverage
-/// statement describing the same instant; `None` when the account has no transparent key.
+/// The lowest receive-scope address above `min_index_exclusive` that is neither used nor in
+/// `excluded`, with the coverage statement describing the same instant; `None` when the account
+/// has no transparent key.
 ///
 /// `excluded` is a caller contract: every address handed out and not yet seen used belongs in it.
 pub async fn next_unused_receive_address(
     excluded: Vec<String>,
+    min_index_exclusive: Option<u32>,
     c: &Coin,
 ) -> Result<Option<NextUnusedAddress>> {
     let (_guard, mut connection) = locked_connection(c).await?;
 
-    crate::account::next_unused_receive_address(&c.network(), &mut connection, c.account, &excluded)
-        .await
+    crate::account::next_unused_receive_address(
+        &c.network(),
+        &mut connection,
+        c.account,
+        &excluded,
+        min_index_exclusive,
+    )
+    .await
+}
+
+/// Stores every receive-scope address above the highest stored index through `through`, in one
+/// transaction. Returns how many rows it created.
+pub async fn reserve_receive_addresses_through(through: u32, c: &Coin) -> Result<u32> {
+    let (_guard, mut connection) = locked_connection(c).await?;
+
+    crate::account::reserve_receive_addresses_through(
+        &c.network(),
+        &mut connection,
+        c.account,
+        through,
+    )
+    .await
+}
+
+/// The highest receive-scope index stored for the account, used or not.
+pub async fn highest_stored_receive_index(c: &Coin) -> Result<Option<u32>> {
+    let mut connection = c.get_connection().await?;
+
+    crate::db::highest_stored_dindex(&mut connection, c.account, 0).await
+}
+
+/// The highest receive-scope index of the account with history in this database.
+pub async fn highest_used_receive_index(c: &Coin) -> Result<Option<u32>> {
+    let mut connection = c.get_connection().await?;
+
+    crate::db::highest_used_receive_dindex(&mut connection, c.account).await
 }
 
 /// How far the account's transparent address space has been swept, allocating nothing.
@@ -406,6 +492,20 @@ pub async fn transparent_address_balance(c: &Coin, address: &str) -> Result<u64>
     let mut connection = c.get_connection().await?;
 
     crate::db::transparent_address_balance(&mut connection, c.account, address).await
+}
+
+/// The per-pool balance and how many transparent linkability groups hold available ZEC, read
+/// from one snapshot.
+pub async fn balance_and_transparent_groups(
+    confirmations: u32,
+    c: &Coin,
+) -> Result<(PoolBalanceBreakdown, u32)> {
+    let mut connection = c.get_connection().await?;
+    let mut transaction = connection.begin().await?;
+    let balance = calculate_balance_breakdown(&mut transaction, c.account, confirmations).await?;
+    let groups = transparent_groups(&mut transaction, c.account, confirmations).await?;
+    transaction.commit().await?;
+    Ok((balance, groups))
 }
 
 /// Receive-scope derivation index of `address` when it is one of the account's own addresses.
@@ -505,6 +605,10 @@ pub struct Tx {
     pub is_change: bool,
     /// The first output that is not ours; absent until transaction details are fetched.
     pub recipient: Option<String>,
+    /// Net ZEC per pool this account touched here, ordered by pool; sums to `value`.
+    pub pool_values: Vec<(u8, i64)>,
+    /// A kept send proven never mined: nothing left the wallet.
+    pub failed: bool,
 }
 
 pub struct TAddressTxCount {
@@ -848,18 +952,20 @@ pub async fn fetch_address_tx_count(
                 };
 
                 if aggregate {
-                    if let Some(ua) = UnifiedAddress::from_receivers(
-                        o_addr_raw, s_addr_raw, t_addr_raw, None, None,
-                    ) {
-                        results.push(TAddressTxCount {
-                            pool: 0,
-                            address: ua.encode(&network),
-                            scope,
-                            dindex: d,
-                            amount: t_st.0.wrapping_add(s_st.0).wrapping_add(o_st.0),
-                            tx_count: t_st.1.wrapping_add(s_st.1).wrapping_add(o_st.1),
-                            time: t_st.2.max(s_st.2).max(o_st.2),
-                        });
+                    if o_addr_raw.is_some() || s_addr_raw.is_some() {
+                        if let Some(ua) = UnifiedAddress::from_receivers(
+                            o_addr_raw, s_addr_raw, t_addr_raw, None, None,
+                        ) {
+                            results.push(TAddressTxCount {
+                                pool: 0,
+                                address: ua.encode(&network),
+                                scope,
+                                dindex: d,
+                                amount: t_st.0.wrapping_add(s_st.0).wrapping_add(o_st.0),
+                                tx_count: t_st.1.wrapping_add(s_st.1).wrapping_add(o_st.1),
+                                time: t_st.2.max(s_st.2).max(o_st.2),
+                            });
+                        }
                     }
                 } else {
                     if let Some(addr) = t_str {
@@ -1239,6 +1345,7 @@ mod tests {
     use crate::api::sync::{file_backed_coin, LOCK_TEST_SERIAL, SYNCING};
     use crate::db::tests::memory_db;
     use std::time::Duration;
+    use zcash_address::unified::Container as _;
     use zcash_address::unified::{Revision, Uitem};
     use zcash_address::ToAddress;
 
@@ -1627,7 +1734,7 @@ mod tests {
 
         let mut call = tokio::spawn({
             let coin = coin.clone();
-            async move { next_unused_receive_address(vec![], &coin).await }
+            async move { next_unused_receive_address(vec![], None, &coin).await }
         });
 
         for _ in 0..10 {
@@ -1769,5 +1876,161 @@ mod tests {
             .expect("the update did not complete once SYNCING was released")
             .expect("task panicked")
             .expect("update failed");
+    }
+
+    fn main_orchard_address() -> orchard::Address {
+        let (ua, _) = main_addresses();
+        UnifiedAddress::decode(&network_from_coin(MAIN), &ua)
+            .expect("decode ua")
+            .orchard()
+            .copied()
+            .expect("orchard")
+    }
+
+    fn main_transparent_address() -> TransparentAddress {
+        let (_, receivers) = main_addresses();
+        TransparentAddress::decode(&network_from_coin(MAIN), &receivers.taddr.expect("taddr"))
+            .expect("taddr")
+    }
+
+    fn pq_only_ua() -> String {
+        let pq = zcash_address::unified::PqP2shReceiver::from_parts(
+            zcash_address::unified::PqScheme::BONSAI,
+            [0x42; 32],
+        );
+        UnifiedAddress::from_pq_p2sh_receiver(None, pq, None, None).encode(&network_from_coin(MAIN))
+    }
+
+    fn orchard_pq_ua() -> String {
+        let pq = zcash_address::unified::PqP2shReceiver::from_parts(
+            zcash_address::unified::PqScheme::BONSAI,
+            [0x42; 32],
+        );
+        UnifiedAddress::from_pq_p2sh_receiver(Some(main_orchard_address()), pq, None, None)
+            .encode(&network_from_coin(MAIN))
+    }
+
+    fn expiring_height_ua() -> String {
+        UnifiedAddress::from_receivers(
+            Some(main_orchard_address()),
+            None,
+            Some(main_transparent_address()),
+            Some(zcash_protocol::consensus::BlockHeight::from_u32(4_000_000)),
+            None,
+        )
+        .expect("ua")
+        .encode(&network_from_coin(MAIN))
+    }
+
+    fn expiring_time_ua() -> String {
+        UnifiedAddress::from_receivers(
+            Some(main_orchard_address()),
+            None,
+            None,
+            None,
+            Some(1_800_000_000),
+        )
+        .expect("ua")
+        .encode(&network_from_coin(MAIN))
+    }
+
+    fn transparent_only_r2_ua() -> String {
+        UnifiedAddress::from_receivers(None, None, Some(main_transparent_address()), None, None)
+            .expect("ua")
+            .encode(&network_from_coin(MAIN))
+    }
+
+    #[test]
+    fn address_kind_handles_pq_only_combined_expiring_transparent_r2_and_whitespace() {
+        let (unified, _) = main_addresses();
+        let pq_only = pq_only_ua();
+        let combined = orchard_pq_ua();
+
+        assert_eq!(Some(AddressKind::PostQuantum), address_kind(MAIN, &pq_only));
+        assert_eq!(None, address_kind(TEST, &pq_only));
+        assert_eq!(Some(AddressKind::Unified), address_kind(MAIN, &combined));
+        assert_eq!(None, address_kind(MAIN, &expiring_height_ua()));
+        assert_eq!(None, address_kind(MAIN, &expiring_time_ua()));
+        assert_eq!(None, address_kind(MAIN, &transparent_only_r2_ua()));
+        assert_eq!(
+            Some(AddressKind::Unified),
+            address_kind(MAIN, &format!("  {unified}\n"))
+        );
+    }
+
+    #[test]
+    fn address_receivers_and_only_addresses_report_all_pools_and_trim_whitespace() {
+        let (unified, receivers) = main_addresses();
+        let shielded = shielded_only_ua();
+        let combined = orchard_pq_ua();
+        let pq_only = pq_only_ua();
+        let padded = format!("  {unified}\n");
+
+        let full_dto: AddressReceiversDto =
+            serde_json::from_str(&address_receivers(MAIN, &unified).expect("full"))
+                .expect("valid json");
+        assert!(full_dto.has_transparent);
+        assert!(full_dto.has_sapling);
+        assert!(full_dto.has_orchard);
+
+        let shielded_dto: AddressReceiversDto =
+            serde_json::from_str(&address_receivers(MAIN, &shielded).expect("shielded"))
+                .expect("valid json");
+        assert!(!shielded_dto.has_transparent);
+        assert!(shielded_dto.has_sapling);
+        assert!(!shielded_dto.has_orchard);
+
+        let combined_dto: AddressReceiversDto =
+            serde_json::from_str(&address_receivers(MAIN, &combined).expect("combined"))
+                .expect("valid json");
+        assert!(!combined_dto.has_transparent);
+        assert!(!combined_dto.has_sapling);
+        assert!(combined_dto.has_orchard);
+
+        let pq_dto: AddressReceiversDto =
+            serde_json::from_str(&address_receivers(MAIN, &pq_only).expect("pq_only"))
+                .expect("valid json");
+        assert!(!pq_dto.has_transparent);
+        assert!(!pq_dto.has_sapling);
+        assert!(!pq_dto.has_orchard);
+
+        assert_eq!(sapling_only_address(MAIN, &unified), receivers.saddr);
+        assert_eq!(sapling_only_address(MAIN, &combined), None);
+        assert_eq!(
+            sapling_only_address(MAIN, &receivers.taddr.expect("taddr")),
+            None
+        );
+        assert_eq!(
+            sapling_only_address(MAIN, receivers.saddr.as_deref().expect("saddr")),
+            None
+        );
+        assert_eq!(sapling_only_address(TEST, &unified), None);
+
+        assert!(receivers_of(MAIN, &padded).is_ok());
+        assert!(address_receivers(MAIN, &padded).is_ok());
+        assert!(orchard_only_address(MAIN, &padded).is_some());
+        assert_eq!(sapling_only_address(MAIN, &padded), receivers.saddr);
+
+        let pq_receivers = receivers_of(MAIN, &pq_only).expect("pq_only receivers");
+        assert!(pq_receivers.taddr.is_none());
+        assert!(pq_receivers.saddr.is_none());
+        assert!(pq_receivers.oaddr.is_none());
+
+        for rejected in [
+            transparent_only_r2_ua(),
+            expiring_height_ua(),
+            expiring_time_ua(),
+        ] {
+            assert!(
+                receivers_of(MAIN, &rejected).is_err(),
+                "receivers_of must reject {rejected}"
+            );
+            assert!(
+                address_receivers(MAIN, &rejected).is_err(),
+                "address_receivers must reject {rejected}"
+            );
+            assert_eq!(orchard_only_address(MAIN, &rejected), None);
+            assert_eq!(sapling_only_address(MAIN, &rejected), None);
+        }
     }
 }

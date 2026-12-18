@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::{collections::HashMap, fs::File};
 
 use crate::keys::{SaplingDiversifiedAddress, ScopeExt};
 use anyhow::{anyhow, Result};
@@ -10,19 +10,22 @@ use sqlx::{sqlite::SqliteRow, Column, Connection, Row, SqliteConnection, TypeInf
 use tracing::debug;
 use zcash_keys::{
     encoding::AddressCodec,
-    keys::sapling::{DiversifiableFullViewingKey, ExtendedSpendingKey},
+    keys::{
+        sapling::{DiversifiableFullViewingKey, ExtendedSpendingKey},
+        transparent::{AccountPrivKey, AccountPubKey},
+    },
 };
-use zcash_protocol::consensus::NetworkUpgrade;
 use zcash_protocol::consensus::Parameters;
-use zcash_transparent::keys::{AccountPrivKey, AccountPubKey};
+use zcash_protocol::consensus::{NetworkUpgrade, COINBASE_MATURITY_BLOCKS};
 
 use crate::api::account::Folder;
 use crate::api::account::TAddressTxCount;
 use crate::api::account::{Account, Memo, Tx};
 use crate::api::coin::{get_connect_options, password_key_pragma, Network};
 use crate::api::sync::{Balance, PoolBalance, PoolBalanceBreakdown};
-use crate::pay::fee::cost_per_action;
-use crate::pay::pool::{PoolMask, NUM_POOLS};
+use crate::pay::fee::{cost_per_action, revision_3, TransparentCounts, MAX_PQ_INPUTS};
+use crate::pay::pool::{PoolMask, PQ_SOURCE};
+use crate::pay::solve::{self, best_pq_prefix, Rules, N_POOLS};
 use crate::sync::BlockHeader;
 use crate::{api::account::TxNote, tiu};
 
@@ -100,7 +103,12 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
 
     // `create_schema` runs on every open (api/coin.rs), so a swallowed failure here would leave
     // an existing database without the columns and make every later query referencing them fail.
-    migrate_address_columns(connection).await?;
+    migrate_columns(
+        connection,
+        "transparent_address_accounts",
+        &TRANSPARENT_ADDRESS_COLUMNS,
+    )
+    .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS sapling_accounts(
@@ -167,6 +175,7 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     )
     .execute(&mut *connection)
     .await?;
+    migrate_columns(connection, "notes", &NOTE_COLUMNS).await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS spends(
@@ -195,6 +204,7 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     )
     .execute(&mut *connection)
     .await?;
+    migrate_columns(connection, "transactions", &TRANSACTION_COLUMNS).await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS witnesses(
@@ -468,6 +478,51 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     let _ = sqlx::query("ALTER TABLE pending_txs ADD COLUMN expiry_height INTEGER")
         .execute(&mut *connection)
         .await;
+    migrate_columns(connection, "pending_txs", &PENDING_TX_COLUMNS).await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS failed_sends (
+        account INTEGER NOT NULL,
+        txid BLOB NOT NULL,
+        height INTEGER NOT NULL,
+        time INTEGER NOT NULL,
+        recipients TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        source_pool INTEGER NOT NULL,
+        UNIQUE (account, txid))",
+    )
+    .execute(&mut *connection)
+    .await?;
+
+    // A payment to a TEX address sent in two steps: the parent pays `amount + fee` to output
+    // `vout` at ephemeral address `ephemeral_index`, the child forwards `amount` to `recipient`.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS zip320_payments (
+        account INTEGER NOT NULL,
+        parent_txid BLOB NOT NULL,
+        child_txid BLOB NOT NULL,
+        vout INTEGER NOT NULL,
+        recipient TEXT NOT NULL,
+        ephemeral_index INTEGER NOT NULL,
+        amount INTEGER NOT NULL,
+        fee INTEGER NOT NULL,
+        expiry INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'failed')),
+        UNIQUE (account, parent_txid))",
+    )
+    .execute(&mut *connection)
+    .await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS sent_addresses (
+        account INTEGER NOT NULL,
+        txid BLOB NOT NULL,
+        address TEXT NOT NULL,
+        receiver TEXT NOT NULL,
+        UNIQUE (account, txid, receiver))",
+    )
+    .execute(&mut *connection)
+    .await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS pending_spend_inputs (
@@ -480,8 +535,29 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     .execute(&mut *connection)
     .await?;
 
+    // What an own unconfirmed send `txid` pays back to the account, per pool. `owner_txid` is the
+    // send whose reservation holds the inputs: a ZIP 320 child's is its parent.
     sqlx::query(
-        "CREATE VIEW IF NOT EXISTS active_pending_spend_inputs AS
+        "CREATE TABLE IF NOT EXISTS pending_send_returns (
+        account INTEGER NOT NULL,
+        owner_txid BLOB NOT NULL,
+        txid BLOB NOT NULL,
+        pool INTEGER NOT NULL,
+        value INTEGER NOT NULL,
+        PRIMARY KEY (account, txid, pool))",
+    )
+    .execute(&mut *connection)
+    .await?;
+
+    // Recreated on every open, so an edit reaches databases that already hold the view. A send
+    // spending a post-quantum coin holds its inputs until that address's own walk passed the
+    // margin `never_mined` waits for: the sync height says nothing about it.
+    let mut db_tx = connection.begin().await?;
+    sqlx::query("DROP VIEW IF EXISTS active_pending_spend_inputs")
+        .execute(&mut *db_tx)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE VIEW active_pending_spend_inputs AS
         SELECT p.account, p.nullifier, p.owner_txid, p.expiry_height
         FROM pending_spend_inputs p
         WHERE p.expiry_height = 0
@@ -489,7 +565,29 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
                 SELECT MIN(s.height)
                 FROM sync_heights s
                 WHERE s.account = p.account
-            ), 0)",
+            ), 0)
+            OR EXISTS (SELECT 1 FROM pending_spend_inputs q
+                JOIN notes n ON n.account = q.account AND n.nullifier = q.nullifier
+                JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress AND ta.scope = 3
+                WHERE q.account = p.account AND q.owner_txid = p.owner_txid
+                    AND COALESCE(ta.backfilled_height, 0) < p.expiry_height + {})",
+        crate::api::pay::DEFAULT_CONFIRMATIONS
+    )))
+    .execute(&mut *db_tx)
+    .await?;
+    db_tx.commit().await?;
+
+    // An ephemeral output of an own payment belongs to its ZIP 320 child until a check past the
+    // pair's shared expiry found it unspent, or a node answered that the child can never be mined.
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS hidden_ephemeral_notes AS
+        SELECT n.id_note
+        FROM notes n
+        JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress AND ta.scope = 2
+        JOIN transactions t ON t.id_tx = n.tx
+        WHERE NOT ta.released
+            AND EXISTS (SELECT 1 FROM spends s WHERE s.tx = n.tx AND s.account = n.account)
+            AND NOT COALESCE(ta.checked_height > t.expiry_height, FALSE)",
     )
     .execute(&mut *connection)
     .await?;
@@ -672,16 +770,45 @@ async fn has_column(connection: &mut SqliteConnection, table: &str, name: &str) 
 /// walk. `seen_used`: whether any window ever proved the address used; existing rows are
 /// classified by their notes and spends alone. `catch_up_owed_through`: the highest height at
 /// which the row is known to have history the database does not hold, NULL when nothing is owed.
-const TRANSPARENT_ADDRESS_COLUMNS: [(&str, &str); 3] = [
+/// The rest serve ephemeral (scope 2) rows: `exposed_height`, `next_check_time` (epoch seconds of
+/// the next scheduled check), `checked_height` (tip of the last completed check) and `released`
+/// (a node answered that the ZIP 320 child spending the address's output can never be mined).
+const TRANSPARENT_ADDRESS_COLUMNS: [(&str, &str); 7] = [
     ("backfilled_height", "INTEGER"),
     ("seen_used", "BOOL NOT NULL DEFAULT FALSE"),
     ("catch_up_owed_through", "INTEGER"),
+    ("exposed_height", "INTEGER"),
+    ("next_check_time", "INTEGER"),
+    ("checked_height", "INTEGER"),
+    ("released", "BOOL NOT NULL DEFAULT FALSE"),
 ];
 
-async fn migrate_address_columns(connection: &mut SqliteConnection) -> Result<()> {
-    for (name, definition) in TRANSPARENT_ADDRESS_COLUMNS {
-        if !has_column(&mut *connection, "transparent_address_accounts", name).await? {
-            add_address_column(&mut *connection, name, definition).await?;
+/// Outputs of a coinbase transaction, which mature after `COINBASE_MATURITY_BLOCKS`.
+const NOTE_COLUMNS: [(&str, &str); 1] = [("coinbase", "BOOL NOT NULL DEFAULT FALSE")];
+
+/// NULL until the transaction's details are stored.
+const TRANSACTION_COLUMNS: [(&str, &str); 1] = [("expiry_height", "INTEGER")];
+
+/// A `deliver` send is resent until mined; the rest is its summary, kept for a failed record:
+/// `recipients` (JSON array), the `amount` they receive, the pool it spent most from, and the
+/// reservation `time`.
+const PENDING_TX_COLUMNS: [(&str, &str); 6] = [
+    ("raw", "BLOB"),
+    ("deliver", "BOOL NOT NULL DEFAULT FALSE"),
+    ("recipients", "TEXT"),
+    ("amount", "INTEGER"),
+    ("source_pool", "INTEGER"),
+    ("time", "INTEGER"),
+];
+
+async fn migrate_columns(
+    connection: &mut SqliteConnection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<()> {
+    for (name, definition) in columns {
+        if !has_column(&mut *connection, table, name).await? {
+            add_column(&mut *connection, table, name, definition).await?;
         }
     }
 
@@ -690,18 +817,19 @@ async fn migrate_address_columns(connection: &mut SqliteConnection) -> Result<()
 
 /// `BEGIN IMMEDIATE` serializes concurrent openers; the loser then sees the winner's column and
 /// skips an `ALTER TABLE` that would fail an otherwise valid wallet open.
-async fn add_address_column(
+async fn add_column(
     connection: &mut SqliteConnection,
+    table: &str,
     name: &str,
     definition: &str,
 ) -> Result<()> {
     let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
-    if has_column(&mut tx, "transparent_address_accounts", name).await? {
+    if has_column(&mut tx, table, name).await? {
         return Ok(());
     }
-    // Both values are literals at the call sites; ALTER TABLE takes no bind parameters.
+    // All three are literals at the call sites; ALTER TABLE takes no bind parameters.
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "ALTER TABLE transparent_address_accounts ADD COLUMN {name} {definition}"
+        "ALTER TABLE {table} ADD COLUMN {name} {definition}"
     )))
     .execute(&mut *tx)
     .await?;
@@ -1296,6 +1424,63 @@ pub async fn highest_stored_dindex(
     Ok(highest)
 }
 
+/// The transparent scope of ZIP 320 ephemeral addresses.
+pub const EPHEMERAL_SCOPE: u32 = 2;
+/// Unexposed ephemeral indices kept past the last used one (the reference wallet's gap limit).
+pub const EPHEMERAL_GAP: u32 = 10;
+
+/// The highest ephemeral index an account may hand out, given its highest used one.
+pub fn ephemeral_gap_end(last_used: Option<u32>) -> u32 {
+    last_used.map_or(EPHEMERAL_GAP - 1, |used| used + EPHEMERAL_GAP)
+}
+
+/// The highest used and the highest exposed-or-used ephemeral index of `account`.
+pub async fn ephemeral_high_water(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<(Option<u32>, Option<u32>)> {
+    let high_water = sqlx::query_as(
+        "SELECT MAX(CASE WHEN seen_used THEN dindex END),
+            MAX(CASE WHEN seen_used OR exposed_height IS NOT NULL THEN dindex END)
+        FROM transparent_address_accounts WHERE account = ? AND scope = 2",
+    )
+    .bind(account)
+    .fetch_one(&mut *connection)
+    .await?;
+
+    Ok(high_water)
+}
+
+/// Marks every ephemeral row of `account` that an own transaction's output or a check's note
+/// reached as used and exposed. Reads the whole history, so the order in which details arrive
+/// does not matter. `true` when a row changed.
+pub async fn mark_ephemeral_addresses_used(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<bool> {
+    let marked = sqlx::query(
+        "WITH seen AS (
+            SELECT ta.id_taddress, MIN(activity.height) AS height
+            FROM transparent_address_accounts ta
+            JOIN (SELECT o.address, NULL AS taddress, o.height FROM outputs o WHERE o.account = ?1
+                UNION ALL SELECT NULL, n.taddress, n.height FROM notes n WHERE n.account = ?1)
+                activity ON activity.address = ta.address OR activity.taddress = ta.id_taddress
+            WHERE ta.account = ?1 AND ta.scope = 2
+            GROUP BY ta.id_taddress)
+        UPDATE transparent_address_accounts
+        SET seen_used = TRUE,
+            exposed_height = COALESCE(exposed_height, (SELECT height FROM seen
+                WHERE seen.id_taddress = transparent_address_accounts.id_taddress))
+        WHERE id_taddress IN (SELECT id_taddress FROM seen)
+            AND (NOT seen_used OR exposed_height IS NULL)",
+    )
+    .bind(account)
+    .execute(&mut *connection)
+    .await?;
+
+    Ok(marked.rows_affected() > 0)
+}
+
 /// The scope and derivation index of a stored address, given its id — the two coordinates
 /// `advance_backfilled_height`'s uniqueness key needs, for callers that only kept the id.
 pub async fn taddress_scope_dindex(
@@ -1571,7 +1756,8 @@ pub async fn list_accounts(connection: &mut SqliteConnection, coin: u8) -> Resul
         unspent AS (SELECT a.*
                 FROM notes a
                 LEFT JOIN spends b ON a.id_note = b.id_note
-                WHERE b.id_note IS NULL AND a.id_asset IS NULL)
+                WHERE b.id_note IS NULL AND a.id_asset IS NULL
+                    AND a.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes))
         SELECT id_account, a.name, seed, passphrase, aindex, dindex,
         icon, birth, use_internal, a.position, hidden, saved, enabled, internal,
         sh.height, COALESCE(hdr.time, 0), COALESCE(SUM(unspent.value), 0) AS balance,
@@ -1653,6 +1839,22 @@ pub async fn delete_account(connection: &mut SqliteConnection, account: u32) -> 
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM pending_txs WHERE account = ?")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM pending_send_returns WHERE account = ?")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM failed_sends WHERE account = ?")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM zip320_payments WHERE account = ?")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM sent_addresses WHERE account = ?")
         .bind(account)
         .execute(&mut *tx)
         .await?;
@@ -1808,10 +2010,139 @@ const OWNED_UNSPENT_ZEC_NOTES: &str = "FROM notes n
         LEFT JOIN active_pending_spend_inputs p
             ON p.account = n.account
             AND p.nullifier = n.nullifier
-        WHERE n.account = ?1 AND n.id_asset IS NULL AND s.id_note IS NULL";
+        WHERE n.account = ?1 AND n.id_asset IS NULL AND s.id_note IS NULL
+            AND n.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)";
 
-/// A note counts as available only when confirmed against `?2`, unlocked and unreserved.
-const AVAILABLE_NOTE: &str = "n.height <= ?2 AND NOT n.locked AND p.nullifier IS NULL";
+/// Own unconfirmed sends the database still fully backs: every input their active reservation
+/// holds is an unspent note, no step of the package is mined, and no more is paid back than those
+/// inputs hold, which an expired reservation's empty input set never does. `?1` is the account.
+const WHOLE_SENDS: &str = "SELECT r.owner_txid FROM pending_send_returns r
+        WHERE r.account = ?1
+        GROUP BY r.owner_txid
+        HAVING NOT EXISTS (SELECT 1 FROM active_pending_spend_inputs i
+                LEFT JOIN notes n ON n.account = i.account AND n.nullifier = i.nullifier
+                LEFT JOIN spends s ON s.id_note = n.id_note
+                WHERE i.account = ?1 AND i.owner_txid = r.owner_txid
+                    AND (n.id_note IS NULL OR s.id_note IS NOT NULL))
+            AND NOT EXISTS (SELECT 1 FROM transactions t
+                WHERE t.account = ?1 AND (t.txid = r.owner_txid OR t.txid IN (
+                    SELECT q.txid FROM pending_send_returns q
+                    WHERE q.account = ?1 AND q.owner_txid = r.owner_txid)))
+            AND SUM(r.value) <= (SELECT COALESCE(SUM(n.value), 0)
+                FROM active_pending_spend_inputs i
+                JOIN notes n ON n.account = i.account AND n.nullifier = i.nullifier
+                WHERE i.account = ?1 AND i.owner_txid = r.owner_txid AND n.id_asset IS NULL)";
+
+/// A post-quantum coin: a pool 0 note of the account's scope-3 address.
+pub(crate) const PQ_NOTE: &str = "EXISTS (SELECT 1 FROM transparent_address_accounts ta
+        WHERE ta.id_taddress = n.taddress AND ta.scope = 3)";
+
+/// The pool of note `n` as balances and history report it: a post-quantum coin under its own.
+pub(crate) fn logical_pool() -> String {
+    format!("CASE WHEN {PQ_NOTE} THEN {PQ_SOURCE} ELSE n.pool END")
+}
+
+/// The ephemeral address id of a note's address, NULL for any other address: a transparent
+/// input set may hold one ephemeral address or only non-ephemeral ones.
+const LINKABILITY_GROUP: &str = "(SELECT ta.id_taddress FROM transparent_address_accounts ta
+        WHERE ta.id_taddress = n.taddress AND ta.scope = 2)";
+
+/// Keeps only the transparent items of the most valuable linkability group (`None` = every
+/// non-ephemeral address, `Some(id)` = one ephemeral address); a tie keeps the non-ephemeral group.
+pub(crate) fn keep_largest_transparent_group<T>(
+    items: &mut Vec<T>,
+    group: impl Fn(&T) -> Option<u32>,
+    value: impl Fn(&T) -> u64,
+) {
+    let mut totals = HashMap::<Option<u32>, u64>::new();
+    for item in items.iter() {
+        *totals.entry(group(item)).or_default() += value(item);
+    }
+    let largest = totals
+        .into_iter()
+        .max_by_key(|(group, total)| (*total, group.is_none(), *group))
+        .map(|(group, _)| group);
+    items.retain(|item| Some(group(item)) == largest);
+}
+
+/// Available ZEC notes as (pool, transparent linkability group, value) at or above `min_value`.
+async fn available_zec_by_group(
+    connection: &mut SqliteConnection,
+    account: u32,
+    confirmed_height: u32,
+    min_value: u64,
+) -> Result<Vec<(u8, Option<u32>, i64)>> {
+    let query = format!(
+        "SELECT n.pool, CASE WHEN n.pool = 0 THEN {LINKABILITY_GROUP} END AS grp, n.value
+        {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE} AND n.value >= ?3 AND NOT {PQ_NOTE}"
+    );
+    // Interpolates only the SQL constants above; values are bound.
+    let rows = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(account)
+        .bind(confirmed_height)
+        .bind(min_value as i64)
+        .fetch_all(connection)
+        .await?;
+    Ok(rows)
+}
+
+/// How many transparent linkability groups hold available ZEC: more than one once released
+/// ephemeral funds sit beside the account's other transparent funds.
+pub async fn transparent_groups(
+    connection: &mut SqliteConnection,
+    account: u32,
+    confirmations: u32,
+) -> Result<u32> {
+    let confirmed_height = confirmed_height(&mut *connection, account, confirmations).await?;
+    let notes = available_zec_by_group(connection, account, confirmed_height, 0).await?;
+    let groups: std::collections::HashSet<Option<u32>> = notes
+        .iter()
+        .filter(|(pool, ..)| *pool == 0)
+        .map(|(_, group, _)| *group)
+        .collect();
+    Ok(groups.len() as u32)
+}
+
+/// Available ZEC notes as (pool, value) at or above `min_value`, the transparent pool narrowed
+/// to its largest linkability group.
+async fn available_zec_notes(
+    connection: &mut SqliteConnection,
+    account: u32,
+    confirmed_height: u32,
+    min_value: u64,
+) -> Result<Vec<(u8, u64)>> {
+    let rows = available_zec_by_group(connection, account, confirmed_height, min_value).await?;
+    let (mut transparent, shielded): (Vec<_>, Vec<_>) =
+        rows.into_iter().partition(|(pool, ..)| *pool == 0);
+    keep_largest_transparent_group(&mut transparent, |row| row.1, |row| row.2 as u64);
+    Ok(transparent
+        .into_iter()
+        .chain(shielded)
+        .map(|(pool, _, value)| (pool, value as u64))
+        .collect())
+}
+
+/// Confirmed against `?2`, and a coinbase output only once mature: see `is_mature`.
+macro_rules! confirmed_note {
+    () => {
+        "(n.height <= ?2 AND (NOT n.coinbase OR n.height + 100 <= ?2 + 1))"
+    };
+}
+const _: () = assert!(COINBASE_MATURITY_BLOCKS == 100);
+const CONFIRMED_NOTE: &str = confirmed_note!();
+
+/// A note counts as available only when confirmed, unlocked and unreserved.
+const AVAILABLE_NOTE: &str = concat!(
+    confirmed_note!(),
+    " AND NOT n.locked AND p.nullifier IS NULL"
+);
+
+/// Whether a note at `height` may be spent by a transaction built on `confirmed_height`: a
+/// coinbase output only from `COINBASE_MATURITY_BLOCKS` after its block.
+pub(crate) fn is_mature(coinbase: bool, height: u32, confirmed_height: u32) -> bool {
+    !coinbase
+        || height.saturating_add(COINBASE_MATURITY_BLOCKS) <= confirmed_height.saturating_add(1)
+}
 
 pub async fn confirmed_height(
     connection: &mut SqliteConnection,
@@ -1832,8 +2163,11 @@ pub async fn calculate_balance(
     let mut balance = PoolBalance(vec![0, 0, 0, 0]);
     let height = height.unwrap_or(u32::MAX);
 
+    // A hidden ephemeral note and its child's spend of it both stay out.
     let mut rows = sqlx::query("
-    WITH N AS (SELECT value, pool, height FROM notes WHERE account = ?1 AND id_asset IS NULL UNION ALL SELECT s.value, s.pool, s.height FROM spends s JOIN notes n ON s.id_note = n.id_note WHERE s.account = ?1 AND n.id_asset IS NULL)
+    WITH visible AS (SELECT * FROM notes WHERE account = ?1 AND id_asset IS NULL
+        AND id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)),
+    N AS (SELECT value, pool, height FROM visible UNION ALL SELECT s.value, s.pool, s.height FROM spends s JOIN visible n ON s.id_note = n.id_note WHERE s.account = ?1)
     SELECT pool, SUM(value) FROM N WHERE height <= ?2 GROUP BY pool")
         .bind(account)
         .bind(height)
@@ -1858,15 +2192,17 @@ pub async fn calculate_balance_breakdown(
 ) -> Result<PoolBalanceBreakdown> {
     let confirmed_height = confirmed_height(&mut *connection, account, confirmations).await?;
 
-    let mut balance = PoolBalanceBreakdown(vec![Balance::default(); NUM_POOLS]);
+    let mut balance = PoolBalanceBreakdown(vec![Balance::default(); PQ_SOURCE as usize + 1]);
+    let logical_pool = logical_pool();
     let query = format!(
-        "SELECT n.pool,
+        "SELECT {logical_pool} AS logical_pool,
             SUM(CASE WHEN {AVAILABLE_NOTE} THEN n.value ELSE 0 END),
-            SUM(CASE WHEN n.height <= ?2 AND (n.locked OR p.nullifier IS NOT NULL) THEN n.value ELSE 0 END),
-            SUM(CASE WHEN n.height > ?2 AND n.scope = 1 THEN n.value ELSE 0 END),
-            SUM(CASE WHEN n.height > ?2 AND (n.scope IS NULL OR n.scope <> 1) THEN n.value ELSE 0 END)
+            SUM(CASE WHEN {CONFIRMED_NOTE} AND (n.locked OR p.nullifier IS NOT NULL) THEN n.value ELSE 0 END),
+            SUM(CASE WHEN NOT {CONFIRMED_NOTE} AND n.scope = 1 THEN n.value ELSE 0 END),
+            SUM(CASE WHEN NOT {CONFIRMED_NOTE} AND (n.scope IS NULL OR n.scope <> 1) THEN n.value ELSE 0 END)
         {OWNED_UNSPENT_ZEC_NOTES}
-        GROUP BY n.pool"
+            AND (p.owner_txid IS NULL OR p.owner_txid NOT IN ({WHOLE_SENDS}))
+        GROUP BY logical_pool"
     );
     // Interpolates only the SQL constants above; values are bound.
     let mut rows = sqlx::query(sqlx::AssertSqlSafe(query))
@@ -1881,7 +2217,7 @@ pub async fn calculate_balance_breakdown(
                 row.get::<i64, _>(4),
             )
         })
-        .fetch(connection);
+        .fetch(&mut *connection);
     while let Some((pool, available, locked, change_pending, value_pending)) =
         rows.try_next().await?
     {
@@ -1892,6 +2228,20 @@ pub async fn calculate_balance_breakdown(
             value_pending: value_pending as u64,
         };
     }
+    drop(rows);
+
+    // What a whole send pays back stands in for its inputs until a block shows the real notes.
+    let returns: Vec<(u8, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT pool, SUM(value) FROM pending_send_returns
+        WHERE account = ?1 AND owner_txid IN ({WHOLE_SENDS})
+        GROUP BY pool"
+    )))
+    .bind(account)
+    .fetch_all(connection)
+    .await?;
+    for (pool, value) in returns {
+        balance.0[pool as usize].change_pending += value as u64;
+    }
 
     Ok(balance)
 }
@@ -1901,7 +2251,7 @@ pub async fn fetch_txs(connection: &mut SqliteConnection, account: u32) -> Resul
     // join transactions with v by id_tx and filter by account
     // order by height desc to get latest transactions first
     tracing::debug!("fetch_txs: starting for account {}", account);
-    let transactions = sqlx::query(
+    let mut transactions = sqlx::query(
         "SELECT t.id_tx, t.txid, t.height, t.time, t.value, t.tpe, c.name, t.zsa_value, t.price, t.asset_id,
             a.asset_name, a.asset_desc_hash,
             COALESCE(NULLIF(um.user_memo, ''), (SELECT m.memo_text FROM memos m
@@ -1916,7 +2266,9 @@ pub async fn fetch_txs(connection: &mut SqliteConnection, account: u32) -> Resul
                 WHERE n.account = t.account AND n.tx = t.id_tx AND n.id_asset IS NULL) as received_count,
             (SELECT COUNT(*) FROM notes n
                 WHERE n.account = t.account AND n.tx = t.id_tx AND n.id_asset IS NULL AND n.scope = 1) as change_count,
-            (SELECT o.address FROM outputs o
+            (SELECT COALESCE(sa.address, o.address) FROM outputs o
+                LEFT JOIN sent_addresses sa ON sa.account = o.account AND sa.txid = t.txid
+                    AND sa.receiver = o.address
                 WHERE o.account = t.account AND o.tx = t.id_tx AND NOT EXISTS (
                     SELECT 1 FROM notes n
                     WHERE n.account = o.account AND n.tx = o.tx AND n.pool = o.pool AND n.value = o.value)
@@ -1979,12 +2331,57 @@ pub async fn fetch_txs(connection: &mut SqliteConnection, account: u32) -> Resul
             total_received: total_received as u64,
             is_change: received_count > 0 && received_count == change_count,
             recipient,
+            pool_values: Vec::new(),
+            failed: false,
         }
     })
     .fetch_all(&mut *connection)
     .await?;
+    let mut pool_values = fetch_pool_values(connection, account).await?;
+    for tx in transactions.iter_mut() {
+        tx.pool_values = pool_values.remove(&tx.id).unwrap_or_default();
+    }
+    crate::pay::zip320::merge_payments(connection, account, &mut transactions).await?;
+    let failed = crate::pay::delivery::failed_sends(connection, account).await?;
+    transactions.extend(failed.into_iter().map(Tx::from));
+    transactions.sort_by_key(|tx| std::cmp::Reverse(tx.height));
     tracing::debug!("fetch_txs: completed with {} txs", transactions.len());
     Ok(transactions)
+}
+
+/// The rows `summarize_tx` sums into `transactions.value`, split by pool.
+async fn fetch_pool_values(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<HashMap<u32, Vec<(u8, i64)>>> {
+    let logical_pool = logical_pool();
+    let query = format!(
+        "SELECT tx, pool, SUM(value) FROM (
+            SELECT n.tx, {logical_pool} AS pool, n.value
+                FROM notes n WHERE n.account = ?1 AND n.id_asset IS NULL
+            UNION ALL
+            SELECT s.tx, {logical_pool} AS pool, s.value
+                FROM spends s JOIN notes n ON n.id_note = s.id_note
+                WHERE s.account = ?1 AND n.id_asset IS NULL)
+        GROUP BY tx, pool ORDER BY tx, pool"
+    );
+    // Interpolates only the SQL constants above; values are bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(account)
+        .map(|row: SqliteRow| {
+            (
+                row.get::<u32, _>(0),
+                row.get::<u8, _>(1),
+                row.get::<i64, _>(2),
+            )
+        })
+        .fetch_all(&mut *connection)
+        .await?;
+    let mut by_tx: HashMap<u32, Vec<(u8, i64)>> = HashMap::new();
+    for (tx, pool, value) in rows {
+        by_tx.entry(tx).or_default().push((pool, value));
+    }
+    Ok(by_tx)
 }
 
 pub async fn get_memos(pool: &mut SqliteConnection, account: u32) -> Result<Vec<Memo>> {
@@ -2257,7 +2654,8 @@ pub async fn transparent_address_balance(
         JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress
         LEFT JOIN spends s ON s.id_note = n.id_note
         WHERE n.account = ?1 AND n.pool = 0 AND n.id_asset IS NULL
-            AND s.id_note IS NULL AND ta.address = ?2",
+            AND s.id_note IS NULL AND ta.address = ?2
+            AND n.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)",
     )
     .bind(account)
     .bind(address)
@@ -2340,22 +2738,67 @@ pub async fn transparent_address_is_used(
     account: u32,
     address: &str,
 ) -> Result<bool> {
-    let used: bool = sqlx::query_scalar(
-        "WITH n AS (
-        SELECT account, taddress FROM notes WHERE pool = 0 UNION ALL
-        SELECT n.account, n.taddress FROM spends s JOIN notes n ON s.id_note = n.id_note AND s.account = n.account WHERE s.pool = 0)
+    let used: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{TRANSPARENT_ACTIVITY}
         SELECT EXISTS(
         SELECT 1 FROM transparent_address_accounts ta
-        WHERE ta.account = ?1 AND ta.address = ?2
-        AND (ta.seen_used OR EXISTS(
-            SELECT 1 FROM n WHERE n.account = ta.account AND n.taddress = ta.id_taddress)))",
-    )
+        WHERE ta.account = ?1 AND ta.address = ?2 AND {TRANSPARENT_ROW_IS_USED})"
+    )))
     .bind(account)
     .bind(address)
     .fetch_one(&mut *connection)
     .await?;
 
     Ok(used)
+}
+
+/// The notes-union-spends CTE `n` that [`TRANSPARENT_ROW_IS_USED`] reads.
+const TRANSPARENT_ACTIVITY: &str = "WITH n AS (
+        SELECT account, taddress FROM notes WHERE pool = 0 UNION ALL
+        SELECT n.account, n.taddress FROM spends s JOIN notes n ON s.id_note = n.id_note AND s.account = n.account WHERE s.pool = 0)";
+
+/// [`transparent_address_is_used`]'s definition of "used", for a row aliased `ta`.
+const TRANSPARENT_ROW_IS_USED: &str = "(ta.seen_used OR EXISTS(
+            SELECT 1 FROM n WHERE n.account = ta.account AND n.taddress = ta.id_taddress))";
+
+/// The highest receive-scope index of `account` that [`transparent_address_is_used`] calls used.
+pub async fn highest_used_receive_dindex(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<Option<u32>> {
+    let highest: Option<u32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{TRANSPARENT_ACTIVITY}
+        SELECT MAX(ta.dindex) FROM transparent_address_accounts ta
+        WHERE ta.account = ?1 AND ta.scope = 0 AND {TRANSPARENT_ROW_IS_USED}"
+    )))
+    .bind(account)
+    .fetch_one(&mut *connection)
+    .await?;
+
+    Ok(highest)
+}
+
+/// How many stored receive or change addresses of `account` with a dindex in `[from, to)` are
+/// used. Ephemeral addresses are not part of discovery.
+pub async fn count_used_transparent_addresses(
+    connection: &mut SqliteConnection,
+    account: u32,
+    from: u32,
+    to: u32,
+) -> Result<u32> {
+    let count: u32 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{TRANSPARENT_ACTIVITY}
+        SELECT COUNT(*) FROM transparent_address_accounts ta
+        WHERE ta.account = ?1 AND ta.scope < 2 AND ta.dindex >= ?2 AND ta.dindex < ?3
+        AND {TRANSPARENT_ROW_IS_USED}"
+    )))
+    .bind(account)
+    .bind(from)
+    .bind(to)
+    .fetch_one(&mut *connection)
+    .await?;
+
+    Ok(count)
 }
 
 pub async fn fetch_transparent_address_tx_count(
@@ -2572,6 +3015,35 @@ pub async fn store_pending_tx(
     Ok(())
 }
 
+/// Remembers the addresses a transaction was sent to, keyed by the receivers its outputs are
+/// stored under: the chain only reveals the receiver an output paid, not the address entered.
+pub async fn store_sent_addresses(
+    connection: &mut SqliteConnection,
+    account: u32,
+    network: &Network,
+    txid: &[u8],
+    addresses: &[String],
+) -> Result<()> {
+    let mut tx = connection.begin().await?;
+    for address in addresses {
+        let address = address.trim();
+        for (receiver, _) in crate::memo::expand_address_to_receivers_with_pool(address, network)? {
+            sqlx::query(
+                "INSERT INTO sent_addresses(account, txid, address, receiver)
+                VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+            )
+            .bind(account)
+            .bind(txid)
+            .bind(address)
+            .bind(receiver)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn set_user_memo(
     connection: &mut SqliteConnection,
     account: u32,
@@ -2721,14 +3193,8 @@ pub async fn max_spendable(connection: &mut SqliteConnection, account: u32) -> R
         crate::api::pay::DEFAULT_CONFIRMATIONS,
     )
     .await?;
-    let query = format!("SELECT SUM(n.value) {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE}");
-    // Interpolates only the SQL constants above; values are bound.
-    let (amount,): (Option<u64>,) = sqlx::query_as(sqlx::AssertSqlSafe(query))
-        .bind(account)
-        .bind(confirmed_height)
-        .fetch_one(connection)
-        .await?;
-    Ok(amount.unwrap_or_default())
+    let available = available_zec_notes(connection, account, confirmed_height, 0).await?;
+    Ok(available.iter().map(|(_, value)| value).sum())
 }
 
 /// The marginal fee a transaction built now pays, as far as this account has synced.
@@ -2744,7 +3210,9 @@ pub(crate) async fn next_block_cost(
 }
 
 /// A conservative lower bound on what is spendable from `pools`, fundable for ANY
-/// single recipient pool. Not the exact maximum: a same-pool send can afford more.
+/// consensus-eligible single recipient pool (under ZIP 219 / NU8+, Sapling recipients cannot
+/// receive net inflows from non-Sapling pools). Not the exact maximum: a same-pool send can
+/// afford more.
 pub async fn max_spendable_from_pools(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -2754,51 +3222,97 @@ pub async fn max_spendable_from_pools(
 ) -> Result<u64> {
     let confirmed_height = confirmed_height(&mut *connection, account, confirmations).await?;
     let cost = next_block_cost(network, &mut *connection, account).await?;
-    let query = format!(
-        "SELECT n.pool, SUM(n.value), COUNT(*)
-        {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE} AND n.value >= ?3
-        GROUP BY n.pool"
-    );
-    // Interpolates only the SQL constants above; values are bound.
-    let mut rows = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(account)
-        .bind(confirmed_height)
-        .bind(cost as i64)
-        .map(|row: SqliteRow| {
-            (
-                row.get::<u8, _>(0),
-                row.get::<i64, _>(1),
-                row.get::<i64, _>(2),
-            )
-        })
-        .fetch(connection);
+    let revision_3 = revision_3(network, confirmed_height.saturating_add(1));
+    let mut candidates = available_zec_notes(connection, account, confirmed_height, cost).await?;
+    candidates.retain(|(pool, _)| pools.has_pool(*pool));
+    if pools.has_pool(PQ_SOURCE) {
+        let pq = available_pq_coins(connection, account, confirmed_height, cost).await?;
+        candidates.extend(pq.into_iter().map(|value| (PQ_SOURCE, value)));
+    }
+    let spent = spendable_within_relay_size(&candidates, Rules::new(cost, revision_3));
 
     let mut available = 0u64;
-    let mut actions = 0u64;
-    while let Some((pool, value, count)) = rows.try_next().await? {
-        if !pools.has_pool(pool) {
-            continue;
-        }
-        available += value as u64;
-        // A shielded bundle is padded to two logical actions (ZIP-317);
-        // transparent inputs are counted one by one.
-        actions += if pool == 0 {
-            count as u64
+    let mut counts = [0u64; N_POOLS];
+    let mut pq_coins = vec![];
+    for note in spent {
+        if note.pool == PQ_SOURCE {
+            pq_coins.push(note.amount);
         } else {
-            (count as u64).max(2)
-        };
+            available += note.amount;
+            counts[note.pool as usize] += 1;
+        }
     }
+    // A shielded bundle is padded to two logical actions (ZIP-317);
+    // transparent inputs are counted one by one.
+    let actions: u64 = counts
+        .iter()
+        .enumerate()
+        .map(|(pool, &count)| match (pool, count) {
+            (_, 0) => 0,
+            (0, count) => count,
+            (_, count) => count.max(2),
+        })
+        .sum();
 
     // At most two outputs (recipient and change) can land in pools outside the mask,
     // and each such bundle costs at most two more actions.
     let fee_bound = (actions + 4).max(2) * cost;
-    Ok(available.saturating_sub(fee_bound))
+    let (_, pq_deliverable) = best_pq_prefix(&pq_coins, MAX_PQ_INPUTS, |pq_inputs| {
+        let counts = TransparentCounts {
+            pq_inputs: pq_inputs as u64,
+            ..TransparentCounts::default()
+        };
+        Some(counts.logical_actions(revision_3) * cost)
+    });
+    let pq_deliverable = u64::try_from(pq_deliverable).unwrap_or(0);
+    Ok((available + pq_deliverable).saturating_sub(fee_bound))
+}
+
+/// The notes a Max payment to the recipient pool that fits the fewest of them spends.
+fn spendable_within_relay_size(candidates: &[(u8, u64)], rules: Rules) -> Vec<solve::Note> {
+    let notes: Vec<solve::Note> = candidates
+        .iter()
+        .enumerate()
+        .map(|(pool_index, &(pool, amount))| solve::Note {
+            pool,
+            amount,
+            pool_index,
+            asset_index: 0,
+        })
+        .collect();
+    (0..N_POOLS as u8)
+        .map(|recipient_pool| solve::max_spend(&notes, recipient_pool, rules).notes)
+        .min_by_key(|spent| spent.iter().map(|note| note.amount).sum::<u64>())
+        .unwrap_or_default()
+}
+
+/// Available post-quantum coins at or above `min_value`, largest first.
+async fn available_pq_coins(
+    connection: &mut SqliteConnection,
+    account: u32,
+    confirmed_height: u32,
+    min_value: u64,
+) -> Result<Vec<u64>> {
+    let query = format!(
+        "SELECT n.value {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE} AND n.value >= ?3
+            AND {PQ_NOTE}
+        ORDER BY n.value DESC"
+    );
+    // Interpolates only the SQL constants above; values are bound.
+    let values: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(account)
+        .bind(confirmed_height)
+        .bind(min_value as i64)
+        .fetch_all(connection)
+        .await?;
+    Ok(values.into_iter().map(|value| value as u64).collect())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::pay::fee::LEGACY_COST_PER_ACTION;
+    use crate::pay::pool::{ALL_POOLS, NUM_POOLS};
 
     /// Every column a pre-ECC database used for spending secrets.
     pub(crate) const SECRET_COLUMNS: [(&str, &str); 4] = [
@@ -3093,6 +3607,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn create_schema_replaces_a_reservation_view_without_the_pq_guard() {
+        let mut connection = memory_db().await;
+        sqlx::query("DROP VIEW active_pending_spend_inputs")
+            .execute(&mut connection)
+            .await
+            .expect("drop");
+        sqlx::query(
+            "CREATE VIEW active_pending_spend_inputs AS
+            SELECT p.account, p.nullifier, p.owner_txid, p.expiry_height
+            FROM pending_spend_inputs p WHERE p.expiry_height = 0",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("old view");
+
+        create_schema(&mut connection).await.expect("reopen");
+
+        let view: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'active_pending_spend_inputs'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .expect("view");
+        assert!(view.contains("backfilled_height"), "{view}");
+    }
+
+    #[tokio::test]
     async fn create_schema_migration_is_idempotent() {
         let mut connection = pre_can_sign_migration_db().await;
         create_schema(&mut connection).await.expect("first open");
@@ -3190,10 +3731,51 @@ pub(crate) mod tests {
         // The losing opener read the schema before the winner committed, so it still believes
         // every column is missing; the locked step must find each one and give up quietly.
         for (name, definition) in TRANSPARENT_ADDRESS_COLUMNS {
-            add_address_column(&mut connection, name, definition)
-                .await
-                .expect("a losing opener must not fail the wallet open");
+            add_column(
+                &mut connection,
+                "transparent_address_accounts",
+                name,
+                definition,
+            )
+            .await
+            .expect("a losing opener must not fail the wallet open");
         }
+    }
+
+    #[tokio::test]
+    async fn create_schema_old_database_gets_the_ephemeral_columns_unset() {
+        let mut connection = pre_backfilled_height_migration_db().await;
+        sqlx::query(
+            "CREATE TABLE transactions(id_tx INTEGER PRIMARY KEY, txid BLOB NOT NULL,
+            height INTEGER NOT NULL, account INTEGER NOT NULL, time INTEGER,
+            details BOOL NOT NULL DEFAULT FALSE, tpe INTEGER,
+            value INTEGER NOT NULL DEFAULT 0, fee INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (account, txid))",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("legacy transactions");
+        sqlx::query("INSERT INTO transactions(txid, height, account) VALUES (x'01', 100, 1)")
+            .execute(&mut connection)
+            .await
+            .expect("pre-existing transaction");
+
+        create_schema(&mut connection).await.expect("open");
+
+        let address: (Option<i64>, Option<i64>, Option<i64>, bool) = sqlx::query_as(
+            "SELECT exposed_height, next_check_time, checked_height, released
+            FROM transparent_address_accounts WHERE id_taddress = 1",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .expect("ephemeral columns");
+        let expiry: Option<i64> = sqlx::query_scalar("SELECT expiry_height FROM transactions")
+            .fetch_one(&mut connection)
+            .await
+            .expect("expiry column");
+        assert_eq!(address, (None, None, None, false));
+        assert_eq!(expiry, None);
+        create_schema(&mut connection).await.expect("second open");
     }
 
     #[tokio::test]
@@ -3337,6 +3919,91 @@ pub(crate) mod tests {
                 value_pending: 42,
             }
         );
+    }
+
+    /// One available transparent coin of 100 000 and one available post-quantum coin of 1 000 000.
+    async fn transparent_and_pq_coins(connection: &mut SqliteConnection) {
+        set_sync_height(connection, 100).await;
+        insert_note(connection, 1, 0, 0, 50, 100_000, None).await;
+        insert_note(connection, 2, 0, 0, 50, 1_000_000, None).await;
+        insert_scoped_taddress(connection, 9, crate::pq::PQ_SCOPE, 0, "pq").await;
+        sqlx::query("UPDATE notes SET taddress = 9 WHERE id_note = 2")
+            .execute(connection)
+            .await
+            .expect("pq coin");
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_pq_coin_is_its_own_entry_and_not_transparent() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+
+        let breakdown = calculate_balance_breakdown(&mut connection, ACCOUNT, 10)
+            .await
+            .expect("breakdown");
+
+        assert_eq!(breakdown.0.len(), NUM_POOLS + 1);
+        assert_eq!(breakdown.0[0].available, 100_000);
+        assert_eq!(breakdown.0[PQ_SOURCE as usize].available, 1_000_000);
+    }
+
+    async fn spendable(connection: &mut SqliteConnection, pools: u8) -> u64 {
+        max_spendable_from_pools(&Network::Main, connection, ACCOUNT, PoolMask(pools), 10)
+            .await
+            .expect("max")
+    }
+
+    #[tokio::test]
+    async fn max_spendable_from_pools_counts_a_pq_coin_only_with_the_pq_bit() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+        let cost = next_block_cost(&Network::Main, &mut connection, ACCOUNT)
+            .await
+            .expect("cost");
+        let pq_fee = TransparentCounts {
+            pq_inputs: 1,
+            ..TransparentCounts::default()
+        }
+        .logical_actions(false)
+            * cost;
+
+        assert_eq!(
+            spendable(&mut connection, ALL_POOLS).await,
+            100_000 - 5 * cost
+        );
+        assert_eq!(
+            spendable(&mut connection, ALL_POOLS | 1 << PQ_SOURCE).await,
+            100_000 - 5 * cost + 1_000_000 - pq_fee
+        );
+    }
+
+    #[tokio::test]
+    async fn max_spendable_from_pools_pq_coin_worth_less_than_its_fee_adds_nothing() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+        sqlx::query("UPDATE notes SET value = 200000 WHERE id_note = 2")
+            .execute(&mut connection)
+            .await
+            .expect("small pq coin");
+
+        assert_eq!(
+            spendable(&mut connection, ALL_POOLS | 1 << PQ_SOURCE).await,
+            spendable(&mut connection, ALL_POOLS).await
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_unspent_notes_by_pool_pq_coin_is_its_own_group() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+
+        let pools = crate::pay::plan::fetch_unspent_notes_by_pool(&mut connection, ACCOUNT)
+            .await
+            .expect("notes");
+
+        let ids = |pool: usize| pools[pool].iter().map(|note| note.id).collect::<Vec<_>>();
+        assert_eq!(ids(0), vec![1]);
+        assert_eq!(ids(PQ_SOURCE as usize), vec![2]);
     }
 
     #[tokio::test]
@@ -3495,6 +4162,63 @@ pub(crate) mod tests {
         assert!(!single_tx(&mut connection).await.is_change);
     }
 
+    async fn spend_note_in(connection: &mut SqliteConnection, id_note: u32, tx: u32) {
+        sqlx::query(
+            "INSERT INTO spends(id_note, height, account, pool, tx, value)
+             SELECT id_note, height, account, pool, ?2, -value FROM notes WHERE id_note = ?1",
+        )
+        .bind(id_note)
+        .bind(tx)
+        .execute(connection)
+        .await
+        .expect("spend");
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_pool_values_split_a_shielding_by_pool() {
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, -6_000, 6_000).await;
+        insert_note(&mut connection, 1, TX + 1, 0, 90, 153_400, Some(0)).await;
+        spend_note_in(&mut connection, 1, TX).await;
+        insert_note(&mut connection, 2, TX, 2, 100, 147_400, Some(0)).await;
+
+        let tx = single_tx(&mut connection).await;
+
+        assert_eq!(vec![(0, -153_400), (2, 147_400)], tx.pool_values);
+        assert_eq!(tx.value, tx.pool_values.iter().map(|(_, v)| v).sum::<i64>());
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_own_transparent_to_pq_transfer_moves_value_between_pools() {
+        let mut connection = memory_db().await;
+        insert_scoped_taddress(&mut connection, 9, crate::pq::PQ_SCOPE, 0, "pq").await;
+        insert_tx(&mut connection, TX, -10_000, 10_000).await;
+        insert_note(&mut connection, 1, TX + 1, 0, 90, 500_000, Some(0)).await;
+        spend_note_in(&mut connection, 1, TX).await;
+        insert_note(&mut connection, 2, TX, 0, 100, 490_000, None).await;
+        sqlx::query("UPDATE notes SET taddress = 9 WHERE id_note = 2")
+            .execute(&mut connection)
+            .await
+            .expect("pq coin");
+
+        let tx = single_tx(&mut connection).await;
+
+        assert_eq!(vec![(0, -500_000), (PQ_SOURCE, 490_000)], tx.pool_values);
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_pool_values_leave_out_asset_notes() {
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, 0, 0).await;
+        insert_note(&mut connection, 1, TX, 2, 100, 500, Some(0)).await;
+        sqlx::query("UPDATE notes SET id_asset = 1 WHERE id_note = 1")
+            .execute(&mut connection)
+            .await
+            .expect("asset note");
+
+        assert!(single_tx(&mut connection).await.pool_values.is_empty());
+    }
+
     #[tokio::test]
     async fn fetch_txs_transaction_without_notes_is_not_change() {
         let mut connection = memory_db().await;
@@ -3517,6 +4241,141 @@ pub(crate) mod tests {
         assert_eq!(1_000, tx.fee);
     }
 
+    const ENTERED_UA: &str = "u1zf3u05gc5sptyarp4hv3wlxgpshr8zm73vxgd2pyzlytr82c7yldegnc546euxj49n69nxzd9djhyzyxjx6zzv8zur5p733f9v2mlnf2lzpucs88r5x6ljvh7aya8gpvs5krsrs7agkfp5zq8l3q0l8emn09rusl489494ez2pthuqdgthxzxdsrw8dheeq35y9yysl9l9ptce4pw30";
+
+    fn orchard_receiver(address: &str) -> String {
+        crate::memo::expand_address_to_receivers_with_pool(address, &Network::Main)
+            .expect("receivers")
+            .into_iter()
+            .find(|(_, pool)| *pool == 2)
+            .expect("orchard receiver")
+            .0
+    }
+
+    async fn remember_sent(connection: &mut SqliteConnection, address: &str) {
+        store_sent_addresses(
+            connection,
+            ACCOUNT,
+            &Network::Main,
+            &TX.to_le_bytes(),
+            &[address.to_string()],
+        )
+        .await
+        .expect("sent addresses");
+    }
+
+    async fn sent_address_rows(connection: &mut SqliteConnection) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM sent_addresses")
+            .fetch_one(connection)
+            .await
+            .expect("count")
+    }
+
+    async fn recipient_of_entered_ua_paid_into(pool: u8) -> Option<String> {
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, -3_000, 1_000).await;
+        insert_output(
+            &mut connection,
+            TX,
+            pool,
+            0,
+            2_000,
+            &orchard_receiver(ENTERED_UA),
+        )
+        .await;
+        remember_sent(&mut connection, ENTERED_UA).await;
+
+        single_tx(&mut connection).await.recipient
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_recipient_orchard_output_shows_the_entered_address() {
+        assert_eq!(
+            Some(ENTERED_UA.to_string()),
+            recipient_of_entered_ua_paid_into(2).await
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_recipient_ironwood_output_shows_the_entered_address() {
+        assert_eq!(
+            Some(ENTERED_UA.to_string()),
+            recipient_of_entered_ua_paid_into(3).await
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_recipient_tex_paid_to_a_transparent_output_shows_the_entered_tex() {
+        let hash = [7u8; 20];
+        let tex = zcash_keys::address::Address::Tex(hash).encode(&Network::Main);
+        let transparent = zcash_transparent::address::TransparentAddress::PublicKeyHash(hash)
+            .encode(&Network::Main);
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, -3_000, 1_000).await;
+        insert_output(&mut connection, TX, 0, 0, 2_000, &transparent).await;
+        remember_sent(&mut connection, &tex).await;
+
+        assert_eq!(Some(tex), single_tx(&mut connection).await.recipient);
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_recipient_entered_address_of_another_receiver_keeps_the_output_address() {
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, -3_000, 1_000).await;
+        insert_output(&mut connection, TX, 2, 0, 2_000, "another-recipient").await;
+        remember_sent(&mut connection, ENTERED_UA).await;
+
+        assert_eq!(
+            Some("another-recipient".to_string()),
+            single_tx(&mut connection).await.recipient
+        );
+    }
+
+    #[tokio::test]
+    async fn store_sent_addresses_repeated_keeps_one_row_per_receiver() {
+        let mut connection = memory_db().await;
+
+        remember_sent(&mut connection, ENTERED_UA).await;
+        remember_sent(&mut connection, ENTERED_UA).await;
+
+        assert_eq!(3, sent_address_rows(&mut connection).await);
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_the_send_returns() {
+        let mut connection = memory_db().await;
+        sqlx::query(
+            "INSERT INTO pending_send_returns(account, owner_txid, txid, pool, value)
+            VALUES (?1, x'01', x'01', 1, 30000)",
+        )
+        .bind(ACCOUNT)
+        .execute(&mut connection)
+        .await
+        .expect("send return");
+
+        delete_account(&mut connection, ACCOUNT)
+            .await
+            .expect("delete");
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_send_returns")
+            .fetch_one(&mut connection)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_the_sent_addresses() {
+        let mut connection = memory_db().await;
+        remember_sent(&mut connection, ENTERED_UA).await;
+
+        delete_account(&mut connection, ACCOUNT)
+            .await
+            .expect("delete");
+
+        assert_eq!(0, sent_address_rows(&mut connection).await);
+    }
+
     #[tokio::test]
     async fn fetch_txs_transaction_without_details_has_no_recipient_and_no_fee() {
         let mut connection = memory_db().await;
@@ -3528,6 +4387,323 @@ pub(crate) mod tests {
         assert_eq!(None, tx.recipient);
         assert_eq!(0, tx.fee);
         assert_eq!(5_000, tx.total_received);
+    }
+
+    const PARENT: u32 = 20;
+    const CHILD: u32 = 21;
+    const PAIR_EXPIRY: u32 = 150;
+    const TEX_HASH: [u8; 20] = [4; 20];
+
+    fn tex_address() -> String {
+        zcash_keys::address::Address::Tex(TEX_HASH).encode(&Network::Main)
+    }
+
+    fn tex_output_address() -> String {
+        zcash_transparent::address::TransparentAddress::PublicKeyHash(TEX_HASH)
+            .encode(&Network::Main)
+    }
+
+    async fn place_tx(connection: &mut SqliteConnection, id_tx: u32, height: u32, expiry: u32) {
+        sqlx::query(
+            "UPDATE transactions SET height = ?2, time = ?2, expiry_height = ?3 WHERE id_tx = ?1",
+        )
+        .bind(id_tx)
+        .bind(height)
+        .bind(expiry)
+        .execute(connection)
+        .await
+        .expect("placed");
+    }
+
+    /// The parent H of a TEX payment at height 100: spends a 150_000 Orchard note, keeps 87_000
+    /// change and pays 60_000 to ephemeral address 5 (note 2), so its fee is 3_000.
+    async fn tex_parent(connection: &mut SqliteConnection) {
+        insert_scoped_taddress(&mut *connection, 5, 2, 0, "t1ephemeral").await;
+        insert_tx(&mut *connection, PARENT, -3_000, 3_000).await;
+        place_tx(&mut *connection, PARENT, 100, PAIR_EXPIRY).await;
+        insert_note(&mut *connection, 1, 0, 2, 90, 150_000, Some(0)).await;
+        spend_note_in(&mut *connection, 1, PARENT).await;
+        insert_note(&mut *connection, 3, PARENT, 2, 100, 87_000, Some(1)).await;
+        insert_note(&mut *connection, 2, PARENT, 0, 100, 60_000, None).await;
+        sqlx::query("UPDATE notes SET taddress = 5 WHERE id_note = 2")
+            .execute(&mut *connection)
+            .await
+            .expect("ephemeral note");
+        insert_output(&mut *connection, PARENT, 0, 0, 60_000, "t1ephemeral").await;
+    }
+
+    /// A spend of the parent's ephemeral note at height 101 by `CHILD`, paying `paid` to the TEX
+    /// output address and costing 10_000 when nothing comes back.
+    async fn ephemeral_spend(connection: &mut SqliteConnection, expiry: u32, paid: Option<u64>) {
+        insert_tx(&mut *connection, CHILD, -60_000, 10_000).await;
+        place_tx(&mut *connection, CHILD, 101, expiry).await;
+        spend_note_in(&mut *connection, 2, CHILD).await;
+        if let Some(paid) = paid {
+            insert_output(&mut *connection, CHILD, 0, 0, paid, &tex_output_address()).await;
+        }
+    }
+
+    async fn insert_payment(connection: &mut SqliteConnection, child: u32) {
+        sqlx::query(
+            "INSERT INTO zip320_payments(account, parent_txid, child_txid, vout, recipient,
+                ephemeral_index, amount, fee, expiry, state)
+            VALUES (?1, ?2, ?3, 0, ?4, 0, 50000, 10000, ?5, 'pending')",
+        )
+        .bind(ACCOUNT)
+        .bind(PARENT.to_le_bytes().to_vec())
+        .bind(child.to_le_bytes().to_vec())
+        .bind(tex_address())
+        .bind(PAIR_EXPIRY)
+        .execute(connection)
+        .await
+        .expect("payment");
+    }
+
+    async fn release_ephemeral(connection: &mut SqliteConnection) {
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET released = TRUE WHERE id_taddress = 5",
+        )
+        .execute(connection)
+        .await
+        .expect("released");
+    }
+
+    async fn insert_failed_send(
+        connection: &mut SqliteConnection,
+        txid: u32,
+        height: u32,
+        recipient: &str,
+        amount: u64,
+    ) {
+        sqlx::query(
+            "INSERT INTO failed_sends(account, txid, height, time, recipients, amount, source_pool)
+            VALUES (?1, ?2, ?3, 1700000500, ?4, ?5, 2)",
+        )
+        .bind(ACCOUNT)
+        .bind(txid.to_le_bytes().to_vec())
+        .bind(height)
+        .bind(serde_json::to_string(&[recipient]).expect("recipients"))
+        .bind(amount as i64)
+        .execute(connection)
+        .await
+        .expect("failed send");
+    }
+
+    /// `(id, height, value, fee, recipient, pool values, failed)` of every listed record.
+    async fn history(
+        connection: &mut SqliteConnection,
+    ) -> Vec<(u32, u32, i64, u64, Option<String>, Vec<(u8, i64)>, bool)> {
+        fetch_txs(connection, ACCOUNT)
+            .await
+            .expect("transactions")
+            .into_iter()
+            .map(|tx| {
+                (
+                    tx.id,
+                    tx.height,
+                    tx.value,
+                    tx.fee,
+                    tx.recipient,
+                    tx.pool_values,
+                    tx.failed,
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_tex_child_and_its_parent_are_one_payment_to_the_tex_address() {
+        for restored in [false, true] {
+            let mut connection = memory_db().await;
+            tex_parent(&mut connection).await;
+            ephemeral_spend(&mut connection, PAIR_EXPIRY, Some(50_000)).await;
+            if !restored {
+                insert_payment(&mut connection, CHILD).await;
+                store_sent_addresses(
+                    &mut connection,
+                    ACCOUNT,
+                    &Network::Main,
+                    &CHILD.to_le_bytes(),
+                    &[tex_address()],
+                )
+                .await
+                .expect("sent address");
+            }
+
+            assert_eq!(
+                history(&mut connection).await,
+                vec![(
+                    CHILD,
+                    101,
+                    -63_000,
+                    13_000,
+                    Some(tex_address()),
+                    vec![(2, -63_000)],
+                    false
+                )],
+                "restored: {restored}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_parent_whose_child_is_in_flight_is_not_listed() {
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, 5_000, 0).await;
+        tex_parent(&mut connection).await;
+        insert_payment(&mut connection, CHILD).await;
+
+        let listed: Vec<u32> = history(&mut connection)
+            .await
+            .iter()
+            .map(|tx| tx.0)
+            .collect();
+
+        assert_eq!(listed, vec![TX]);
+    }
+
+    /// How a spend of the released ephemeral note differs from the payment's child.
+    #[derive(Debug, Clone, Copy)]
+    enum OtherSpend {
+        ShieldFunds,
+        ShieldedChange,
+        SecondOutput,
+        ScriptOutput,
+        SecondInput,
+        LaterExpiry,
+        NotEphemeral,
+        NotThePaymentsChild,
+    }
+
+    async fn spend_released_ephemeral(connection: &mut SqliteConnection, spend: OtherSpend) {
+        ephemeral_spend(&mut *connection, PAIR_EXPIRY, Some(50_000)).await;
+        if let OtherSpend::ShieldFunds | OtherSpend::ShieldedChange = spend {
+            insert_note(&mut *connection, 4, CHILD, 2, 101, 20_000, Some(1)).await;
+        }
+        let script = zcash_transparent::address::TransparentAddress::ScriptHash(TEX_HASH)
+            .encode(&Network::Main);
+        let edit = match spend {
+            OtherSpend::ShieldFunds => sqlx::query("DELETE FROM outputs WHERE tx = 21"),
+            OtherSpend::ShieldedChange => {
+                sqlx::query("UPDATE outputs SET value = 30000 WHERE tx = 21")
+            }
+            OtherSpend::SecondOutput => sqlx::query(
+                "INSERT INTO outputs(account, height, tx, pool, vout, value, address)
+                SELECT account, height, tx, pool, 1, 1000, address FROM outputs WHERE tx = 21",
+            ),
+            OtherSpend::ScriptOutput => {
+                sqlx::query("UPDATE outputs SET address = ? WHERE tx = 21").bind(script)
+            }
+            OtherSpend::SecondInput => {
+                insert_note(&mut *connection, 6, 0, 2, 90, 5_000, Some(0)).await;
+                sqlx::query(
+                    "INSERT INTO spends(id_note, height, account, pool, tx, value)
+                    SELECT id_note, 101, account, pool, 21, -value FROM notes WHERE id_note = 6",
+                )
+            }
+            OtherSpend::LaterExpiry => {
+                sqlx::query("UPDATE transactions SET expiry_height = 300 WHERE id_tx = 21")
+            }
+            OtherSpend::NotEphemeral => {
+                sqlx::query("UPDATE transparent_address_accounts SET scope = 0")
+            }
+            OtherSpend::NotThePaymentsChild => {
+                insert_payment(&mut *connection, CHILD + 1).await;
+                return;
+            }
+        };
+        edit.execute(&mut *connection).await.expect("other spend");
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_other_spend_of_a_released_ephemeral_output_is_not_merged() {
+        for spend in [
+            OtherSpend::ShieldFunds,
+            OtherSpend::ShieldedChange,
+            OtherSpend::SecondOutput,
+            OtherSpend::ScriptOutput,
+            OtherSpend::SecondInput,
+            OtherSpend::LaterExpiry,
+            OtherSpend::NotEphemeral,
+            OtherSpend::NotThePaymentsChild,
+        ] {
+            let mut connection = memory_db().await;
+            tex_parent(&mut connection).await;
+            release_ephemeral(&mut connection).await;
+            spend_released_ephemeral(&mut connection, spend).await;
+
+            let listed: Vec<(u32, i64)> = history(&mut connection)
+                .await
+                .iter()
+                .map(|tx| (tx.0, tx.2))
+                .collect();
+
+            assert_eq!(
+                listed,
+                vec![(CHILD, -60_000), (PARENT, -3_000)],
+                "{spend:?}"
+            );
+        }
+    }
+
+    /// History id of the first failed record: ids count down from the top of a JVM `Int`.
+    const FIRST_FAILED_ID: u32 = i32::MAX as u32 - 1;
+
+    #[tokio::test]
+    async fn fetch_txs_failed_send_is_listed_by_height_with_its_amount_on_the_source_pool() {
+        let mut connection = memory_db().await;
+        insert_tx(&mut connection, TX, 5_000, 0).await;
+        insert_failed_send(&mut connection, 9, 120, "t1recipient", 40_000).await;
+
+        let listed = history(&mut connection).await;
+
+        assert_eq!(
+            listed[0],
+            (
+                FIRST_FAILED_ID,
+                120,
+                -40_000,
+                0,
+                Some("t1recipient".to_string()),
+                vec![(2, -40_000)],
+                true
+            )
+        );
+        assert_eq!(listed[1].0, TX);
+        assert_eq!(listed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_failed_tex_payment_with_a_mined_parent_lists_the_parent_as_a_transfer() {
+        let mut connection = memory_db().await;
+        tex_parent(&mut connection).await;
+        insert_payment(&mut connection, CHILD).await;
+        release_ephemeral(&mut connection).await;
+        insert_failed_send(&mut connection, CHILD, 90, &tex_address(), 50_000).await;
+
+        assert_eq!(
+            history(&mut connection).await,
+            vec![
+                (
+                    PARENT,
+                    100,
+                    -3_000,
+                    3_000,
+                    None,
+                    vec![(0, 60_000), (2, -63_000)],
+                    false
+                ),
+                (
+                    FIRST_FAILED_ID,
+                    100,
+                    -50_000,
+                    0,
+                    Some(tex_address()),
+                    vec![(2, -50_000)],
+                    true
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -3649,6 +4825,218 @@ pub(crate) mod tests {
             .execute(&mut *connection)
             .await
             .expect("taddress of note");
+    }
+
+    /// Ephemeral row 5 holding a 100_000 note paid by transaction 10, which expires at 150 and,
+    /// with `own_input`, spends one of the account's shielded notes. Synced to 200.
+    async fn ephemeral_note(connection: &mut SqliteConnection, own_input: bool) {
+        insert_account(&mut *connection, 0).await;
+        set_sync_height(&mut *connection, 200).await;
+        sqlx::query(
+            "INSERT INTO transactions(id_tx, txid, height, account, expiry_height)
+            VALUES (10, x'0a', 100, ?, 150)",
+        )
+        .bind(ACCOUNT)
+        .execute(&mut *connection)
+        .await
+        .expect("parent");
+        insert_scoped_taddress(&mut *connection, 5, 2, 0, "t1ephemeral").await;
+        insert_transparent_note(&mut *connection, 2, 100_000, 5).await;
+        sqlx::query("UPDATE notes SET tx = 10 WHERE id_note = 2")
+            .execute(&mut *connection)
+            .await
+            .expect("paid by the parent");
+        if own_input {
+            insert_note(&mut *connection, 1, 0, 2, 90, 150_000, Some(1)).await;
+            sqlx::query(
+                "INSERT INTO spends(id_note, height, account, pool, tx, value)
+                VALUES (1, 100, ?, 2, 10, -150000)",
+            )
+            .bind(ACCOUNT)
+            .execute(&mut *connection)
+            .await
+            .expect("own input");
+        }
+    }
+
+    async fn ephemeral_state(
+        connection: &mut SqliteConnection,
+        checked_height: Option<u32>,
+        released: bool,
+    ) {
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET checked_height = ?, released = ?
+            WHERE id_taddress = 5",
+        )
+        .bind(checked_height)
+        .bind(released)
+        .execute(connection)
+        .await
+        .expect("check state");
+    }
+
+    /// Transparent value every view offers: available, pending, both spendable bounds and the
+    /// planner's candidates.
+    async fn offered_transparent(connection: &mut SqliteConnection) -> [u64; 5] {
+        let available = calculate_balance_breakdown(&mut *connection, ACCOUNT, 0)
+            .await
+            .expect("balance")
+            .0[0]
+            .available;
+        let pending = calculate_balance_breakdown(&mut *connection, ACCOUNT, 150)
+            .await
+            .expect("balance")
+            .0[0]
+            .value_pending;
+        let max = max_spendable(&mut *connection, ACCOUNT).await.expect("max");
+        let from_pools = max_spendable_from_pools(
+            &Network::Main,
+            &mut *connection,
+            ACCOUNT,
+            PoolMask::from_pool(0),
+            0,
+        )
+        .await
+        .expect("max from pools");
+        let selectable = crate::pay::plan::fetch_unspent_notes_by_pool(&mut *connection, ACCOUNT)
+            .await
+            .expect("candidates")[0]
+            .iter()
+            .map(|note| note.amount)
+            .sum();
+        [available, pending, max, from_pools, selectable]
+    }
+
+    #[tokio::test]
+    async fn ephemeral_output_of_own_payment_hidden_until_a_check_above_expiry_or_a_release() {
+        for (checked_height, released, visible) in [
+            (None, false, false),
+            (Some(150), false, false),
+            (Some(151), false, true),
+            (None, true, true),
+        ] {
+            let mut connection = memory_db().await;
+            ephemeral_note(&mut connection, true).await;
+            ephemeral_state(&mut connection, checked_height, released).await;
+
+            let offered = offered_transparent(&mut connection).await;
+
+            let case = format!("checked {checked_height:?}, released {released}: {offered:?}");
+            if visible {
+                assert_eq!(offered[0], 100_000, "{case}");
+                assert!(offered.iter().all(|value| *value > 0), "{case}");
+            } else {
+                assert_eq!(offered, [0; 5], "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn balance_queries_ephemeral_output_owed_to_its_child_count_it_nowhere() {
+        let mut connection = memory_db().await;
+        ephemeral_note(&mut connection, true).await;
+
+        let by_pool = calculate_balance(&mut connection, ACCOUNT, None)
+            .await
+            .expect("balance");
+        let at_address = transparent_address_balance(&mut connection, ACCOUNT, "t1ephemeral")
+            .await
+            .expect("address balance");
+        let accounts: Vec<u64> = list_accounts(&mut connection, 0)
+            .await
+            .expect("accounts")
+            .into_iter()
+            .map(|account| account.balance)
+            .collect();
+
+        assert_eq!((by_pool.0, at_address, accounts), (vec![0; 4], 0, vec![0]));
+    }
+
+    #[tokio::test]
+    async fn transparent_groups_ephemeral_funds_beside_ordinary_ones_are_two_groups() {
+        for (ephemeral_value, expected) in [(60_000, 2), (0, 1)] {
+            let mut connection = memory_db().await;
+            linkable_transparent_notes(&mut connection, ephemeral_value).await;
+            sqlx::query("DELETE FROM notes WHERE value = 0")
+                .execute(&mut connection)
+                .await
+                .expect("no ephemeral funds");
+
+            let groups = transparent_groups(&mut connection, ACCOUNT, 0)
+                .await
+                .expect("groups");
+
+            assert_eq!(groups, expected, "ephemeral {ephemeral_value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_output_without_own_inputs_is_offered_at_once() {
+        let mut connection = memory_db().await;
+        ephemeral_note(&mut connection, false).await;
+
+        let offered = offered_transparent(&mut connection).await;
+
+        assert_eq!(offered[0], 100_000);
+        assert!(offered.iter().all(|value| *value > 0), "{offered:?}");
+    }
+
+    /// 30_000 at a receive address and 20_000 at a change address — one group — and
+    /// `ephemeral_value` at an ephemeral address, its own group. Synced to 200.
+    pub(crate) async fn linkable_transparent_notes(
+        connection: &mut SqliteConnection,
+        ephemeral_value: u64,
+    ) {
+        insert_account(&mut *connection, 0).await;
+        set_sync_height(&mut *connection, 200).await;
+        insert_scoped_taddress(&mut *connection, 1, 0, 0, "t1receive").await;
+        insert_scoped_taddress(&mut *connection, 2, 1, 0, "t1change").await;
+        insert_scoped_taddress(&mut *connection, 5, 2, 0, "t1ephemeral").await;
+        insert_transparent_note(&mut *connection, 1, 30_000, 1).await;
+        insert_transparent_note(&mut *connection, 2, 20_000, 2).await;
+        insert_transparent_note(&mut *connection, 3, ephemeral_value, 5).await;
+    }
+
+    #[tokio::test]
+    async fn max_spendable_ephemeral_and_other_transparent_notes_counts_the_largest_group() {
+        for (ephemeral_value, expected) in [(60_000, 60_000), (40_000, 50_000)] {
+            let mut connection = memory_db().await;
+            linkable_transparent_notes(&mut connection, ephemeral_value).await;
+
+            let max = max_spendable(&mut connection, ACCOUNT).await.expect("max");
+
+            assert_eq!(max, expected, "ephemeral {ephemeral_value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn max_spendable_from_pools_ephemeral_and_other_transparent_notes_bounds_the_largest_group(
+    ) {
+        for (ephemeral_value, group_value, group_inputs) in
+            [(60_000, 60_000, 1), (40_000, 50_000, 2)]
+        {
+            let mut connection = memory_db().await;
+            linkable_transparent_notes(&mut connection, ephemeral_value).await;
+            let cost = next_block_cost(&Network::Main, &mut connection, ACCOUNT)
+                .await
+                .expect("cost");
+
+            let max = max_spendable_from_pools(
+                &Network::Main,
+                &mut connection,
+                ACCOUNT,
+                PoolMask::from_pool(0),
+                0,
+            )
+            .await
+            .expect("max");
+
+            assert_eq!(
+                max,
+                group_value - (group_inputs + 4) * cost,
+                "ephemeral {ephemeral_value}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4114,6 +5502,108 @@ pub(crate) mod tests {
                 .await
                 .expect("used")
         );
+    }
+
+    #[tokio::test]
+    async fn highest_used_receive_dindex_skips_an_unused_row_that_highest_stored_dindex_counts() {
+        let mut connection = memory_db().await;
+        insert_account(&mut connection, 0).await;
+        insert_scoped_taddress(&mut connection, 1, 0, 0, "t1paid").await;
+        insert_scoped_taddress(&mut connection, 2, 0, 1, "t1seen").await;
+        insert_scoped_taddress(&mut connection, 3, 0, 2, "t1unused").await;
+        insert_scoped_taddress(&mut connection, 4, 1, 7, "t1change").await;
+        insert_transparent_note(&mut connection, 1, 100, 1).await;
+        insert_transparent_note(&mut connection, 2, 100, 4).await;
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET seen_used = TRUE WHERE id_taddress = 2",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("flag");
+
+        assert_eq!(
+            highest_stored_dindex(&mut connection, ACCOUNT, 0)
+                .await
+                .expect("stored"),
+            Some(2)
+        );
+        assert_eq!(
+            highest_used_receive_dindex(&mut connection, ACCOUNT)
+                .await
+                .expect("used"),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn highest_used_receive_dindex_without_history_is_none() {
+        let mut connection = memory_db().await;
+        insert_account(&mut connection, 0).await;
+        insert_scoped_taddress(&mut connection, 1, 0, 0, "t1unused").await;
+
+        assert_eq!(
+            highest_used_receive_dindex(&mut connection, ACCOUNT)
+                .await
+                .expect("used"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn count_used_transparent_addresses_counts_both_scopes_inside_the_range_only() {
+        let mut connection = memory_db().await;
+        insert_account(&mut connection, 0).await;
+        insert_scoped_taddress(&mut connection, 1, 0, 4, "t1below").await;
+        insert_scoped_taddress(&mut connection, 2, 0, 5, "t1first").await;
+        insert_scoped_taddress(&mut connection, 3, 1, 9, "t1change").await;
+        insert_scoped_taddress(&mut connection, 4, 0, 8, "t1unused").await;
+        insert_scoped_taddress(&mut connection, 5, 0, 10, "t1end").await;
+        for (id_note, id_taddress) in [(1, 1), (2, 2), (3, 3), (4, 5)] {
+            insert_transparent_note(&mut connection, id_note, 100, id_taddress).await;
+        }
+        spend_note(&mut connection, 2, 0, 110).await;
+
+        assert_eq!(
+            count_used_transparent_addresses(&mut connection, ACCOUNT, 5, 10)
+                .await
+                .expect("count"),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn count_used_transparent_addresses_used_ephemeral_row_is_not_counted() {
+        let mut connection = memory_db().await;
+        insert_account(&mut connection, 0).await;
+        insert_scoped_taddress(&mut connection, 1, 0, 5, "t1receive").await;
+        insert_scoped_taddress(&mut connection, 2, 2, 6, "t1ephemeral").await;
+        insert_transparent_note(&mut connection, 1, 100, 1).await;
+        insert_transparent_note(&mut connection, 2, 100, 2).await;
+
+        assert_eq!(
+            count_used_transparent_addresses(&mut connection, ACCOUNT, 5, 10)
+                .await
+                .expect("count"),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn transparent_addresses_to_scan_never_lists_an_ephemeral_address() {
+        let mut connection = memory_db().await;
+        insert_account(&mut connection, 0).await;
+        insert_scoped_taddress(&mut connection, 1, 0, 0, "t1receive").await;
+        insert_scoped_taddress(&mut connection, 2, 2, 0, "t1ephemeral").await;
+        insert_transparent_note(&mut connection, 1, 100, 2).await;
+        raise_catch_up_debt(&mut connection, 2, 100)
+            .await
+            .expect("debt");
+
+        let scanned = transparent_addresses_to_scan(&mut connection, ACCOUNT, 10)
+            .await
+            .expect("scan set");
+
+        assert_eq!(scanned, vec![(1, "t1receive".to_string())]);
     }
 
     async fn coverage(connection: &mut SqliteConnection, account: u32) -> TransparentCoverage {

@@ -17,34 +17,29 @@ debug = 1
 [profile.test.package."*"]
 debug = 0
 
-[patch.crates-io]
-# nym pins sqlx ^0.8.6, which cannot coexist with libsqlite3-sys 0.35.
-# nymtech/nym#7164 moves it to 0.9; drop when that merges and publishes.
-nym-smolmix = { git = "https://github.com/nymtech/nym.git", rev = "88f21f017710f5e832b1489fcb273bd81e1e0786" }
-nym-sdk = { git = "https://github.com/nymtech/nym.git", rev = "88f21f017710f5e832b1489fcb273bd81e1e0786" }
-nym-network-defaults = { git = "https://github.com/nymtech/nym.git", rev = "88f21f017710f5e832b1489fcb273bd81e1e0786" }
-# -- Nym transport --
-# jwt-simple <=0.12.15 pins rand =0.8.5, which conflicts with the nym
-# crates (rand ^0.8.6); >=0.12.16 conflicts with the librustzcash fork's
-# crypto-common =0.2.0-rc.1 pin via superboring/ml-dsa. Fork of 0.12.12
-# with the rand pin relaxed to ^0.8.5.
-jwt-simple = { git = "https://github.com/rachyandco/rust-jwt-simple", rev = "e8177eab707d27d7ea94b6799204e48e11b65e19" }
+# Bonsai key generation hashes for seconds unoptimised, and every seed account derives one.
+[profile.dev.package.zpq-blake2-160]
+opt-level = 3
 
+[profile.dev.package.blake2]
+opt-level = 3
+
+[patch.crates-io]
 # -- ZSA support branches --
-orchard = { git = "https://github.com/zcash-shielded-assets/orchard.git", rev = "60697dd60ecbc14c7d8953316cea479944e605b8" }
-sapling-crypto = { git = "https://github.com/zcash-shielded-assets/sapling-crypto.git", rev = "8f2e47e0d7a3db15507825f4c49a540779c6082e" }
+orchard = { git = "https://github.com/zcash-shielded-assets/orchard.git", rev = "be62b6ecae2a239bdb18be88e76143ff79e9d79e" }
+sapling-crypto = { git = "https://github.com/zcash-shielded-assets/sapling-crypto.git", rev = "887244d1328b36704629fff1d7f7e4a0d75cad91" }
 zcash_note_encryption = { git = "https://github.com/zcash-shielded-assets/zcash_note_encryption.git", rev = "54d2360c3b16561d7c00167dc0af7358251469c9" }
 
-# -- lrz with official NU7 --
-pczt = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_address = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_encoding = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_keys = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_primitives = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_proofs = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_protocol = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_transparent = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zip321 = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
+# -- lrz with official NU8 --
+pczt = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_address = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_encoding = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_keys = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_primitives = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_proofs = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_protocol = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_transparent = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zip321 = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
 
 # -- remaining transitive deps --
 zcash_spec = { git = "https://github.com/zcash-shielded-assets/zcash_spec", rev = "d5e84264d2ad0646b587a837f4e2424ca64d3a05" }
@@ -53,9 +48,9 @@ halo2_proofs = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev
 halo2_poseidon = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev = "0e3f1ea9dcba44fa4cd213b3f06b2aee3fc6e90e" }
 
 [patch."https://github.com/zcash-shielded-assets/librustzcash"]
-zcash_encoding = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_protocol = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
-zcash_transparent = { git = "https://github.com/piratecash/librustzcash", rev = "2ad1b01f750cde7d573688991026f539cb8b829e" }
+zcash_encoding = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_protocol = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
+zcash_transparent = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }
 
 [profile.release]
 # Debug symbols dominate the shipped .so; the wallet ships stripped binaries.

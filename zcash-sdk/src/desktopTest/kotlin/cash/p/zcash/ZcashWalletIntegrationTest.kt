@@ -8,22 +8,30 @@ import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.text.Normalizer
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import kotlin.io.path.absolutePathString
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 
 /** Published BIP-39 test vector (all-zero entropy) — never holds funds. */
@@ -46,9 +54,10 @@ private val JSONRPC_ID = Regex(""""id"\s*:\s*("[^"]*"|[0-9]+)""")
 
 /**
  * A Zebra stand-in on loopback that answers the JSON-RPC calls a discovery walk makes and records
- * how many address probes were ever on the wire at once.
+ * how many address probes were ever on the wire at once, and which methods it was asked.
  */
 private class LoopbackZebra : AutoCloseable {
+    private val asked = ConcurrentLinkedQueue<String>()
     private val inFlight = AtomicInteger()
     private val peakSeen = AtomicInteger()
     private val executor = Executors.newCachedThreadPool()
@@ -63,6 +72,8 @@ private class LoopbackZebra : AutoCloseable {
 
     val peak: Int get() = peakSeen.get()
 
+    val methods: List<String> get() = asked.toList()
+
     override fun close() {
         server.stop(0)
         executor.shutdownNow()
@@ -72,6 +83,7 @@ private class LoopbackZebra : AutoCloseable {
         val body = requestBody.use { it.readBytes() }.decodeToString()
         val method = JSONRPC_METHOD.find(body)?.groupValues?.get(1).orEmpty()
         val id = JSONRPC_ID.find(body)?.groupValues?.get(1) ?: "\"1\""
+        asked += method
         val payload = when (method) {
             "getblockcount" -> """{"result":$LOOPBACK_TIP,"error":null,"id":$id}"""
             "getaddresstxids" -> {
@@ -100,6 +112,9 @@ private const val FOREIGN_TRANSACTION_HEX =
     "0600008098b684d85b16a537000000000000000001010101010101010101010101010101" +
         "01010101010101010101010101010101010000000000ffffffff0000000000"
 
+/** The mainnet TEX address of the P2PKH hash `04` × 20; nobody holds its key. */
+private const val TEX_ADDRESS = "tex1qszqgpqyqszqgpqyqszqgpqyqszqgpqyqjdl25"
+
 private fun String.hexToBytes(): ByteArray =
     chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
@@ -123,6 +138,21 @@ private const val TRANSPARENT_SIGNING_FIXTURE_HEX =
         "010000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000" +
         "000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000" +
         "000000000000000000000000000000000000000000000000000000000000000000000000"
+
+/**
+ * A package spending one post-quantum coin of [TEST_PHRASE]'s account 0 to a transparent address:
+ * what the Rust `plan_tests` planner builds for `pq_coin(1_000_000)` paying 300,000, packed with
+ * `pack_transaction`.
+ */
+private const val PQ_SPEND_FIXTURE_HEX =
+    "340100000000000050435a540300000007a0c69ebc0892e184970401008bf6e001904e0085010000010001e0a7121976" +
+        "a9149564d9fed247986b15a2f57d0b3b032eeb28476c88ac000001237431585658574376704d67427655616564345844" +
+        "7157746751674a53753147687a3746000177777777777777777777777777777777777777777777777777777777777777" +
+        "770000000000c0843d0001f5c5c307775257e164331e634c8b97fdca91b9c926e395a81cd3c758d9de8ea7012a286169" +
+        "1b20974843ac91e8022c542c13ef9e681a2ab6eaf8074b5c041af2e888f6704df28b00628bbbba00000001d08e2a0001" +
+        "f5c5c307775257e164331e634c8b97fdca91b9c926e395a81cd3c758d9de8ea700000000010000000001000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000010000000000"
 
 /** Speculos' default seed: what the Ledger emulator holds, never funds. */
 private const val SPECULOS_PHRASE =
@@ -168,6 +198,25 @@ private const val ECC_SAPLING_RECEIVER =
 
 /** ZIP-320 form of [ECC_TRANSPARENT_RECEIVER] — the one address kind nothing else here produces. */
 private const val ECC_TEX_RECEIVER = "tex134f6aaltdxvueh5uwl65wwfr5n2jr4fmcakzpq"
+
+/** Synthetic ZIP-273 PQ-only Mainnet Revision-2 UA. */
+private const val PQ_ONLY_UA =
+    "tu12ch8kwtq6fmweted3urvy66fur9zmggkzemhmn9vz4cf80hz7fc33uvhsgefkvjcryd6gygsu4qwjhyvwgrw5gxm"
+
+/** Combined Mainnet Revision-2 UA holding TEST_PHRASE Orchard + ZIP-273 PQ receiver. */
+private const val COMBINED_ORCHARD_PQ_UA =
+    "tu1tj66m08f3dsmxvxr55ptyrc5kx0tns4x9u8s86eeej2g24mdznpj7s9zsk8ue8qugwaxt6a4gxf35hkupmj6kt" +
+        "zn3hhk3wnjrap2d4e7qyju643uuygcagd0040qv7f55hklgt4z75a8y3d4936ggj4mngrhjv33"
+
+/** Revision-2 Mainnet UAs carrying ZIP-316 expiry metadata or no shielded/PQ receiver. */
+private const val EXPIRING_HEIGHT_UA =
+    "tu1af2kydc8kwzhcsuxhjgu4m2huaxuqs0zlvjgrgt8e9ph6rffww77f0ku8sseemydeghsytju28357y0t5rtmfn" +
+        "ttnenfz694f3j2mp0ydnx337qxhhl0r8mvmgjlxqtgjm8ned6thc9cnwgtwjp3j"
+private const val EXPIRING_TIME_UA =
+    "zu1ylns4vns8hwvy7zpd0vkh8akt3xqnpfyykeq54ctl6nhzjul45sllszygurcemeamnj7etyhuaqpk2e7eyp9v6z" +
+        "fmjnuqtjmluplch6atvkuk68zaq90t822"
+private const val TRANSPARENT_ONLY_R2_UA =
+    "tu1metd3stt9v4wfdtt70art568ltxlrwjn0pry6r8sdxkr69w5j5xj7qz43a0sz2dppuw"
 
 /** Pinned in the Rust tests too: both sides must derive the very same spending key. */
 private const val TEST_PHRASE_USK_SHA256 =
@@ -361,6 +410,61 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun nextUnusedTransparentAddress_withAFloor_returnsTheIndexPastIt() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        val answer = assertNotNull(wallet.nextUnusedTransparentAddress(id, emptyList(), minIndexExclusive = 5))
+
+        assertEquals(6, wallet.transparentAddressIndex(id, answer.address))
+    }
+
+    @Test
+    fun nextUnusedTransparentAddress_negativeFloor_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> {
+            wallet.nextUnusedTransparentAddress(id, emptyList(), minIndexExclusive = -1)
+        }
+    }
+
+    @Test
+    fun nextUnusedTransparentAddress_floorAtTheLastIndex_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> {
+            wallet.nextUnusedTransparentAddress(id, emptyList(), minIndexExclusive = Int.MAX_VALUE)
+        }
+    }
+
+    @Test
+    fun reserveTransparentAddressesThrough_freshAccount_storesOnlyTheMissingRows() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        assertEquals(0, wallet.highestStoredTransparentAddressIndex(id))
+
+        assertEquals(3, wallet.reserveTransparentAddressesThrough(id, 3))
+        assertEquals(0, wallet.reserveTransparentAddressesThrough(id, 3))
+
+        assertEquals(3, wallet.highestStoredTransparentAddressIndex(id))
+        assertNull(wallet.highestUsedTransparentAddressIndex(id))
+    }
+
+    @Test
+    fun reserveTransparentAddressesThrough_negativeIndex_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> { wallet.reserveTransparentAddressesThrough(id, -1) }
+    }
+
+    @Test
+    fun discoverTransparentAddressRange_emptyOrNegativeRange_isRejectedBeforeTheNativeCall() =
+        withWallet { wallet ->
+            val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+            assertFailsWith<IllegalArgumentException> { wallet.discoverTransparentAddressRange(id, 5, 5) }
+            assertFailsWith<IllegalArgumentException> { wallet.discoverTransparentAddressRange(id, -1, 5) }
+        }
+
+    @Test
     fun transparentCoverage_onAFreshAccount_reportsUncertified() = withWallet { wallet ->
         val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
 
@@ -460,6 +564,52 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun releaseDatabase_afterClose_letsTheDatabaseFilesBeDeleted() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        openWallet(path, dbKey = ByteArray(32) { 7 }).apply { accounts() }.close()
+
+        assertTrue(ZcashWallet.releaseDatabase(path, 10.seconds))
+
+        // Windows refuses to delete a file SQLite still holds; Unix would unlink it anyway.
+        listOf("", "-wal", "-shm", "-journal").forEach { suffix -> Files.deleteIfExists(Path.of(path + suffix)) }
+        assertFalse(Files.exists(Path.of(path)))
+    }
+
+    @Test
+    fun releaseDatabase_walletStillOpen_refusesAndTheWalletKeepsWorking() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        val wallet = openWallet(path)
+        try {
+            assertFalse(ZcashWallet.releaseDatabase(path, 10.seconds))
+            wallet.accounts()
+        } finally {
+            wallet.close()
+        }
+
+        assertTrue(ZcashWallet.releaseDatabase(path, 10.seconds))
+    }
+
+    @Test
+    fun releaseDatabase_inAFreshProcess_returnsTrueWithoutLoadingTheLibrary() {
+        val path = Path.of(System.getProperty("java.io.tmpdir"), "never-opened-wallet.db").toString()
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        // The child's output never enters the report: the JVM may echo inherited options, credentials included.
+        // A file, not a pipe: verbose inherited JVM logging would fill a pipe and block the child.
+        val output = Files.createTempFile("zcash-release-child", ".txt").toFile()
+        try {
+            val process = ProcessBuilder(
+                java, "-cp", System.getProperty("java.class.path"), "cash.p.zcash.ReleaseDatabaseInFreshProcessKt", path,
+            ).redirectError(ProcessBuilder.Redirect.DISCARD).redirectOutput(output).start()
+
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "the child JVM did not finish")
+            val result = output.readLines().lastOrNull()
+            assertTrue(result == "released=true loaded=false", "child exit code ${process.exitValue()}")
+        } finally {
+            output.delete()
+        }
+    }
+
+    @Test
     fun open_inMissingDirectory_messageCarriesSqliteLogWithoutPath() = withTempDir { directory ->
         val dbPath = directory.resolve("missing").resolve("wallet_7.sqlite3").absolutePathString()
 
@@ -499,6 +649,96 @@ class ZcashWalletIntegrationTest {
         }
 
         assertTrue(wallet.accounts().isEmpty())
+    }
+
+    @Test
+    fun restoreAccount_poolsWithoutATransparentSaplingOrOrchardKey_areRejectedBeforeTheNativeCall() =
+        withWallet { wallet ->
+            listOf(
+                PoolSet.of(Pool.POST_QUANTUM),
+                PoolSet.of(Pool.IRONWOOD, Pool.POST_QUANTUM),
+                PoolSet.of(Pool.IRONWOOD),
+            ).forEach { pools ->
+                assertFailsWith<IllegalArgumentException>("pools ${pools.toList()}") {
+                    wallet.restoreAccount(name = "keyless", key = TEST_PHRASE, pools = pools)
+                }
+            }
+
+            assertTrue(wallet.accounts().isEmpty())
+        }
+
+    @Test
+    fun registerPostQuantumKey_ownSeed_isTheAddressTheAccountReports() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        val registered = wallet.registerPostQuantumKey(id, bip39Seed(TEST_PHRASE))
+
+        assertEquals(assertNotNull(wallet.addresses(id).postQuantum), registered)
+    }
+
+    @Test
+    fun registerPostQuantumKey_foreignSeed_failsWithSeedMismatch() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        val error = assertFailsWith<ZcashException> {
+            wallet.registerPostQuantumKey(id, bip39Seed(TEST_PHRASE, passphrase = TEST_PASSPHRASE))
+        }
+
+        assertTrue(error.seedMismatch, error.message)
+    }
+
+    @Test
+    fun deriveSeed_passphraseInNfc_isTheSeedTheAccountRestoredWithItOwns() = withWallet { wallet ->
+        val nfc = "\u0439"
+        val nfkd = Normalizer.normalize(nfc, Normalizer.Form.NFKD)
+        val id = wallet.restoreAccount(
+            name = "nfc",
+            key = TEST_PHRASE,
+            birthHeight = BIRTH_HEIGHT,
+            passphrase = nfc,
+        )
+
+        val seed = ZcashSdk.deriveSeed(TEST_PHRASE, nfc)
+        val registered = wallet.registerPostQuantumKey(id, seed)
+
+        assertNotEquals(nfc, nfkd)
+        assertContentEquals(seed, ZcashSdk.deriveSeed(TEST_PHRASE, nfkd))
+        assertFalse(seed.contentEquals(bip39Seed(TEST_PHRASE, passphrase = nfc)))
+        assertEquals(assertNotNull(wallet.addresses(id).postQuantum), registered)
+    }
+
+    @Test
+    fun deriveSeed_blankPhrase_failsBeforeTheNativeCall() = runBlocking {
+        assertFailsWith<IllegalArgumentException> { ZcashSdk.deriveSeed("   ") }
+        Unit
+    }
+
+    @Test
+    fun registerPostQuantumKey_accountWithoutASeed_isNull() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "watch-only", key = TEST_UFVK, birthHeight = BIRTH_HEIGHT)
+
+        assertNull(wallet.registerPostQuantumKey(id, bip39Seed(TEST_PHRASE)))
+        assertNull(wallet.addresses(id).postQuantum)
+    }
+
+    @Test
+    fun sign_postQuantumSpend_signsOnlyWithTheAccountsOwnSeed() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val key = ZcashSdk.deriveSpendingKey(TEST_PHRASE, ZcashNetwork.MAIN)
+        val unsigned = PreparedTransaction(PQ_SPEND_FIXTURE_HEX.hexToBytes())
+
+        val withoutSeed = assertFailsWith<ZcashException> { wallet.sign(id, unsigned, key) }
+        val foreignSeed = assertFailsWith<ZcashException> {
+            wallet.sign(id, unsigned, key, pqSeed = bip39Seed(TEST_PHRASE, passphrase = TEST_PASSPHRASE))
+        }
+        val signed = wallet.sign(id, unsigned, key, pqSeed = bip39Seed(TEST_PHRASE))
+
+        assertTrue(withoutSeed.postQuantumKeyRequired, withoutSeed.message)
+        assertTrue(foreignSeed.postQuantumKeyRequired, foreignSeed.message)
+        assertContentEquals(
+            byteArrayOf(0x07, 0x00, 0x00, 0x80.toByte()),
+            wallet.extract(signed).copyOfRange(0, 4),
+        )
     }
 
     @Test
@@ -623,10 +863,11 @@ class ZcashWalletIntegrationTest {
     fun deriveAddresses_withoutOpeningAWallet_matchTheRestoredAccount() = withWallet { wallet ->
         val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
 
-        assertEquals(
-            wallet.addresses(id),
-            ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN),
-        )
+        val derived = ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN)
+
+        assertEquals(wallet.addresses(id), derived)
+        val postQuantum = assertNotNull(derived.postQuantum)
+        assertEquals(ZcashAddressKind.POST_QUANTUM, ZcashSdk.addressKind(postQuantum, ZcashNetwork.MAIN))
     }
 
     @Test
@@ -1029,6 +1270,69 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun isSaplingClosed_matchesNu8Boundaries() {
+        assertFalse(ZcashSdk.isSaplingClosed(3_684_999, ZcashNetwork.MAIN))
+        assertTrue(ZcashSdk.isSaplingClosed(3_685_000, ZcashNetwork.MAIN))
+        assertFalse(ZcashSdk.isSaplingClosed(4_725_999, ZcashNetwork.TEST))
+        assertTrue(ZcashSdk.isSaplingClosed(4_726_000, ZcashNetwork.TEST))
+        assertFalse(ZcashSdk.isSaplingClosed(5_000_000, ZcashNetwork.REGTEST))
+    }
+
+    @Test
+    fun addressKind_handlesZip273Zip316ExpiryAndWhitespace() = runBlocking {
+        val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
+
+        assertEquals(ZcashAddressKind.POST_QUANTUM, ZcashSdk.addressKind(PQ_ONLY_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(PQ_ONLY_UA, ZcashNetwork.TEST))
+        assertEquals(ZcashAddressKind.UNIFIED, ZcashSdk.addressKind(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(EXPIRING_HEIGHT_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(EXPIRING_TIME_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.addressKind(TRANSPARENT_ONLY_R2_UA, ZcashNetwork.MAIN))
+        assertEquals(ZcashAddressKind.UNIFIED, ZcashSdk.addressKind("  $unified\n", ZcashNetwork.MAIN))
+    }
+
+    @Test
+    fun addressReceivers_reportsAllPoolFlagsAndTrimsWhitespace() = runBlocking {
+        val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
+
+        assertEquals(
+            AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true),
+            ZcashSdk.addressReceivers(unified, ZcashNetwork.MAIN),
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true),
+            ZcashSdk.addressReceivers("  $unified\n", ZcashNetwork.MAIN),
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = true),
+            ZcashSdk.addressReceivers(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN),
+        )
+        assertEquals(
+            AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = false),
+            ZcashSdk.addressReceivers(PQ_ONLY_UA, ZcashNetwork.MAIN),
+        )
+        for (rejected in listOf(TRANSPARENT_ONLY_R2_UA, EXPIRING_HEIGHT_UA, EXPIRING_TIME_UA)) {
+            assertFailsWith<ZcashException> { ZcashSdk.addressReceivers(rejected, ZcashNetwork.MAIN) }
+            assertNull(ZcashSdk.orchardOnlyAddress(rejected, ZcashNetwork.MAIN))
+            assertNull(ZcashSdk.saplingOnlyAddress(rejected, ZcashNetwork.MAIN))
+        }
+    }
+
+    @Test
+    fun saplingOnlyAddress_extractsSaplingAndTrimsWhitespace() = runBlocking {
+        val derived = ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN)
+        val unified = assertNotNull(derived.unified)
+        val sapling = assertNotNull(derived.sapling)
+
+        assertEquals(sapling, ZcashSdk.saplingOnlyAddress(unified, ZcashNetwork.MAIN))
+        assertEquals(sapling, ZcashSdk.saplingOnlyAddress("  $unified\n", ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(ECC_TRANSPARENT_RECEIVER, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(ECC_SAPLING_RECEIVER, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN))
+        assertNull(ZcashSdk.saplingOnlyAddress(unified, ZcashNetwork.TEST))
+    }
+
+    @Test
     fun transparentAddressOfTex_texAddresses_areTheirP2pkhAddresses() {
         // ZIP-320, and the `tex` test of zcash_address `encoding.rs`.
         assertEquals(
@@ -1243,6 +1547,32 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
+    fun rememberSentAddresses_unifiedAddress_succeeds() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val address = assertNotNull(wallet.addresses(account).unified)
+
+        wallet.rememberSentAddresses(account, FOREIGN_TRANSACTION_HEX.hexToBytes(), listOf(address))
+    }
+
+    @Test
+    fun rememberSentAddresses_blankAddress_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<IllegalArgumentException> {
+            wallet.rememberSentAddresses(account, FOREIGN_TRANSACTION_HEX.hexToBytes(), listOf(" "))
+        }
+    }
+
+    @Test
+    fun rememberSentAddresses_invalidAddress_fails() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        assertFailsWith<ZcashException> {
+            wallet.rememberSentAddresses(account, FOREIGN_TRANSACTION_HEX.hexToBytes(), listOf("not-an-address"))
+        }
+    }
+
+    @Test
     fun reserveForBroadcast_foreignTransactionByDefault_isRejected() = withWallet { wallet ->
         val account =
             wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
@@ -1300,6 +1630,53 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
+    fun broadcast_packageEmptyOrWithoutHeight_isRejectedBeforeTheNativeCall() = withWallet { wallet ->
+        val empty = PreparedTransaction(ByteArray(0))
+        val fixture = PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes())
+
+        assertFailsWith<IllegalArgumentException> { wallet.broadcast(0, empty, BIRTH_HEIGHT) }
+        assertFailsWith<IllegalArgumentException> { wallet.broadcast(0, fixture, 0) }
+        assertFailsWith<IllegalArgumentException> { wallet.reserveForBroadcast(0, empty) }
+    }
+
+    // An unlinked or mismatched entry would throw UnsatisfiedLinkError, which is not a ZcashException.
+    @Test
+    fun broadcast_unsignedPackageWithSummary_isRefusedByTheNativeSide() = withWallet { wallet ->
+        val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val unsigned = PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes())
+        val summary = SendSummary(listOf(TEX_ADDRESS), 20_000)
+
+        assertFailsWith<ZcashException> { wallet.reserveForBroadcast(account, unsigned, summary) }
+        assertFailsWith<ZcashException> { wallet.broadcast(account, unsigned, BIRTH_HEIGHT, summary) }
+    }
+
+    @Test
+    fun transactionPlan_legacyPackage_isOneStep() = withWallet { wallet ->
+        val plan = wallet.plan(PreparedTransaction(TRANSPARENT_SIGNING_FIXTURE_HEX.hexToBytes()))
+
+        assertEquals(1, plan.steps)
+    }
+
+    @Test
+    fun prepare_texFromShieldedPoolsForADevice_isTheTypedTexRefusal() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account =
+                    wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+                val refusal = assertFailsWith<ZcashException> {
+                    wallet.prepare(
+                        account,
+                        listOf(Recipient(TEX_ADDRESS, 20_000)),
+                        PaymentOptions(hardwareSigning = true),
+                    )
+                }
+
+                assertEquals(TexRefusal.SOFTWARE_SIGNING, refusal.texRefusal)
+            }
+        }
+
+    @Test
     fun discoverTransparentAddresses_withAnExplicitConcurrency_probesThatManyAtOnce() {
         val zebra = LoopbackZebra()
         try {
@@ -1339,6 +1716,25 @@ class ZcashWalletIntegrationTest {
         }
     }
 
+    /** `z_gettreestate` is left unanswered, so the pass fails right after crossing into native. */
+    @Test
+    fun sync_explicitBlockDownload_reachesTheNativeSynchronize() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                val states =
+                    wallet.sync(listOf(account), blockDownload = BlockDownload(2, 8)).toList()
+
+                assertIs<SyncState.Failed>(states.last())
+                assertTrue("z_gettreestate" in zebra.methods, zebra.methods.toString())
+            }
+        }
+
     @Test
     fun setServer_fromAnUnreachableServerToLoopbackZebra_latestHeightSucceeds() =
         LoopbackZebra().use { zebra ->
@@ -1365,7 +1761,7 @@ class ZcashWalletIntegrationTest {
                 val options = PaymentOptions(externalPcztSigning = true)
 
                 assertEquals(
-                    MaxSendable(amount = 0, fee = 0),
+                    MaxSendable(amount = 0, fee = 0, limitedBySize = false),
                     wallet.maxSendable(account, unified, options = options),
                 )
                 val refusal = assertFailsWith<ZcashException> {
@@ -1381,12 +1777,90 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
+    fun prepare_pqOnlyUaWithDeviceSigners_failsWithPostQuantumAddress() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                for (options in listOf(
+                    PaymentOptions(hardwareSigning = true),
+                    PaymentOptions(externalPcztSigning = true),
+                )) {
+                    val prepareError = assertFailsWith<ZcashException> {
+                        wallet.prepare(account, listOf(Recipient(PQ_ONLY_UA, 20_000)), options)
+                    }
+                    val maxError = assertFailsWith<ZcashException> {
+                        wallet.maxSendable(account, PQ_ONLY_UA, options = options)
+                    }
+
+                    assertTrue(prepareError.postQuantumAddress, prepareError.message)
+                    assertTrue(maxError.postQuantumAddress, maxError.message)
+                }
+            }
+        }
+
+    @Test
+    fun prepare_pqOnlyUaFromASeedWallet_isNotRefusedAsAPostQuantumAddress() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                val error = assertFailsWith<ZcashException> {
+                    wallet.prepare(account, listOf(Recipient(PQ_ONLY_UA, 20_000)))
+                }
+
+                assertFalse(error.postQuantumAddress, error.message)
+            }
+        }
+
+    @Test
+    fun shieldingAmount_emptyAccount_isZeroForBothSourcePoolsAndRefusesOthers() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+                val unified = assertNotNull(wallet.addresses(account).unified)
+
+                val amounts = listOf(Pool.TRANSPARENT, Pool.POST_QUANTUM)
+                    .map { wallet.shieldingAmount(account, it, unified) }
+
+                assertEquals(listOf(0L, 0L), amounts)
+                assertFailsWith<IllegalArgumentException> {
+                    wallet.shieldingAmount(account, Pool.ORCHARD, unified)
+                }
+            }
+        }
+
+    @Test
     fun setServer_malformedUrl_throwsAndKeepsThePreviousServer() =
         LoopbackZebra().use { zebra ->
             withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
                 assertFailsWith<ZcashException> { wallet.setServer(ServerConfig("not a url")) }
 
                 assertEquals(LOOPBACK_TIP, wallet.latestHeight())
+            }
+        }
+
+    @Test
+    fun postQuantumHistoryAvailable_noSyncAskedYet_isTrue() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                assertTrue(wallet.postQuantumHistoryAvailable())
+
+                wallet.setServer(ServerConfig(zebra.url, ServerType.ZEBRA))
+
+                assertTrue(wallet.postQuantumHistoryAvailable())
             }
         }
 
@@ -1438,6 +1912,11 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun maxRelayTxSize_isTheNativeRelayLimit() {
+        assertEquals(320_000, ZcashSdk.MAX_RELAY_TX_SIZE)
+    }
+
+    @Test
     fun networkStats_offlineSuite_readsZeros() {
         // No test here ever opens a compact-block stream, so nothing can have broken one.
         assertEquals(NetworkStats(streamBreaks = 0, streamResumed = 0), ZcashSdk.networkStats())
@@ -1448,7 +1927,7 @@ class ZcashWalletIntegrationTest {
         val probe = parseServerProbe(
             """{"chainName":"main","saplingActivationHeight":419200,"consensusBranchId":"c8e71055",""" +
                 """"blockHeight":2800000,"estimatedHeight":2800001,"branchIdMatches":true,""" +
-                """"infoMs":30,"rangeMs":20,"rangeBlocksReceived":10}"""
+                """"infoMs":30,"rangeMs":20,"rangeBlocksReceived":10,"latestHeight":805800}"""
         )
 
         assertEquals(
@@ -1462,6 +1941,7 @@ class ZcashWalletIntegrationTest {
                 infoMs = 30,
                 rangeMs = 20,
                 rangeBlocksReceived = 10,
+                latestHeight = 805_800,
             ),
             probe,
         )
@@ -1476,6 +1956,11 @@ class ZcashWalletIntegrationTest {
             wallet.close()
         }
         return dbFile
+    }
+
+    private fun bip39Seed(phrase: String, passphrase: String = ""): ByteArray {
+        val spec = PBEKeySpec(phrase.toCharArray(), "mnemonic$passphrase".toByteArray(), 2048, 512)
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512").generateSecret(spec).encoded
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

@@ -12,7 +12,7 @@ path = "src/graphql-cli.rs"
 required-features = ["graphql"]
 
 [dependencies]
-zcash-trees = { git = "https://github.com/hhanh00/zcash-trees.git", rev = "dbae0a20aac5c88105c920da9fc4dcece35b58f0" }
+zcash-trees = { git = "https://github.com/hhanh00/zcash-trees.git", rev = "770a3951df43490981cfd32b1a6d0177fa92486b" }
 flutter_rust_bridge = { version = "=2.12.0", optional = true }
 
 anyhow = "1.0.97"
@@ -30,8 +30,8 @@ rand = "0.10"
 rand_core = "0.10"
 rand_core_legacy = { package = "rand_core", version = "0.6", features = ["getrandom"] }
 
-hickory-proto = "0.24"
-hickory-resolver = {version = "0.24", features = ["dnssec-ring"]}
+hickory-proto = "0.26"
+hickory-resolver = {version = "0.26", features = ["dnssec-ring"]}
 thiserror = "2.0"
 
 hmac = "0.12"
@@ -49,14 +49,7 @@ tokio-stream = "0.1"
 tokio-util = "0.7"
 webpki-roots = "1.0.2"
 
-arti-client = {version = "0.33", features = ["tokio", "native-tls", "onion-service-client"]}
-nym-smolmix = { version = "1.21.6", optional = true }
-nym-sdk = { version = "1.21.6", optional = true }
-nym-network-defaults = { version = "1.21.6", optional = true }
-# bincode 1.x for nym-rpc wire compatibility (ProxiedMessage framing);
-# the crate also uses bincode 2.x elsewhere, hence the rename.
-bincode1 = {package = "bincode", version = "1.3", optional = true}
-uuid = {version = "1", features = ["v4"], optional = true}
+arti-client = {version = "0.49", features = ["tokio", "native-tls", "onion-service-client"]}
 httparse = "1.10.1"
 hyper-util = {version = "0.1", features = ["tokio"]}
 rayon = "1.10"
@@ -64,24 +57,24 @@ reqwest = {version = "0.12", default-features = false, features = ["json", "rust
 rhai = {version = "1.25", features = ["sync", "serde"], optional = true}
 zip = {version = "2", default-features = false, features = ["deflate"], optional = true}
 tokio-socks = "0.5.2"
-tor-rtcompat = {version = "0.33", features = ["tokio", "native-tls"]}
+tor-rtcompat = {version = "0.49", features = ["tokio", "native-tls"]}
 tower = "0.5"
 
 qrcode = { version = "0.14.1", optional = true }
 raptorq = { version = "=2.0.0", optional = true }
 
-orchard = {version = "0.16", features = ["unstable-frost"]}
-pczt = {version = "0.10", features = ["zcp-builder", "io-finalizer", "prover", "signer", "spend-finalizer", "tx-extractor", "transparent", "sapling", "orchard", "zip-233", "zsa"]}
-zcash_address = "0.14"
-zcash_encoding = "0.5"
-zcash_keys = {version = "0.17", features = ["sapling", "orchard", "transparent-inputs", "unstable"]}
+orchard = {version = "0.17.0-pre.0", features = ["unstable-frost"]}
+pczt = {version = "=0.10.0", features = ["zcp-builder", "io-finalizer", "prover", "signer", "spend-finalizer", "tx-extractor", "transparent", "sapling", "orchard", "zsa", "unstable-pczt-v3"]}
+zcash_address = "=0.15.0"
+zcash_encoding = "=0.6.0"
+zcash_keys = {version = "=0.18.0", features = ["sapling", "orchard", "transparent-inputs", "unstable", "pq-transparent"]}
 zcash_note_encryption = "0.5.1"
-zcash_primitives = {version = "0.31", features = ["transparent-inputs", "zsa", "non-standard-fees"]}
-zcash_proofs = "0.31"
-zcash_protocol = {version = "0.11", features = ["local-consensus"]}
-zcash_script = "0.6"
-zcash_transparent = {version = "0.11", features = ["transparent-inputs"]}
-zip321 = "0.10"
+zcash_primitives = {version = "=0.32.0", features = ["transparent-inputs", "zsa", "non-standard-fees"]}
+zcash_proofs = "=0.32.0"
+zcash_protocol = {version = "=0.12.0", features = ["local-consensus"]}
+zcash_script = "0.7.0-pre.0"
+zcash_transparent = {version = "=0.13.0", features = ["transparent-inputs"]}
+zip321 = "=0.10.0"
 
 frost-rerandomized = "2.1.0"
 incrementalmerkletree = "0.9"
@@ -89,7 +82,7 @@ reddsa_legacy = { package = "reddsa", git = "https://github.com/ZcashFoundation/
 redjubjub = "0.9"
 
 argon2 = "0.5"
-x25519-dalek = "2.0"
+x25519-dalek = "3"
 bincode = {version = "2.0", features = ["serde"]}
 byteorder = "1.5"
 #postcard = "1.1"
@@ -106,7 +99,7 @@ halo2_proofs = "0.4"
 jubjub = "0.11"
 ripemd = "0.1"
 rustls = {version = "0.23", default-features = false, features = ["ring"]}
-sapling-crypto = "0.9"
+sapling-crypto = "0.10.0-pre.0"
 secrecy = "0.8"
 secp256k1 = "0.33"
 sha2 = "0.10"
@@ -119,12 +112,12 @@ itertools = "0.14"
 tracing = "0.1"
 tracing-subscriber = {version = "0.3", features = ["env-filter", "fmt", "json"]}
 
-age = "0.11.1"
+age = "0.13"
 zstd = "0.13.3"
 
-ed25519-dalek = {version = "2.1", default-features = false, features = ["rand_core"]}
+ed25519-dalek = {version = "3", default-features = false, features = ["rand_core"]}
 cfg-if = "1.0.3"
-libsqlite3-sys = {version = "0.35", features = ["bundled-sqlcipher-vendored-openssl"]}
+libsqlite3-sys = {version = "0.40", features = ["bundled-sqlcipher-vendored-openssl"]}
 
 juniper = {version = "0.17", optional = true, features = ["bigdecimal", "chrono"]}
 juniper_warp = {version = "0.9", optional = true, features = ["subscriptions"]}
@@ -158,15 +151,14 @@ chrono = "0.4"
 rand = "0.10"
 proptest = "1.12"
 tokio = {version = "1", features = ["test-util"]}
-zcash_primitives = {version = "0.31", features = ["test-dependencies"]}
+zcash_primitives = {version = "=0.32.0", features = ["test-dependencies"]}
 
 [features]
 default = []
-flutter = ["flutter_rust_bridge", "plugin", "contacts", "raptor", "nym"]
+flutter = ["flutter_rust_bridge", "plugin", "contacts", "raptor"]
 plugin = ["rhai", "zip"]
 contacts = ["vcard4"]
 raptor = ["raptorq", "qrcode"]
-nym = ["nym-smolmix", "nym-sdk", "nym-network-defaults", "bincode1", "uuid"]
 bundled-sapling-params = ["zcash_proofs/bundled-prover"]
 graphql = ["juniper", "juniper_warp", "juniper_graphql_ws", "dataloader", "warp", "jsonwebtoken", "bigdecimal", "chrono", "figment", "clap"]
 ledger = ["hidapi", "ledger-transport"]

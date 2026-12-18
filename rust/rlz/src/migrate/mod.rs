@@ -8,7 +8,7 @@ use crate::{
     db::get_account_hw,
     net::BroadcastOutcome,
     pay::{
-        fee::{cost_per_action, FeeManager},
+        fee::{bundle_actions, cost_per_action, FeeManager, TxShape, MAX_RELAY_TX_SIZE},
         plan::{extract_transaction, plan_transaction, sign_transaction},
         pool::PoolMask,
         reserve::{reserve_and_send, OwnInputs},
@@ -91,19 +91,49 @@ pub fn is_sd(value: u64, p: u64) -> bool {
 }
 
 /// A split action's planned outputs. `total` is carried so `step` can log it without
-/// re-summing the inputs the planner already summed.
+/// re-summing the inputs the planner already summed. It spends the `inputs` largest notes.
 struct SplitPlan {
     digits: Vec<(u64, u8)>,
     remainder: u64,
     total: u64,
+    inputs: usize,
+}
+
+impl SplitPlan {
+    /// Every spend and output, the change included, is its own Orchard action in a migration.
+    fn fits_relay_size(&self) -> bool {
+        let outputs: usize = self
+            .digits
+            .iter()
+            .map(|&(_, count)| usize::from(count))
+            .sum();
+        TxShape {
+            orchard_actions: bundle_actions(self.inputs, outputs + 1),
+            ..TxShape::default()
+        }
+        .estimated_size()
+            <= MAX_RELAY_TX_SIZE
+    }
 }
 
 /// The SD outputs a split action would actually produce for `values`, or `None` when it would
 /// produce none. `step` and `has_split_transaction` must never disagree, so both go through here.
+/// A split too large to relay spends fewer notes and leaves the rest to the next step.
 fn plan_split(values: &[u64], cost_per_action: u64) -> Option<SplitPlan> {
     let mut sorted = values.to_vec();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     sorted.truncate(MAX_SPLIT_INPUTS);
+    while !sorted.is_empty() {
+        let plan = split_of(&sorted, cost_per_action)?;
+        if plan.fits_relay_size() {
+            return Some(plan);
+        }
+        sorted.pop();
+    }
+    None
+}
+
+fn split_of(sorted: &[u64], cost_per_action: u64) -> Option<SplitPlan> {
     let num_inputs = sorted.len() as u64;
     let total: u64 = sorted.iter().sum();
     let min_sd = min_sd(cost_per_action);
@@ -161,6 +191,7 @@ fn plan_split(values: &[u64], cost_per_action: u64) -> Option<SplitPlan> {
             digits,
             remainder,
             total,
+            inputs: sorted.len(),
         })
     } else {
         None
@@ -369,20 +400,18 @@ pub async fn step(
     // Cap inputs to keep transaction size manageable. Sort by value
     // descending so the largest notes are split first; remaining non-SD
     // notes will be handled in subsequent step() calls.
-    let capped_non_sd: Vec<&OrchardZecNote> = {
-        let mut sorted = non_sd_notes.clone();
-        sorted.sort_by_key(|n| std::cmp::Reverse(n.value));
-        sorted.truncate(MAX_SPLIT_INPUTS);
-        sorted
-    };
+    let mut capped_non_sd: Vec<&OrchardZecNote> = non_sd_notes.clone();
+    capped_non_sd.sort_by_key(|n| std::cmp::Reverse(n.value));
 
     let split_values: Vec<u64> = capped_non_sd.iter().map(|n| n.value).collect();
     if let Some(SplitPlan {
         digits,
         remainder,
         total,
+        inputs,
     }) = plan_split(&split_values, cost)
     {
+        capped_non_sd.truncate(inputs);
         // Build recipients from (denom, count) pairs.
         let mut recipients: Vec<Recipient> = Vec::new();
         for &(denom, count) in &digits {
@@ -634,6 +663,22 @@ mod tests {
     }
 
     #[test]
+    fn plan_split_too_large_to_relay_spends_fewer_notes() {
+        let values = [1_999_999_999; MAX_SPLIT_INPUTS];
+        let unbounded = split_of(&values, REDUCED_COST_PER_ACTION).expect("a split");
+
+        let plan = plan_split(&values, REDUCED_COST_PER_ACTION).expect("a split");
+
+        assert!(!unbounded.fits_relay_size());
+        assert!(plan.fits_relay_size());
+        assert!(plan.inputs < MAX_SPLIT_INPUTS);
+        assert!(has_split_transaction(
+            values.to_vec(),
+            REDUCED_COST_PER_ACTION
+        ));
+    }
+
+    #[test]
     fn plan_split_legacy_denomination_at_the_reduced_rate_is_split_again() {
         let plan = plan_split(&[120_000], REDUCED_COST_PER_ACTION).expect("a split");
 
@@ -784,22 +829,14 @@ mod tests {
 
     #[test]
     fn broadcast_txid_returns_the_txid_when_the_node_accepted_the_transaction() {
-        let outcome = BroadcastOutcome {
-            error_code: 0,
-            message: "9f3c".to_string(),
-            inputs_released: false,
-        };
+        let outcome = BroadcastOutcome::verdict(0, "9f3c".to_string());
 
         assert_eq!("9f3c", broadcast_txid(outcome).unwrap());
     }
 
     #[test]
     fn broadcast_txid_fails_when_the_node_rejected_the_transaction() {
-        let outcome = BroadcastOutcome {
-            error_code: -25,
-            message: "missing inputs".to_string(),
-            inputs_released: false,
-        };
+        let outcome = BroadcastOutcome::verdict(-25, "missing inputs".to_string());
 
         let error = broadcast_txid(outcome).unwrap_err().to_string();
         assert!(error.contains("-25"), "{error}");
