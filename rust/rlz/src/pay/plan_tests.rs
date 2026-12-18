@@ -33,6 +33,7 @@ use crate::account::{
 };
 use crate::api::coin::Network;
 use crate::api::pay::{MaxSendable, PaymentOptions, PcztPackage};
+use crate::api::sync::Balance;
 use crate::db::tests::{memory_db, set_pool_sync_height_for_account};
 use crate::lwd::CompactBlock;
 use crate::net::{BroadcastOutcome, LwdServer};
@@ -272,16 +273,17 @@ fn next_in<T: Clone>(script: &mut VecDeque<T>) -> Option<T> {
 
 /// A restored mainnet account synced to `height`, holding one transparent note per value.
 async fn funded_account(connection: &mut SqliteConnection, height: u32, values: &[u64]) -> u32 {
-    funded_account_of(connection, TEST_PHRASE, height, values).await
+    funded_account_of(connection, TEST_PHRASE, None, height, values).await
 }
 
 async fn funded_account_of(
     connection: &mut SqliteConnection,
     key: &str,
+    pools: Option<u8>,
     height: u32,
     values: &[u64],
 ) -> u32 {
-    let account = restore(connection, key, 0, None).await.expect("restore");
+    let account = restore(connection, key, 0, pools).await.expect("restore");
     for pool in 0..NUM_POOLS as u8 {
         set_pool_sync_height_for_account(connection, account, pool, height).await;
     }
@@ -1521,7 +1523,7 @@ async fn plan_transaction_tex_from_transparent_only_sources_is_one_transaction()
     ];
     for (key, src_pools) in cases {
         let mut connection = memory_db().await;
-        let account = funded_account_of(&mut connection, key, tip, &[100_000]).await;
+        let account = funded_account_of(&mut connection, key, None, tip, &[100_000]).await;
 
         let package = plan(
             &mut connection,
@@ -2834,38 +2836,44 @@ async fn nu8_transparent_and_sapling_only_account_uses_transparent_change() {
     );
 }
 
-#[tokio::test]
-async fn nu8_sapling_only_account_paying_transparent_keeps_change_in_sapling() {
-    let tip = NU8_ACTIVATION - 1;
-    let mut connection = memory_db().await;
+/// A Sapling-only account synced to `tip` with one Sapling note of 100 000, paying 50 000 of it to
+/// `foreign_transparent()`.
+async fn sapling_only_payment(connection: &mut SqliteConnection, tip: u32) -> (u32, PcztPackage) {
     // Software account with ONLY Sapling (pool mask 2): NO transparent address, NO Orchard key.
-    let account = restore(&mut connection, TEST_PHRASE, 0, Some(2))
+    let account = restore(connection, TEST_PHRASE, 0, Some(2))
         .await
         .expect("restore Sapling-only account");
     for pool in 0..NUM_POOLS as u8 {
-        set_pool_sync_height_for_account(&mut connection, account, pool, tip).await;
+        set_pool_sync_height_for_account(connection, account, pool, tip).await;
     }
     sqlx::query("INSERT OR REPLACE INTO headers(height, hash, time) VALUES (?1, ?2, 0)")
         .bind(tip)
         .bind(vec![0u8; 32])
-        .execute(&mut connection)
+        .execute(&mut *connection)
         .await
         .expect("header");
-    let s_tree = insert_sapling_note(&mut connection, account, tip, 100_000).await;
+    let s_tree = insert_sapling_note(connection, account, tip, 100_000).await;
     let srv = silent_server(&[tip]).with_sapling_tree(s_tree);
-    let t_recipient = TransparentAddress::PublicKeyHash([0x22; 20]).encode(&Network::Main);
-
     let package = plan(
-        &mut connection,
+        connection,
         &srv,
         account,
-        Payment::to(t_recipient.clone(), 50_000),
+        Payment::to(foreign_transparent(), 50_000),
     )
     .await
     .expect("Sapling-only account paying T at NU8 must keep change in Sapling");
+    (account, package)
+}
+
+#[tokio::test]
+async fn nu8_sapling_only_account_paying_transparent_keeps_change_in_sapling() {
+    let mut connection = memory_db().await;
+
+    let (_, package) = sapling_only_payment(&mut connection, NU8_ACTIVATION - 1).await;
+
     let tx_plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
     let paid = paid_outputs(&tx_plan);
-    assert_eq!(paid[0], (0, Some(t_recipient), 50_000));
+    assert_eq!(paid[0], (0, Some(foreign_transparent()), 50_000));
     assert_eq!(paid[1].0, 1, "change must stay in Sapling: {paid:?}");
     assert_eq!(paid[1].2, 47_000);
 }
@@ -3780,4 +3788,322 @@ async fn reserve_and_send_pq_shield_after_a_broadcast_failure_holds_the_coin_unt
     );
 
     assert_eq!(shields, vec![false, false, true]);
+}
+
+pub(crate) async fn recorded_returns(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Vec<(u8, i64)> {
+    sqlx::query_as(
+        "SELECT pool, value FROM pending_send_returns WHERE account = ?1 ORDER BY txid, pool",
+    )
+    .bind(account)
+    .fetch_all(connection)
+    .await
+    .expect("send returns")
+}
+
+async fn balances(connection: &mut SqliteConnection, account: u32) -> Vec<Balance> {
+    crate::db::calculate_balance_breakdown(connection, account, 0)
+        .await
+        .expect("balance")
+        .0
+}
+
+/// Every pool empty but `pool`, which holds `balance`.
+fn only_in(pool: u8, balance: Balance) -> Vec<Balance> {
+    let mut balances = vec![Balance::default(); PQ_SOURCE as usize + 1];
+    balances[pool as usize] = balance;
+    balances
+}
+
+fn pending_change(value: u64) -> Balance {
+    Balance {
+        change_pending: value,
+        ..Balance::default()
+    }
+}
+
+fn foreign_transparent() -> String {
+    TransparentAddress::PublicKeyHash([0x22; 20]).encode(&Network::Main)
+}
+
+#[tokio::test]
+async fn reserve_package_transparent_change_is_pending_in_the_transparent_pool_once() {
+    let tip = NU8_ACTIVATION - 1;
+    let mut connection = memory_db().await;
+    let account = funded_account_of(&mut connection, TEST_PHRASE, Some(3), tip, &[100_000]).await;
+    let package = plan(
+        &mut connection,
+        &silent_server(&[tip]),
+        account,
+        Payment::to(foreign_transparent(), 30_000),
+    )
+    .await
+    .expect("plan");
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+    for _ in 0..2 {
+        reserve_package(
+            &Network::Main,
+            &mut connection,
+            account,
+            &raw,
+            None,
+            None,
+            0,
+            async || Ok(tip),
+        )
+        .await
+        .expect("reserved");
+    }
+
+    let change = 100_000 - 30_000 - fee_of(&package);
+    assert_eq!(
+        recorded_returns(&mut connection, account).await,
+        vec![(0, change as i64)]
+    );
+    assert_eq!(
+        balances(&mut connection, account).await,
+        only_in(0, pending_change(change))
+    );
+}
+
+async fn reserve_for_delivery_of(connection: &mut SqliteConnection, account: u32, raw: &[u8]) {
+    reserve_package(
+        &Network::Main,
+        connection,
+        account,
+        raw,
+        None,
+        Some(crate::pay::delivery::SendSummary {
+            recipients: vec![foreign_transparent()],
+            amount: 50_000,
+        }),
+        0,
+        async || anyhow::bail!("no network"),
+    )
+    .await
+    .expect("reserved");
+}
+
+#[tokio::test]
+async fn reserve_package_kept_for_delivery_sapling_change_is_pending_in_the_sapling_pool() {
+    let mut connection = memory_db().await;
+    let (account, package) = sapling_only_payment(&mut connection, NU8_ACTIVATION - 1).await;
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+    reserve_for_delivery_of(&mut connection, account, &raw).await;
+
+    let change = 100_000 - 50_000 - fee_of(&package);
+    assert_eq!(
+        recorded_returns(&mut connection, account).await,
+        vec![(1, change as i64)]
+    );
+    assert_eq!(
+        balances(&mut connection, account).await,
+        only_in(1, pending_change(change))
+    );
+}
+
+#[tokio::test]
+async fn reserve_package_account_scanned_below_canopy_records_the_change_of_a_modern_send() {
+    let mut connection = memory_db().await;
+    let (account, package) = sapling_only_payment(&mut connection, NU8_ACTIVATION - 1).await;
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+    // Mainnet Canopy activates at 1 046 400: an account still restoring sits below it.
+    for pool in 0..NUM_POOLS as u8 {
+        set_pool_sync_height_for_account(&mut connection, account, pool, 1_000_000).await;
+    }
+
+    reserve_for_delivery_of(&mut connection, account, &raw).await;
+
+    let change = 100_000 - 50_000 - fee_of(&package);
+    assert_eq!(
+        recorded_returns(&mut connection, account).await,
+        vec![(1, change as i64)]
+    );
+}
+
+#[tokio::test]
+async fn reserve_package_orchard_change_is_pending_in_the_orchard_pool() {
+    let tip = NU6_3_ACTIVATION - 10;
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, tip, &[]).await;
+    let tree = insert_orchard_notes(&mut connection, account, tip, &[100_000]).await;
+    let server = silent_server(&[tip]).with_orchard_tree(tree);
+    let package = plan(
+        &mut connection,
+        &server,
+        account,
+        Payment::to(foreign_transparent(), 50_000),
+    )
+    .await
+    .expect("plan");
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+    reserve_package(
+        &Network::Main,
+        &mut connection,
+        account,
+        &raw,
+        None,
+        None,
+        0,
+        async || Ok(tip),
+    )
+    .await
+    .expect("reserved");
+
+    let change = 100_000 - 50_000 - fee_of(&package);
+    assert_eq!(
+        recorded_returns(&mut connection, account).await,
+        vec![(2, change as i64)]
+    );
+    assert_eq!(
+        balances(&mut connection, account).await,
+        only_in(2, pending_change(change))
+    );
+}
+
+#[tokio::test]
+async fn reserve_and_send_pq_coin_to_the_own_transparent_address_is_pending_in_both_pools() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let own = transparent_recipient(&mut connection, account).await;
+    let package = plan(
+        &mut connection,
+        &silent_server(&[PQ_TIP]),
+        account,
+        Payment {
+            src_pools: WITH_PQ,
+            ..Payment::to(own, 300_000)
+        },
+    )
+    .await
+    .expect("plan");
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+    crate::pay::reserve::reserve_and_send(
+        &Network::Main,
+        &mut connection,
+        &mut silent_server(&[PQ_TIP]).client(),
+        account,
+        PQ_TIP,
+        &raw,
+        crate::pay::reserve::OwnInputs::Required,
+    )
+    .await
+    .expect("sent");
+
+    let change = 1_000_000 - 300_000 - fee_of(&package);
+    assert_eq!(
+        recorded_returns(&mut connection, account).await,
+        vec![(0, 300_000), (PQ_SOURCE, change as i64)]
+    );
+    let mut expected = only_in(0, pending_change(300_000));
+    expected[PQ_SOURCE as usize] = pending_change(change);
+    assert_eq!(balances(&mut connection, account).await, expected);
+}
+
+#[tokio::test]
+async fn reserve_package_pq_shield_is_pending_in_the_ironwood_pool() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let package = shield_pq(&mut connection, account, PQ_TIP)
+        .await
+        .expect("shield");
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+    reserve_package(
+        &Network::Main,
+        &mut connection,
+        account,
+        &raw,
+        None,
+        None,
+        0,
+        async || Ok(PQ_TIP),
+    )
+    .await
+    .expect("reserved");
+
+    let shielded = 1_000_000 - fee_of(&package);
+    assert_eq!(
+        recorded_returns(&mut connection, account).await,
+        vec![(3, shielded as i64)]
+    );
+    assert_eq!(
+        balances(&mut connection, account).await,
+        only_in(3, pending_change(shielded))
+    );
+}
+
+/// The TEX address of the account's own first transparent address.
+async fn own_tex(connection: &mut SqliteConnection, account: u32) -> String {
+    let own = transparent_recipient(connection, account).await;
+    let Ok(TransparentAddress::PublicKeyHash(hash)) =
+        TransparentAddress::decode(&Network::Main, &own)
+    else {
+        panic!("not a P2PKH address: {own}");
+    };
+    ZcashAddress::from_tex(NetworkType::Main, hash).encode()
+}
+
+#[tokio::test]
+async fn reserve_package_tex_payment_to_the_own_tex_address_is_pending_until_its_child_fails() {
+    let tip = LAST_LEGACY_TARGET - 1;
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, tip, &[100_000, 5_000]).await;
+    let tex = own_tex(&mut connection, account).await;
+    let package = plan(
+        &mut connection,
+        &silent_server(&[tip]),
+        account,
+        Payment {
+            recipient_pays_fee: true,
+            ..Payment::to(tex, 105_000)
+        },
+    )
+    .await
+    .expect("plan");
+    let usk = derive_spending_key(&Network::Main, TEST_PHRASE, None, 0).expect("usk");
+    let signed = sign_transaction(&mut connection, account, &Network::Main, &package, &usk)
+        .await
+        .expect("sign");
+    let parent = extract_pczt(&signed.pczt).await.expect("parent");
+    let follow_up = signed.follow_up.expect("two steps");
+
+    reserve_package(
+        &Network::Main,
+        &mut connection,
+        account,
+        &parent,
+        Some(&follow_up),
+        None,
+        0,
+        async || anyhow::bail!("no network"),
+    )
+    .await
+    .expect("reserved");
+    let pending = balances(&mut connection, account).await;
+    let child = read_transaction(&follow_up.child.expect("child"))
+        .expect("child")
+        .txid();
+    crate::pay::reserve::release_reservation(&mut connection, account, child.as_ref(), false).await;
+
+    assert_eq!(pending, only_in(0, pending_change(follow_up.amount)));
+    assert_eq!(recorded_returns(&mut connection, account).await, vec![]);
+    assert_eq!(
+        balances(&mut connection, account).await,
+        only_in(
+            0,
+            Balance {
+                locked: 105_000,
+                ..Balance::default()
+            }
+        )
+    );
 }

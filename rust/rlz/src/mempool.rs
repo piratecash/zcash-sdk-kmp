@@ -38,37 +38,7 @@ pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
     cancel_token: CancellationToken,
 ) -> Result<()> {
     'outer: loop {
-        let transparent_accounts = incoming_transparent_addresses(network, connection).await?;
-
-        let sapling_accounts = sqlx::query(
-            r#"SELECT account, name, xvk FROM accounts a JOIN sapling_accounts s
-            ON a.id_account = s.account"#,
-        )
-        .map(|row: SqliteRow| {
-            let account: u32 = row.get(0);
-            let name: String = row.get(1);
-            let xvk: Vec<u8> = row.get(2);
-            let fvk = DiversifiableFullViewingKey::from_bytes(&xvk.try_into().unwrap()).unwrap();
-            (account, name, fvk)
-        })
-        .fetch_all(&mut *connection)
-        .await
-        .context("sapling_accounts")?;
-
-        let orchard_accounts = sqlx::query(
-            r#"SELECT account, name, xvk FROM accounts a JOIN orchard_accounts o
-            ON a.id_account = o.account"#,
-        )
-        .map(|row: SqliteRow| {
-            let account: u32 = row.get(0);
-            let name: String = row.get(1);
-            let xvk: Vec<u8> = row.get(2);
-            let fvk = orchard::keys::FullViewingKey::read(&*xvk).unwrap();
-            (account, name, fvk)
-        })
-        .fetch_all(&mut *connection)
-        .await
-        .context("orchard_accounts")?;
+        let keys = viewing_keys(network, connection, None).await?;
 
         let height = client.latest_height().await?;
         mempool_tx.send(MempoolMsg::BlockHeight(height)).await;
@@ -102,9 +72,9 @@ pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
                                 network,
                                 connection,
                                 height,
-                                &transparent_accounts,
-                                &sapling_accounts,
-                                &orchard_accounts,
+                                &keys.transparent,
+                                &keys.sapling,
+                                &keys.orchard,
                                 &tx_data,
                             ).await?;
                             let amounts = notes
@@ -137,16 +107,84 @@ pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
     Ok(())
 }
 
+pub type SaplingKey = (u32, String, DiversifiableFullViewingKey);
+pub type OrchardKey = (u32, String, orchard::keys::FullViewingKey);
+
+pub(crate) struct ViewingKeys {
+    pub transparent: Vec<TransparentKey>,
+    pub sapling: Vec<SaplingKey>,
+    pub orchard: Vec<OrchardKey>,
+}
+
+/// The keys of every account, or of `account` alone, that recognize what a transaction pays it.
+pub(crate) async fn viewing_keys(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: Option<u32>,
+) -> Result<ViewingKeys> {
+    let transparent = incoming_transparent_addresses(network, connection, account).await?;
+
+    let sapling = sqlx::query(
+        r#"SELECT account, name, xvk FROM accounts a JOIN sapling_accounts s
+        ON a.id_account = s.account WHERE ?1 IS NULL OR a.id_account = ?1"#,
+    )
+    .bind(account)
+    .map(|row: SqliteRow| {
+        let account: u32 = row.get(0);
+        let name: String = row.get(1);
+        let xvk: Vec<u8> = row.get(2);
+        let fvk = <[u8; 128]>::try_from(xvk.as_slice())
+            .ok()
+            .and_then(|xvk| DiversifiableFullViewingKey::from_bytes(&xvk))
+            .with_context(|| format!("Sapling viewing key of account {account} is not valid"))?;
+        Ok((account, name, fvk))
+    })
+    .fetch_all(&mut *connection)
+    .await
+    .context("sapling_accounts")?
+    .into_iter()
+    .collect::<Result<_>>()?;
+
+    let orchard = sqlx::query(
+        r#"SELECT account, name, xvk FROM accounts a JOIN orchard_accounts o
+        ON a.id_account = o.account WHERE ?1 IS NULL OR a.id_account = ?1"#,
+    )
+    .bind(account)
+    .map(|row: SqliteRow| {
+        let account: u32 = row.get(0);
+        let name: String = row.get(1);
+        let xvk: Vec<u8> = row.get(2);
+        let fvk = orchard::keys::FullViewingKey::read(&*xvk)
+            .ok()
+            .with_context(|| format!("Orchard viewing key of account {account} is not valid"))?;
+        Ok((account, name, fvk))
+    })
+    .fetch_all(&mut *connection)
+    .await
+    .context("orchard_accounts")?
+    .into_iter()
+    .collect::<Result<_>>()?;
+
+    Ok(ViewingKeys {
+        transparent,
+        sapling,
+        orchard,
+    })
+}
+
 /// An ephemeral address receives only what the wallet's own ZIP 320 payment passes through it.
 async fn incoming_transparent_addresses(
     network: &Network,
     connection: &mut SqliteConnection,
+    account: Option<u32>,
 ) -> Result<Vec<TransparentKey>> {
     let rows: Vec<(u32, String, String)> = sqlx::query_as(
         r#"SELECT a.id_account, a.name, ta.address FROM accounts a
         JOIN transparent_address_accounts ta
-        ON a.id_account = ta.account AND ta.scope <> 2"#,
+        ON a.id_account = ta.account AND ta.scope <> 2
+        WHERE ?1 IS NULL OR a.id_account = ?1"#,
     )
+    .bind(account)
     .fetch_all(&mut *connection)
     .await
     .context("transparent_accounts")?;
@@ -173,11 +211,27 @@ pub async fn decode_raw_transaction(
     connection: &mut SqliteConnection,
     height: u32,
     tkeys: &[TransparentKey],
-    zkeys: &[(u32, String, DiversifiableFullViewingKey)],
-    okeys: &[(u32, String, orchard::keys::FullViewingKey)],
+    zkeys: &[SaplingKey],
+    okeys: &[OrchardKey],
     tx_data: &TransactionData<Authorized>,
 ) -> Result<Vec<MempoolNote>> {
     let mut notes = spent_notes(connection, tx_data).await?;
+    notes.extend(received_notes(
+        network, height, tkeys, zkeys, okeys, tx_data,
+    ));
+    Ok(notes)
+}
+
+/// The outputs of `tx_data` the keys recognize, as notes of the accounts they pay.
+pub(crate) fn received_notes(
+    network: &Network,
+    height: u32,
+    tkeys: &[TransparentKey],
+    zkeys: &[SaplingKey],
+    okeys: &[OrchardKey],
+    tx_data: &TransactionData<Authorized>,
+) -> Vec<MempoolNote> {
+    let mut notes = vec![];
 
     if let Some(tbundle) = tx_data.transparent_bundle() {
         for (_, value, receiver) in transparent_outputs(tbundle) {
@@ -296,7 +350,7 @@ pub async fn decode_raw_transaction(
     if let Some(iwbundle) = tx_data.ironwood_bundle() {
         process_orchard_bundle!(iwbundle, 3, IronwoodDomain, None);
     }
-    Ok(notes)
+    notes
 }
 
 async fn spent_notes(
@@ -365,7 +419,7 @@ mod tests {
         .await
         .expect("receive addresses");
 
-        let watched = incoming_transparent_addresses(&Network::Main, &mut connection)
+        let watched = incoming_transparent_addresses(&Network::Main, &mut connection, None)
             .await
             .expect("addresses");
 
@@ -390,7 +444,7 @@ mod tests {
             .expect("query")
             .expect("pq address");
         let tx = crate::sync::tests::transaction_paying_pq(&pq_address, 70_000);
-        let tkeys = incoming_transparent_addresses(&Network::Main, &mut connection)
+        let tkeys = incoming_transparent_addresses(&Network::Main, &mut connection, None)
             .await
             .expect("addresses");
 

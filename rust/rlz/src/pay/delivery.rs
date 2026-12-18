@@ -81,10 +81,20 @@ pub(crate) async fn reserve_package(
     let parsed = parse_transaction(raw)?;
     match summary.filter(|_| parsed.expiry_height != 0) {
         Some(summary) => {
-            reserve_for_delivery(connection, account, raw, &parsed, Some(&summary), time).await?
+            reserve_for_delivery(
+                network,
+                connection,
+                account,
+                raw,
+                &parsed,
+                Some(&summary),
+                time,
+            )
+            .await?
         }
         None => {
             reserve_parsed_transaction(
+                network,
                 connection,
                 account,
                 raw,
@@ -119,7 +129,16 @@ pub(crate) async fn broadcast_package(
             reserve_payment(network, connection, account, raw, follow_up, time).await?
         }
         (None, Some(summary)) => {
-            reserve_for_delivery(connection, account, raw, &parsed, Some(&summary), time).await?;
+            reserve_for_delivery(
+                network,
+                connection,
+                account,
+                raw,
+                &parsed,
+                Some(&summary),
+                time,
+            )
+            .await?;
             transaction_id(raw)?
         }
         (None, None) => {
@@ -653,6 +672,7 @@ pub(crate) mod tests {
         let raw = reserved_send(&mut connection, 1, FAR_EXPIRY).await;
 
         reserve_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &raw,
@@ -1213,6 +1233,7 @@ pub(crate) mod tests {
             let raw = reserved_send(&mut connection, 1, EXPIRY).await;
             let other = own_send(&mut connection, 2, EXPIRY, &[(1, 50_000)]).await;
             reserve_transaction(
+                &Network::Main,
                 &mut connection,
                 ACCOUNT,
                 &other,

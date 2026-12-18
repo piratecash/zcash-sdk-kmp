@@ -1,12 +1,16 @@
+use std::collections::BTreeMap;
+
 use anyhow::{ensure, Context as _, Result};
 use sqlx::{Connection as _, Row, Sqlite, SqliteConnection, Transaction as SqliteTransaction};
 use zcash_primitives::transaction::{
     builder::NU7_DEFAULT_TX_EXPIRY_DELTA, Authorized, Transaction, TransactionData, TxVersion,
 };
-use zcash_protocol::consensus::BranchId;
+use zcash_protocol::{consensus::BranchId, value::MAX_MONEY};
 
+use crate::api::mempool::MempoolNote;
 use crate::api::{coin::Network, pay::DEFAULT_CONFIRMATIONS};
 use crate::db::get_sync_height;
+use crate::mempool::{received_notes, viewing_keys};
 use crate::pay::delivery::{self, SendSummary};
 use crate::pay::{error::Error, fee::MAX_RELAY_TX_SIZE, zip320};
 use crate::{net::BroadcastOutcome, Client};
@@ -99,6 +103,7 @@ pub enum OwnInputs {
 }
 
 pub async fn reserve_transaction(
+    network: &Network,
     connection: &mut SqliteConnection,
     account: u32,
     raw: &[u8],
@@ -106,7 +111,10 @@ pub async fn reserve_transaction(
     chain_tip: impl AsyncFnOnce() -> Result<u32>,
 ) -> Result<()> {
     let parsed = parse_transaction(raw)?;
-    reserve_parsed_transaction(connection, account, raw, &parsed, own_inputs, chain_tip).await
+    reserve_parsed_transaction(
+        network, connection, account, raw, &parsed, own_inputs, chain_tip,
+    )
+    .await
 }
 
 pub async fn reserve_and_send(
@@ -119,9 +127,15 @@ pub async fn reserve_and_send(
     own_inputs: OwnInputs,
 ) -> Result<BroadcastOutcome> {
     let parsed = parse_transaction(raw)?;
-    reserve_parsed_transaction(connection, account, raw, &parsed, own_inputs, async || {
-        client.latest_height().await
-    })
+    reserve_parsed_transaction(
+        network,
+        connection,
+        account,
+        raw,
+        &parsed,
+        own_inputs,
+        async || client.latest_height().await,
+    )
     .await?;
     send_reserved(network, connection, client, account, height, raw, true).await
 }
@@ -186,9 +200,44 @@ async fn delete_reservation(
             .bind(&txid)
             .execute(&mut *transaction)
             .await?;
+        sqlx::query(
+            "DELETE FROM pending_send_returns
+            WHERE account = ?1 AND (txid = ?2 OR owner_txid = ?2)",
+        )
+        .bind(account)
+        .bind(&txid)
+        .execute(&mut *transaction)
+        .await?;
     }
     transaction.commit().await?;
     Ok(released > 0)
+}
+
+/// Drops the returns of sends no reservation holds within the reorg margin any more, and of sends
+/// with a step mined past it: their real notes count instead, and kept rows slow every balance read.
+pub(crate) async fn drop_settled_send_returns(
+    connection: &mut SqliteConnection,
+    account: u32,
+    height: u32,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM pending_send_returns WHERE account = ?1 AND (NOT EXISTS (
+                SELECT 1 FROM pending_spend_inputs p
+                WHERE p.account = ?1 AND p.owner_txid = pending_send_returns.owner_txid
+                    AND (p.expiry_height = 0 OR p.expiry_height + ?2 > ?3
+                        OR EXISTS (SELECT 1 FROM active_pending_spend_inputs a
+                            WHERE a.account = ?1 AND a.owner_txid = p.owner_txid)))
+            OR owner_txid IN (SELECT r.owner_txid FROM pending_send_returns r
+                JOIN transactions t ON t.account = r.account
+                    AND (t.txid = r.owner_txid OR t.txid = r.txid)
+                WHERE r.account = ?1 AND t.height + ?2 <= ?3))",
+    )
+    .bind(account)
+    .bind(REORG_MARGIN)
+    .bind(height)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 /// A fork from before the branch ended could still mine the transaction, and a deleted reservation
@@ -263,6 +312,7 @@ pub(crate) fn check_relay_size(raw: &[u8]) -> Result<()> {
 }
 
 pub(crate) async fn reserve_parsed_transaction(
+    network: &Network,
     connection: &mut SqliteConnection,
     account: u32,
     raw: &[u8],
@@ -300,6 +350,16 @@ pub(crate) async fn reserve_parsed_transaction(
     };
     claim_inputs(&mut transaction, account, parsed, owned_inputs, hold).await?;
     record_pending_tx(&mut transaction, account, parsed, scanned_height).await?;
+    record_send_returns(
+        &mut transaction,
+        network,
+        account,
+        &parsed.txid,
+        &parsed.txid,
+        raw,
+        Some(tip),
+    )
+    .await?;
     transaction.commit().await?;
     tracing::debug!(
         account,
@@ -315,6 +375,7 @@ pub(crate) async fn reserve_parsed_transaction(
 /// Reserves a send to deliver: the inputs are held until the signed expiry, no tip is read, and
 /// the raw and `summary` are kept in the same transaction. A delivered send is left as it is.
 pub(crate) async fn reserve_for_delivery(
+    network: &Network,
     connection: &mut SqliteConnection,
     account: u32,
     raw: &[u8],
@@ -341,6 +402,16 @@ pub(crate) async fn reserve_for_delivery(
     )
     .await?;
     keep_for_delivery(&mut transaction, account, raw, parsed, summary, time).await?;
+    record_send_returns(
+        &mut transaction,
+        network,
+        account,
+        &parsed.txid,
+        &parsed.txid,
+        raw,
+        None,
+    )
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -358,6 +429,93 @@ pub(crate) async fn keep_for_delivery(
     let scanned_height = unexpired_scanned_height(connection, account, parsed).await?;
     record_pending_tx(connection, account, parsed, scanned_height).await?;
     delivery::store(connection, account, &parsed.txid, raw, summary, time).await
+}
+
+/// Records what `raw` pays back to the account, per pool, held by `owner_txid`'s reservation.
+/// Bytes or keys that cannot be read record nothing: the balance then shows the send as before.
+pub(crate) async fn record_send_returns(
+    connection: &mut SqliteConnection,
+    network: &Network,
+    account: u32,
+    owner_txid: &[u8],
+    txid: &[u8],
+    raw: &[u8],
+    tip: Option<u32>,
+) -> Result<()> {
+    let returns = match send_returns(connection, network, account, raw, tip).await {
+        Ok(returns) => returns,
+        Err(error) if error.downcast_ref::<sqlx::Error>().is_some() => return Err(error),
+        Err(error) => {
+            tracing::warn!(account, "Send returns not recorded: {error:#}");
+            return Ok(());
+        }
+    };
+    for (pool, value) in returns {
+        sqlx::query(
+            "INSERT INTO pending_send_returns(account, owner_txid, txid, pool, value)
+            VALUES (?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(account, txid, pool) DO UPDATE SET
+                owner_txid = excluded.owner_txid,
+                value = excluded.value",
+        )
+        .bind(account)
+        .bind(owner_txid)
+        .bind(txid)
+        .bind(pool)
+        .bind(value)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+/// What `raw` pays the account, per pool.
+async fn send_returns(
+    connection: &mut SqliteConnection,
+    network: &Network,
+    account: u32,
+    raw: &[u8],
+    tip: Option<u32>,
+) -> Result<BTreeMap<u8, i64>> {
+    let tx = read_transaction(raw)?;
+    // The note plaintext version follows the height the transaction was built for, not the scan.
+    let height = match u32::from(tx.expiry_height()) {
+        0 => get_sync_height(&mut *connection, account)
+            .await?
+            .unwrap_or_default()
+            .max(tip.unwrap_or_default()),
+        expiry => expiry,
+    };
+    let keys = viewing_keys(network, connection, Some(account)).await?;
+    returns_by_pool(received_notes(
+        network,
+        height,
+        &keys.transparent,
+        &keys.sapling,
+        &keys.orchard,
+        &tx.into_data(),
+    ))
+}
+
+/// Bytes from elsewhere may carry any note values, so a total outside the money range fails the
+/// whole transaction.
+fn returns_by_pool(notes: Vec<MempoolNote>) -> Result<BTreeMap<u8, i64>> {
+    let money = 0..=MAX_MONEY as i64;
+    let mut total = 0;
+    let mut returns = BTreeMap::new();
+    for note in notes {
+        ensure!(
+            money.contains(&note.value),
+            "Transaction output outside the money range"
+        );
+        total += note.value;
+        ensure!(
+            money.contains(&total),
+            "Transaction returns outside the money range"
+        );
+        *returns.entry(note.pool).or_default() += note.value;
+    }
+    Ok(returns)
 }
 
 /// The account's inputs `parsed` spends, or `None` once a transaction spending none is settled.
@@ -455,6 +613,17 @@ async fn claim_inputs(
     hold_until: u32,
 ) -> Result<()> {
     for input in owned_inputs {
+        // A send that loses an input to another send is no longer whole.
+        sqlx::query(
+            "DELETE FROM pending_send_returns WHERE account = ?1 AND owner_txid IN (
+                SELECT owner_txid FROM pending_spend_inputs
+                WHERE account = ?1 AND nullifier = ?2 AND owner_txid != ?3)",
+        )
+        .bind(account)
+        .bind(&input)
+        .bind(&parsed.txid)
+        .execute(&mut **transaction)
+        .await?;
         let result = sqlx::query(
             "INSERT INTO pending_spend_inputs(account, nullifier, owner_txid, expiry_height)
             VALUES (?1, ?2, ?3, ?4)
@@ -641,6 +810,7 @@ pub(crate) mod tests {
         let mut connection = owning_note().await;
 
         let result = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &oversized(),
@@ -660,6 +830,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
 
         let result = reserve_for_delivery(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &oversized(),
@@ -857,6 +1028,7 @@ pub(crate) mod tests {
         let parsed = parse_transaction(&raw).expect("parse");
         insert_note(&mut connection, ACCOUNT, &input, 50, 80).await;
         reserve_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &raw,
@@ -1020,6 +1192,7 @@ pub(crate) mod tests {
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
 
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1072,6 +1245,7 @@ pub(crate) mod tests {
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
 
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1082,6 +1256,7 @@ pub(crate) mod tests {
         .await
         .expect("first reserve");
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1092,6 +1267,7 @@ pub(crate) mod tests {
         .await
         .expect("idempotent reserve");
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1120,6 +1296,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1153,6 +1330,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1215,6 +1393,7 @@ pub(crate) mod tests {
         tip: u32,
     ) -> u32 {
         reserve_parsed_transaction(
+            &Network::Main,
             connection,
             ACCOUNT,
             &[],
@@ -1307,6 +1486,7 @@ pub(crate) mod tests {
         let mut connection = wallet_with_note().await;
 
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1334,6 +1514,7 @@ pub(crate) mod tests {
         };
 
         reserve_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &raw,
@@ -1343,6 +1524,7 @@ pub(crate) mod tests {
         .await
         .expect("nothing to reserve");
         reserve_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &raw,
@@ -1373,6 +1555,7 @@ pub(crate) mod tests {
         insert_note(&mut connection, ACCOUNT + 1, &NOTE, 50, 80).await;
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1393,6 +1576,7 @@ pub(crate) mod tests {
         let (raw, _) = transparent_transaction();
 
         reserve_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &raw,
@@ -1412,6 +1596,7 @@ pub(crate) mod tests {
         let (raw, _) = transparent_transaction();
 
         let error = reserve_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &raw,
@@ -1431,6 +1616,7 @@ pub(crate) mod tests {
         insert_note(&mut connection, ACCOUNT + 1, &NOTE, 50, 80).await;
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1456,6 +1642,7 @@ pub(crate) mod tests {
             .expect("lock note");
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1492,6 +1679,7 @@ pub(crate) mod tests {
         .expect("spend");
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1511,6 +1699,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1522,6 +1711,7 @@ pub(crate) mod tests {
         .expect("first reserve");
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1543,6 +1733,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1555,6 +1746,7 @@ pub(crate) mod tests {
         rewind_notes(&mut connection, ACCOUNT).await;
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1574,6 +1766,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1586,6 +1779,7 @@ pub(crate) mod tests {
         rewind_notes(&mut connection, ACCOUNT).await;
 
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1605,6 +1799,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 50).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 40).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1618,6 +1813,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
 
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1637,6 +1833,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
 
         let error = reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1889,6 +2086,7 @@ pub(crate) mod tests {
         set_sync_height(&mut connection, ACCOUNT, 100).await;
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1948,6 +2146,7 @@ pub(crate) mod tests {
         insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
 
         reserve_parsed_transaction(
+            &Network::Main,
             &mut connection,
             ACCOUNT,
             &[],
@@ -1959,5 +2158,588 @@ pub(crate) mod tests {
         .expect("an owned input reserves as usual");
 
         assert_eq!(pending_row_counts(&mut connection, ACCOUNT).await, (1, 1));
+    }
+
+    const A1: [u8; 4] = [0xa1; 4];
+    const A2: [u8; 4] = [0xa2; 4];
+    const C: [u8; 4] = [0xc0; 4];
+    const D: [u8; 4] = [0xd0; 4];
+    /// The sync height of the send scenarios below; a send expires at `EXPIRY`.
+    const NOW: u32 = 100;
+    const EXPIRY: u32 = 120;
+
+    async fn reserve_send(
+        connection: &mut SqliteConnection,
+        txid: u8,
+        inputs: &[[u8; 4]],
+        expiry_height: u32,
+    ) {
+        let parsed = ParsedTransaction {
+            inputs: inputs.iter().map(|input| input.to_vec()).collect(),
+            ..parsed(txid, expiry_height)
+        };
+        reserve_parsed_transaction(
+            &Network::Main,
+            connection,
+            ACCOUNT,
+            &[],
+            &parsed,
+            OwnInputs::Required,
+            at_tip(TIP),
+        )
+        .await
+        .expect("reserve");
+    }
+
+    async fn insert_send_return(
+        connection: &mut SqliteConnection,
+        owner: u8,
+        txid: u8,
+        pool: u8,
+        value: u64,
+    ) {
+        sqlx::query(
+            "INSERT INTO pending_send_returns(account, owner_txid, txid, pool, value)
+            VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(ACCOUNT)
+        .bind(vec![owner; 32])
+        .bind(vec![txid; 32])
+        .bind(pool)
+        .bind(value as i64)
+        .execute(connection)
+        .await
+        .expect("send return");
+    }
+
+    /// The change note a scan finds in a mined send.
+    async fn insert_change_note(
+        connection: &mut SqliteConnection,
+        nullifier: &[u8],
+        value: u64,
+        height: u32,
+    ) {
+        sqlx::query(
+            "INSERT INTO notes(height, account, pool, scope, nullifier, tx, value)
+            VALUES (?1, ?2, 1, 1, ?3, 0, ?4)",
+        )
+        .bind(height)
+        .bind(ACCOUNT)
+        .bind(nullifier)
+        .bind(value as i64)
+        .execute(connection)
+        .await
+        .expect("change note");
+    }
+
+    /// What a scan of the block mining `txid` writes: the transaction and its spends of `inputs`.
+    async fn mine(connection: &mut SqliteConnection, txid: u8, height: u32, inputs: &[[u8; 4]]) {
+        let id_tx: i64 = sqlx::query_scalar(
+            "INSERT INTO transactions(account, txid, height, time) VALUES (?1, ?2, ?3, 0)
+            RETURNING id_tx",
+        )
+        .bind(ACCOUNT)
+        .bind(vec![txid; 32])
+        .bind(height)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("transaction");
+        for input in inputs {
+            sqlx::query(
+                "INSERT INTO spends(id_note, height, account, pool, tx, value)
+                SELECT id_note, ?2, account, pool, ?3, -value FROM notes
+                WHERE account = ?1 AND nullifier = ?4",
+            )
+            .bind(ACCOUNT)
+            .bind(height)
+            .bind(id_tx)
+            .bind(&input[..])
+            .execute(&mut *connection)
+            .await
+            .expect("spend");
+        }
+    }
+
+    /// A rewind to below `height`: whatever was scanned there goes, the reservations stay.
+    async fn rewind_from(connection: &mut SqliteConnection, height: u32) {
+        for table in ["spends", "transactions", "notes"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE height >= ?1"
+            )))
+            .bind(height)
+            .execute(&mut *connection)
+            .await
+            .expect("rewind");
+        }
+        set_sync_height(connection, ACCOUNT, height - 1).await;
+    }
+
+    async fn pool_balance(connection: &mut SqliteConnection, confirmations: u32) -> Balance {
+        calculate_balance_breakdown(connection, ACCOUNT, confirmations)
+            .await
+            .expect("balance")
+            .0[1]
+    }
+
+    fn balance(available: u64, locked: u64, change_pending: u64, value_pending: u64) -> Balance {
+        Balance {
+            available,
+            locked,
+            change_pending,
+            value_pending,
+        }
+    }
+
+    /// One confirmed note `A1` of 50 000 and a spare one of 7 000, synced to `NOW`.
+    async fn sending_wallet() -> SqliteConnection {
+        let mut connection = memory_db().await;
+        set_sync_height(&mut connection, ACCOUNT, NOW).await;
+        insert_note(&mut connection, ACCOUNT, &A1, 50_000, 80).await;
+        insert_note(&mut connection, ACCOUNT, &[0x5e; 4], 7_000, 80).await;
+        connection
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_whole_send_shows_its_returns_instead_of_its_inputs() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        insert_send_return(&mut connection, 1, 1, 2, 5_000).await;
+
+        let balances = calculate_balance_breakdown(&mut connection, ACCOUNT, 0)
+            .await
+            .expect("balance")
+            .0;
+
+        assert_eq!(balances[1], balance(7_000, 0, 30_000, 0));
+        assert_eq!(balances[2], balance(0, 0, 5_000, 0));
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_whole_send_of_a_young_input_counts_it_once() {
+        let mut connection = memory_db().await;
+        set_sync_height(&mut connection, ACCOUNT, NOW).await;
+        insert_note(&mut connection, ACCOUNT, &A1, 50_000, NOW - 2).await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 10).await,
+            balance(0, 0, 30_000, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_send_without_returns_shows_its_inputs_as_before() {
+        let mut connection = sending_wallet().await;
+        insert_note(&mut connection, ACCOUNT, &A2, 20_000, NOW - 2).await;
+        reserve_send(&mut connection, 1, &[A1, A2], EXPIRY).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 10).await,
+            balance(7_000, 50_000, 0, 20_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_mined_send_shows_its_change_note_once() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+
+        mine(&mut connection, 1, NOW + 1, &[A1]).await;
+        insert_change_note(&mut connection, &C, 30_000, NOW + 1).await;
+        set_sync_height(&mut connection, ACCOUNT, NOW + 1).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 10).await,
+            balance(7_000, 0, 30_000, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_send_in_a_block_before_its_spends_adds_nothing() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+
+        mine(&mut connection, 1, NOW + 1, &[]).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 50_000, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_mined_step_of_the_package_adds_nothing() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 2, 0, 30_000).await;
+
+        mine(&mut connection, 2, NOW + 1, &[]).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 50_000, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_rewound_send_shows_its_returns_pending_again() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        mine(&mut connection, 1, NOW + 1, &[A1]).await;
+        insert_change_note(&mut connection, &C, 30_000, NOW + 1).await;
+        set_sync_height(&mut connection, ACCOUNT, NOW + 1).await;
+
+        rewind_from(&mut connection, NOW + 1).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 0, 30_000, 0)
+        );
+    }
+
+    /// Send 1 spends `A1` for change `C`; once it is mined, send 2 spends `C` and `D` for 20 000.
+    async fn chained_sends() -> SqliteConnection {
+        let mut connection = sending_wallet().await;
+        insert_note(&mut connection, ACCOUNT, &D, 40_000, 80).await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        mine(&mut connection, 1, NOW + 1, &[A1]).await;
+        insert_change_note(&mut connection, &C, 30_000, NOW + 1).await;
+        set_sync_height(&mut connection, ACCOUNT, NOW + 1).await;
+        reserve_send(&mut connection, 2, &[C, D], EXPIRY + 30).await;
+        insert_send_return(&mut connection, 2, 2, 1, 20_000).await;
+        connection
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_chain_on_a_rewound_change_note_is_not_counted_twice() {
+        let mut connection = chained_sends().await;
+        let chained = pool_balance(&mut connection, 0).await;
+
+        rewind_from(&mut connection, NOW + 1).await;
+
+        assert_eq!(chained, balance(7_000, 0, 20_000, 0));
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 40_000, 30_000, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_expired_first_send_of_a_chain_is_not_counted_twice() {
+        let mut connection = chained_sends().await;
+        rewind_from(&mut connection, NOW + 1).await;
+
+        set_sync_height(&mut connection, ACCOUNT, EXPIRY).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(57_000, 40_000, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_input_spent_elsewhere_keeps_the_rest_locked_without_returns(
+    ) {
+        let mut connection = sending_wallet().await;
+        insert_note(&mut connection, ACCOUNT, &A2, 20_000, 80).await;
+        reserve_send(&mut connection, 1, &[A1, A2], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+
+        mine(&mut connection, 9, NOW + 1, &[A1]).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 20_000, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_returns_above_the_inputs_add_nothing() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        insert_send_return(&mut connection, 1, 2, 0, 20_001).await;
+
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 50_000, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_reservation_held_past_100_blocks_keeps_its_returns() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], 0).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        let later = NOW + 101;
+        let held_until: u32 = sqlx::query_scalar("SELECT expiry_height FROM pending_spend_inputs")
+            .fetch_one(&mut connection)
+            .await
+            .expect("reservation");
+        assert!(held_until > later);
+
+        set_sync_height(&mut connection, ACCOUNT, later).await;
+        merge_pending_txs(&mut connection, ACCOUNT, later)
+            .await
+            .expect("merge");
+
+        assert_eq!(pending_row_counts(&mut connection, ACCOUNT).await, (1, 0));
+        assert_eq!(
+            pool_balance(&mut connection, 0).await,
+            balance(7_000, 0, 30_000, 0)
+        );
+    }
+
+    async fn send_return_owners(connection: &mut SqliteConnection) -> Vec<(Vec<u8>, Vec<u8>)> {
+        sqlx::query_as(
+            "SELECT owner_txid, txid FROM pending_send_returns ORDER BY owner_txid, txid",
+        )
+        .fetch_all(connection)
+        .await
+        .expect("send returns")
+    }
+
+    #[tokio::test]
+    async fn release_reservation_drops_the_returns_of_the_send_and_of_the_steps_it_holds() {
+        let mut connection = sending_wallet().await;
+        insert_note(&mut connection, ACCOUNT, &A2, 20_000, 80).await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        insert_send_return(&mut connection, 1, 2, 0, 10_000).await;
+        reserve_send(&mut connection, 3, &[A2], EXPIRY).await;
+        insert_send_return(&mut connection, 3, 3, 1, 5_000).await;
+
+        assert!(release_reservation(&mut connection, ACCOUNT, &[1; 32], false).await);
+
+        assert_eq!(
+            send_return_owners(&mut connection).await,
+            vec![(vec![3; 32], vec![3; 32])]
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_settled_send_returns_keeps_the_rows_of_a_send_still_holding_inputs() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        insert_send_return(&mut connection, 5, 5, 1, 1_000).await;
+        set_sync_height(&mut connection, ACCOUNT, EXPIRY + 1).await;
+
+        drop_settled_send_returns(&mut connection, ACCOUNT, EXPIRY + 1)
+            .await
+            .expect("dropped");
+
+        assert_eq!(
+            send_return_owners(&mut connection).await,
+            vec![(vec![1; 32], vec![1; 32])]
+        );
+    }
+
+    #[tokio::test]
+    async fn reserve_transaction_input_taken_from_an_expired_send_drops_its_returns() {
+        let mut connection = sending_wallet().await;
+        insert_note(&mut connection, ACCOUNT, &A2, 50_000, 80).await;
+        reserve_send(&mut connection, 1, &[A1, A2], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        set_sync_height(&mut connection, ACCOUNT, EXPIRY + 1).await;
+
+        reserve_send(&mut connection, 3, &[A1], EXPIRY + 30).await;
+
+        assert_eq!(send_return_owners(&mut connection).await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn drop_settled_send_returns_reservation_expired_past_the_reorg_margin_drops_its_rows() {
+        let mut connection = sending_wallet().await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+
+        let mut owners = vec![];
+        for height in [EXPIRY + REORG_MARGIN - 1, EXPIRY + REORG_MARGIN] {
+            set_sync_height(&mut connection, ACCOUNT, height).await;
+            drop_settled_send_returns(&mut connection, ACCOUNT, height)
+                .await
+                .expect("dropped");
+            owners.push(send_return_owners(&mut connection).await.len());
+        }
+
+        assert_eq!(owners, vec![1, 0]);
+    }
+
+    #[tokio::test]
+    async fn drop_settled_send_returns_step_mined_past_the_reorg_margin_drops_the_whole_send() {
+        let mut connection = sending_wallet().await;
+        insert_note(&mut connection, ACCOUNT, &A2, 20_000, 80).await;
+        reserve_send(&mut connection, 1, &[A1], EXPIRY).await;
+        insert_send_return(&mut connection, 1, 1, 1, 30_000).await;
+        insert_send_return(&mut connection, 1, 2, 0, 10_000).await;
+        reserve_send(&mut connection, 3, &[A2], EXPIRY).await;
+        insert_send_return(&mut connection, 3, 3, 1, 5_000).await;
+        sqlx::query("INSERT INTO transactions(txid, height, account) VALUES (?1, 90, ?2)")
+            .bind(vec![2u8; 32])
+            .bind(ACCOUNT)
+            .execute(&mut connection)
+            .await
+            .expect("mined");
+
+        let mut owners = vec![];
+        for height in [90 + REORG_MARGIN - 1, 90 + REORG_MARGIN] {
+            drop_settled_send_returns(&mut connection, ACCOUNT, height)
+                .await
+                .expect("dropped");
+            owners.push(send_return_owners(&mut connection).await);
+        }
+
+        assert_eq!(
+            owners,
+            vec![
+                vec![
+                    (vec![1; 32], vec![1; 32]),
+                    (vec![1; 32], vec![2; 32]),
+                    (vec![3; 32], vec![3; 32])
+                ],
+                vec![(vec![3; 32], vec![3; 32])]
+            ]
+        );
+    }
+
+    async fn restored_wallet() -> (SqliteConnection, u32) {
+        let mut connection = memory_db().await;
+        let account = crate::account::tests::restore(
+            &mut connection,
+            crate::account::tests::TEST_PHRASE,
+            0,
+            None,
+        )
+        .await
+        .expect("restore");
+        set_sync_height(&mut connection, account, NOW).await;
+        (connection, account)
+    }
+
+    #[tokio::test]
+    async fn record_send_returns_output_outside_the_money_range_records_nothing() {
+        let (mut connection, account) = restored_wallet().await;
+        let fvk = orchard::keys::FullViewingKey::from(
+            crate::account::tests::test_usk(0)
+                .orchard()
+                .expect("orchard"),
+        );
+        let mut recorded = vec![];
+        for value in [42_000, u64::MAX, zcash_protocol::value::MAX_MONEY + 1] {
+            let (raw, _) = crate::net::tests::v6_zsa_tx_with_options(
+                Some(&fvk),
+                None,
+                orchard::note::AssetBase::zatoshi(),
+                value,
+            );
+            let txid = vec![value as u8; 32];
+            record_send_returns(
+                &mut connection,
+                &Network::Main,
+                account,
+                &txid,
+                &txid,
+                &raw,
+                None,
+            )
+            .await
+            .expect("recorded");
+            recorded.push(crate::pay::plan_tests::recorded_returns(&mut connection, account).await);
+        }
+
+        assert_eq!(recorded, vec![vec![(2, 42_000)]; 3]);
+    }
+
+    #[test]
+    fn returns_by_pool_total_beyond_the_money_range_fails() {
+        let note = |pool, value| MempoolNote {
+            account: 0,
+            name: String::new(),
+            value,
+            pool,
+            scope: 1,
+            diversifier: None,
+            diversifier_index: None,
+            address: None,
+            memo: None,
+        };
+        let max = zcash_protocol::value::MAX_MONEY as i64;
+
+        assert_eq!(
+            returns_by_pool(vec![note(0, 3), note(2, 4), note(0, 5)]).expect("in range"),
+            BTreeMap::from([(0, 8), (2, 4)])
+        );
+        assert!(returns_by_pool(vec![note(0, max), note(2, max)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn reserve_transaction_database_failure_reading_returns_fails() {
+        let (mut connection, account) = restored_wallet().await;
+        sqlx::query("DROP TABLE orchard_accounts")
+            .execute(&mut connection)
+            .await
+            .expect("drop");
+        let (raw, input) = transparent_transaction();
+        insert_note(&mut connection, account, &input, 50, 80).await;
+
+        let reserved = reserve_transaction(
+            &Network::Main,
+            &mut connection,
+            account,
+            &raw,
+            OwnInputs::Required,
+            at_tip(TIP),
+        )
+        .await;
+
+        assert!(reserved.is_err());
+        assert_eq!(pending_row_counts(&mut connection, account).await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn reserve_transaction_undecodable_stored_key_reserves_without_returns() {
+        for corrupt in [
+            "UPDATE sapling_accounts SET xvk = x'010203' WHERE account = ?1",
+            "UPDATE orchard_accounts SET xvk = zeroblob(96) WHERE account = ?1",
+            "UPDATE transparent_address_accounts SET address = 'not an address' WHERE account = ?1",
+        ] {
+            let (mut connection, account) = restored_wallet().await;
+            sqlx::query(sqlx::AssertSqlSafe(corrupt))
+                .bind(account)
+                .execute(&mut connection)
+                .await
+                .expect("corrupt");
+            let (raw, input) = transparent_transaction();
+            insert_note(&mut connection, account, &input, 50, 80).await;
+
+            reserve_transaction(
+                &Network::Main,
+                &mut connection,
+                account,
+                &raw,
+                OwnInputs::Required,
+                at_tip(TIP),
+            )
+            .await
+            .expect(corrupt);
+
+            assert_eq!(
+                pending_row_counts(&mut connection, account).await,
+                (1, 1),
+                "{corrupt}"
+            );
+            assert_eq!(
+                crate::pay::plan_tests::recorded_returns(&mut connection, account).await,
+                vec![],
+                "{corrupt}"
+            );
+        }
     }
 }

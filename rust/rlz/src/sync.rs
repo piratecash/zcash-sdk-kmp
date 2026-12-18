@@ -1227,6 +1227,7 @@ pub(crate) async fn finish_ingest_and_deliver(
     }
     for &account in accounts {
         merge_pending_txs(connection, account, current_height).await?;
+        crate::pay::reserve::drop_settled_send_returns(connection, account, current_height).await?;
         deliver_kept_sends(network, connection, client, account, current_height, now).await?;
     }
     // TEX tracking in delivery may have fetched the details the pass missed.
@@ -13238,6 +13239,30 @@ pub(crate) mod tests {
                 .expect("marker"),
             Some(nu8() + 2_000)
         );
+    }
+
+    #[tokio::test]
+    async fn finish_ingest_and_deliver_drops_send_returns_no_reservation_holds() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        sqlx::query(
+            "INSERT INTO pending_send_returns(account, owner_txid, txid, pool, value)
+            VALUES (?1, x'01', x'01', 1, 30000)",
+        )
+        .bind(account)
+        .execute(&mut connection)
+        .await
+        .expect("send return");
+        let server = ScriptedServer::default();
+        server.always(&row.1, Reply::Empty);
+
+        finish_ingest_and_deliver_on(&mut connection, &server, account).await;
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_send_returns")
+            .fetch_one(&mut connection)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0);
     }
 
     async fn finish_ingest_and_deliver_on(

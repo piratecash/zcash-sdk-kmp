@@ -292,6 +292,7 @@ pub async fn broadcast(
 pub async fn reserve_for_broadcast(tx_bytes: &[u8], c: &Coin, own_inputs: OwnInputs) -> Result<()> {
     let mut connection = c.get_connection().await?;
     crate::pay::reserve::reserve_transaction(
+        &c.network(),
         &mut connection,
         c.account,
         tx_bytes,

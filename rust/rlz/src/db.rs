@@ -535,6 +535,20 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     .execute(&mut *connection)
     .await?;
 
+    // What an own unconfirmed send `txid` pays back to the account, per pool. `owner_txid` is the
+    // send whose reservation holds the inputs: a ZIP 320 child's is its parent.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS pending_send_returns (
+        account INTEGER NOT NULL,
+        owner_txid BLOB NOT NULL,
+        txid BLOB NOT NULL,
+        pool INTEGER NOT NULL,
+        value INTEGER NOT NULL,
+        PRIMARY KEY (account, txid, pool))",
+    )
+    .execute(&mut *connection)
+    .await?;
+
     // Recreated on every open, so an edit reaches databases that already hold the view. A send
     // spending a post-quantum coin holds its inputs until that address's own walk passed the
     // margin `never_mined` waits for: the sync height says nothing about it.
@@ -1828,6 +1842,10 @@ pub async fn delete_account(connection: &mut SqliteConnection, account: u32) -> 
         .bind(account)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM pending_send_returns WHERE account = ?")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM failed_sends WHERE account = ?")
         .bind(account)
         .execute(&mut *tx)
@@ -1994,6 +2012,26 @@ const OWNED_UNSPENT_ZEC_NOTES: &str = "FROM notes n
             AND p.nullifier = n.nullifier
         WHERE n.account = ?1 AND n.id_asset IS NULL AND s.id_note IS NULL
             AND n.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)";
+
+/// Own unconfirmed sends the database still fully backs: every input their active reservation
+/// holds is an unspent note, no step of the package is mined, and no more is paid back than those
+/// inputs hold, which an expired reservation's empty input set never does. `?1` is the account.
+const WHOLE_SENDS: &str = "SELECT r.owner_txid FROM pending_send_returns r
+        WHERE r.account = ?1
+        GROUP BY r.owner_txid
+        HAVING NOT EXISTS (SELECT 1 FROM active_pending_spend_inputs i
+                LEFT JOIN notes n ON n.account = i.account AND n.nullifier = i.nullifier
+                LEFT JOIN spends s ON s.id_note = n.id_note
+                WHERE i.account = ?1 AND i.owner_txid = r.owner_txid
+                    AND (n.id_note IS NULL OR s.id_note IS NOT NULL))
+            AND NOT EXISTS (SELECT 1 FROM transactions t
+                WHERE t.account = ?1 AND (t.txid = r.owner_txid OR t.txid IN (
+                    SELECT q.txid FROM pending_send_returns q
+                    WHERE q.account = ?1 AND q.owner_txid = r.owner_txid)))
+            AND SUM(r.value) <= (SELECT COALESCE(SUM(n.value), 0)
+                FROM active_pending_spend_inputs i
+                JOIN notes n ON n.account = i.account AND n.nullifier = i.nullifier
+                WHERE i.account = ?1 AND i.owner_txid = r.owner_txid AND n.id_asset IS NULL)";
 
 /// A post-quantum coin: a pool 0 note of the account's scope-3 address.
 pub(crate) const PQ_NOTE: &str = "EXISTS (SELECT 1 FROM transparent_address_accounts ta
@@ -2163,6 +2201,7 @@ pub async fn calculate_balance_breakdown(
             SUM(CASE WHEN NOT {CONFIRMED_NOTE} AND n.scope = 1 THEN n.value ELSE 0 END),
             SUM(CASE WHEN NOT {CONFIRMED_NOTE} AND (n.scope IS NULL OR n.scope <> 1) THEN n.value ELSE 0 END)
         {OWNED_UNSPENT_ZEC_NOTES}
+            AND (p.owner_txid IS NULL OR p.owner_txid NOT IN ({WHOLE_SENDS}))
         GROUP BY logical_pool"
     );
     // Interpolates only the SQL constants above; values are bound.
@@ -2178,7 +2217,7 @@ pub async fn calculate_balance_breakdown(
                 row.get::<i64, _>(4),
             )
         })
-        .fetch(connection);
+        .fetch(&mut *connection);
     while let Some((pool, available, locked, change_pending, value_pending)) =
         rows.try_next().await?
     {
@@ -2188,6 +2227,20 @@ pub async fn calculate_balance_breakdown(
             change_pending: change_pending as u64,
             value_pending: value_pending as u64,
         };
+    }
+    drop(rows);
+
+    // What a whole send pays back stands in for its inputs until a block shows the real notes.
+    let returns: Vec<(u8, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT pool, SUM(value) FROM pending_send_returns
+        WHERE account = ?1 AND owner_txid IN ({WHOLE_SENDS})
+        GROUP BY pool"
+    )))
+    .bind(account)
+    .fetch_all(connection)
+    .await?;
+    for (pool, value) in returns {
+        balance.0[pool as usize].change_pending += value as u64;
     }
 
     Ok(balance)
@@ -4286,6 +4339,29 @@ pub(crate) mod tests {
         remember_sent(&mut connection, ENTERED_UA).await;
 
         assert_eq!(3, sent_address_rows(&mut connection).await);
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_the_send_returns() {
+        let mut connection = memory_db().await;
+        sqlx::query(
+            "INSERT INTO pending_send_returns(account, owner_txid, txid, pool, value)
+            VALUES (?1, x'01', x'01', 1, 30000)",
+        )
+        .bind(ACCOUNT)
+        .execute(&mut connection)
+        .await
+        .expect("send return");
+
+        delete_account(&mut connection, ACCOUNT)
+            .await
+            .expect("delete");
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_send_returns")
+            .fetch_one(&mut connection)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]

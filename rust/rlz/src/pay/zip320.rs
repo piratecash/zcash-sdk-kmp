@@ -52,8 +52,8 @@ use crate::{
         },
         pool::NUM_POOLS,
         reserve::{
-            keep_for_delivery, parse_transaction, read_transaction, release_reservation,
-            reserve_for_delivery,
+            keep_for_delivery, parse_transaction, read_transaction, record_send_returns,
+            release_reservation, reserve_for_delivery,
         },
         signing_key::SigningKey,
         Recipient, TxPlan,
@@ -133,7 +133,16 @@ pub(crate) async fn reserve_payment(
         None => {}
     }
     claim_ephemeral_address(network, &mut transaction, account, follow_up).await?;
-    reserve_for_delivery(&mut transaction, account, parent_raw, &parent, None, time).await?;
+    reserve_for_delivery(
+        network,
+        &mut transaction,
+        account,
+        parent_raw,
+        &parent,
+        None,
+        time,
+    )
+    .await?;
     let summary = SendSummary {
         recipients: vec![follow_up.tex.clone()],
         amount: pair.amount,
@@ -145,6 +154,16 @@ pub(crate) async fn reserve_payment(
         &child,
         Some(&summary),
         time,
+    )
+    .await?;
+    record_send_returns(
+        &mut transaction,
+        network,
+        account,
+        &parent.txid,
+        &child.txid,
+        child_raw,
+        None,
     )
     .await?;
     // The child spends no note of the account: its payment is drawn from the parent's inputs.
