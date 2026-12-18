@@ -31,10 +31,12 @@ pub struct PaymentOptions {
     pub external_pczt_signing: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct MaxSendable {
     pub amount: u64,
     pub fee: u64,
+    /// The relay size limit, not the balance, bounds `amount`.
+    pub limited_by_size: bool,
 }
 
 /// ZIP-317 marginal fee for a transaction mined at `target_height`, normally the chain tip + 1.
@@ -135,22 +137,30 @@ pub async fn prepare_migration(
 
 #[cfg_attr(feature = "flutter", frb)]
 pub async fn sign_transaction(pczt: &PcztPackage, c: &Coin) -> Result<PcztPackage> {
-    sign_transaction_with_key(pczt, c, NO_SPENDING_KEY).await
+    sign_transaction_with_key(pczt, c, NO_SPENDING_KEY, None).await
 }
 
-/// Entry point for hosts that hold the spending key outside the SDK.
+/// Entry point for hosts that hold the spending key, and the seed for post-quantum inputs,
+/// outside the SDK.
 pub async fn sign_transaction_with_key(
     pczt: &PcztPackage,
     c: &Coin,
     usk_bytes: &[u8],
+    pq_seed: Option<&[u8]>,
 ) -> Result<PcztPackage> {
     let account = c.account;
     let mut connection = c.get_connection().await?;
     let network = c.network();
 
-    let tx =
-        crate::pay::plan::sign_transaction(&mut *connection, account, &network, pczt, usk_bytes)
-            .await?;
+    let tx = crate::pay::plan::sign_transaction_with_seed(
+        &mut *connection,
+        account,
+        &network,
+        pczt,
+        usk_bytes,
+        pq_seed,
+    )
+    .await?;
 
     Ok(tx)
 }

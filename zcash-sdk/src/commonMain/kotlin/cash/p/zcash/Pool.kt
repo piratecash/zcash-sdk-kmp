@@ -6,6 +6,9 @@ public enum class Pool(internal val bit: Int) {
     SAPLING(1),
     ORCHARD(2),
     IRONWOOD(3),
+
+    /** ZIP 333 post-quantum transparent coins; spent with the seed, not a viewing-key pool. */
+    POST_QUANTUM(4),
 }
 
 /**
@@ -29,7 +32,7 @@ public value class PoolSet(internal val mask: Int) {
 
     public companion object {
         public val NONE: PoolSet = PoolSet(0b0000)
-        public val ALL: PoolSet = PoolSet(0b1111)
+        public val ALL: PoolSet = PoolSet(0b11111)
         public val SHIELDED: PoolSet = PoolSet(0b1110)
 
         public fun of(vararg pools: Pool): PoolSet =

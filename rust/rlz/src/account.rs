@@ -28,9 +28,10 @@ use crate::{
         key::generate_seed,
     },
     db::{get_account_hw, select_account_transparent, store_account_hw, store_account_metadata},
-    pay::pool::ALL_POOLS,
+    pay::pool::{ALL_POOLS, PQ_SOURCE},
 };
 use secp256k1::{PublicKey, SecretKey};
+use secrecy::zeroize::Zeroizing;
 use secrecy::ExposeSecret as _;
 use zcash_keys::keys::{Era, UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_transparent::address::TransparentAddress;
@@ -68,6 +69,26 @@ use crate::{
     warp::{AuthPath, Witness, MERKLE_DEPTH},
 };
 
+pub(crate) fn seed_from_phrase(phrase: &str, passphrase: &str) -> Result<Zeroizing<[u8; 64]>> {
+    Ok(Zeroizing::new(
+        crate::key::parse_mnemonic(phrase)?.to_seed(passphrase),
+    ))
+}
+
+/// Seed -> USK, plus the seed fingerprint used to identify the account.
+/// `aindex` is already range-checked by the caller.
+fn usk_from_seed(
+    network: &Network,
+    seed: &[u8],
+    aindex: AccountId,
+) -> Result<(UnifiedSpendingKey, SeedFingerprint)> {
+    let usk = UnifiedSpendingKey::from_seed(network, seed, aindex)?;
+    let fingerprint =
+        SeedFingerprint::from_seed(seed).ok_or_else(|| anyhow!("invalid seed length"))?;
+
+    Ok((usk, fingerprint))
+}
+
 /// Mnemonic -> USK, plus the seed fingerprint used to identify the account.
 /// `aindex` is already range-checked by the caller.
 fn usk_from_phrase(
@@ -76,12 +97,11 @@ fn usk_from_phrase(
     passphrase: &str,
     aindex: AccountId,
 ) -> Result<(UnifiedSpendingKey, SeedFingerprint)> {
-    let seed = crate::key::parse_mnemonic(phrase)?.to_seed(passphrase);
-    let usk = UnifiedSpendingKey::from_seed(network, &seed, aindex)?;
-    let fingerprint =
-        SeedFingerprint::from_seed(&seed).ok_or_else(|| anyhow!("invalid seed length"))?;
-
-    Ok((usk, fingerprint))
+    usk_from_seed(
+        network,
+        seed_from_phrase(phrase, passphrase)?.as_slice(),
+        aindex,
+    )
 }
 
 /// Derives the spending key outside the database: the SDK never stores it.
@@ -230,12 +250,13 @@ pub async fn new_account(
         update_dindex(&mut db_tx, account, dindex, true).await?;
     } else if is_valid_phrase(&key) {
         let passphrase = na.passphrase.clone().unwrap_or_default();
-        let (usk, seed_fingerprint) = usk_from_phrase(
+        let seed = seed_from_phrase(&key, &passphrase)?;
+        let (usk, seed_fingerprint) = usk_from_seed(
             &network,
-            &key,
-            &passphrase,
+            seed.as_slice(),
             AccountId::try_from(na.aindex).unwrap(),
         )?;
+        crate::pq::store_address(&mut db_tx, network, account, seed.as_slice(), na.aindex).await?;
 
         store_account_seed_fingerprint(
             &mut db_tx,
@@ -1614,6 +1635,9 @@ pub async fn has_pool(connection: &mut SqliteConnection, account: u32, pool: u8)
         3 => sqlx::query("SELECT 1 FROM orchard_accounts WHERE account = ?1")
             .bind(account)
             .fetch_optional(connection)
+            .await?
+            .is_some(),
+        PQ_SOURCE => crate::pq::stored_address(connection, account)
             .await?
             .is_some(),
         _ => unreachable!(),

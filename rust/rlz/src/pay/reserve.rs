@@ -8,7 +8,7 @@ use zcash_protocol::consensus::BranchId;
 use crate::api::{coin::Network, pay::DEFAULT_CONFIRMATIONS};
 use crate::db::get_sync_height;
 use crate::pay::delivery::{self, SendSummary};
-use crate::pay::zip320;
+use crate::pay::{error::Error, fee::MAX_RELAY_TX_SIZE, zip320};
 use crate::{net::BroadcastOutcome, Client};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,12 +61,7 @@ fn parsed_transaction(tx: Transaction) -> ParsedTransaction {
 pub(crate) fn transaction_inputs(tx: &TransactionData<Authorized>) -> Vec<Vec<u8>> {
     let mut inputs = Vec::new();
     if let Some(bundle) = tx.transparent_bundle() {
-        inputs.extend(
-            bundle
-                .vin()
-                .iter()
-                .map(|input| crate::keys::outpoint_bytes(input.prevout())),
-        );
+        inputs.extend(bundle.prevouts().map(crate::keys::outpoint_bytes));
     }
     if let Some(bundle) = tx.sapling_bundle() {
         inputs.extend(
@@ -111,7 +106,7 @@ pub async fn reserve_transaction(
     chain_tip: impl AsyncFnOnce() -> Result<u32>,
 ) -> Result<()> {
     let parsed = parse_transaction(raw)?;
-    reserve_parsed_transaction(connection, account, &parsed, own_inputs, chain_tip).await
+    reserve_parsed_transaction(connection, account, raw, &parsed, own_inputs, chain_tip).await
 }
 
 pub async fn reserve_and_send(
@@ -124,7 +119,7 @@ pub async fn reserve_and_send(
     own_inputs: OwnInputs,
 ) -> Result<BroadcastOutcome> {
     let parsed = parse_transaction(raw)?;
-    reserve_parsed_transaction(connection, account, &parsed, own_inputs, async || {
+    reserve_parsed_transaction(connection, account, raw, &parsed, own_inputs, async || {
         client.latest_height().await
     })
     .await?;
@@ -259,13 +254,23 @@ async fn unexpired_scanned_height(
     Ok(scanned_height)
 }
 
+/// A node relays nothing larger, so a bigger transaction must not hold inputs or be broadcast.
+pub(crate) fn check_relay_size(raw: &[u8]) -> Result<()> {
+    if raw.len() > MAX_RELAY_TX_SIZE {
+        return Err(Error::TransactionTooLarge.into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn reserve_parsed_transaction(
     connection: &mut SqliteConnection,
     account: u32,
+    raw: &[u8],
     parsed: &ParsedTransaction,
     own_inputs: OwnInputs,
     chain_tip: impl AsyncFnOnce() -> Result<u32>,
 ) -> Result<()> {
+    check_relay_size(raw)?;
     let scanned_height = unexpired_scanned_height(connection, account, parsed).await?;
     // A delivered send keeps the claim and hold it was reserved with.
     if delivery::is_delivered(connection, account, &parsed.txid).await? {
@@ -317,6 +322,7 @@ pub(crate) async fn reserve_for_delivery(
     summary: Option<&SendSummary>,
     time: u32,
 ) -> Result<()> {
+    check_relay_size(raw)?;
     let mut transaction = connection.begin().await?;
     if delivery::is_delivered(&mut transaction, account, &parsed.txid).await? {
         return Ok(());
@@ -348,6 +354,7 @@ pub(crate) async fn keep_for_delivery(
     summary: Option<&SendSummary>,
     time: u32,
 ) -> Result<()> {
+    check_relay_size(raw)?;
     let scanned_height = unexpired_scanned_height(connection, account, parsed).await?;
     record_pending_tx(connection, account, parsed, scanned_height).await?;
     delivery::store(connection, account, &parsed.txid, raw, summary, time).await
@@ -603,6 +610,88 @@ pub(crate) mod tests {
             .await
             .expect("pending_txs");
         (inputs, txs)
+    }
+
+    /// One byte over what a node relays.
+    fn oversized() -> Vec<u8> {
+        vec![0; MAX_RELAY_TX_SIZE + 1]
+    }
+
+    async fn assert_refused_as_too_large_and_nothing_reserved(
+        connection: &mut SqliteConnection,
+        result: Result<()>,
+    ) {
+        let error = result.err().expect("refused");
+        assert!(
+            matches!(error.downcast_ref(), Some(Error::TransactionTooLarge)),
+            "{error}"
+        );
+        assert_eq!(pending_row_counts(connection, ACCOUNT).await, (0, 0));
+    }
+
+    async fn owning_note() -> SqliteConnection {
+        let mut connection = memory_db().await;
+        set_sync_height(&mut connection, ACCOUNT, 100).await;
+        insert_note(&mut connection, ACCOUNT, &NOTE, 50, 80).await;
+        connection
+    }
+
+    #[tokio::test]
+    async fn reserve_parsed_transaction_over_the_relay_size_reserves_nothing() {
+        let mut connection = owning_note().await;
+
+        let result = reserve_parsed_transaction(
+            &mut connection,
+            ACCOUNT,
+            &oversized(),
+            &parsed(1, 120),
+            OwnInputs::Required,
+            at_tip(TIP),
+        )
+        .await;
+
+        assert_refused_as_too_large_and_nothing_reserved(&mut connection, result).await;
+    }
+
+    #[tokio::test]
+    async fn reserve_for_delivery_over_the_relay_size_is_refused_before_its_inputs_are_read() {
+        // Without the note, any later check would fail with another error.
+        let mut connection = memory_db().await;
+        set_sync_height(&mut connection, ACCOUNT, 100).await;
+
+        let result = reserve_for_delivery(
+            &mut connection,
+            ACCOUNT,
+            &oversized(),
+            &parsed(1, 120),
+            None,
+            0,
+        )
+        .await;
+
+        assert_refused_as_too_large_and_nothing_reserved(&mut connection, result).await;
+    }
+
+    #[tokio::test]
+    async fn keep_for_delivery_over_the_relay_size_keeps_nothing() {
+        let mut connection = owning_note().await;
+
+        let result = keep_for_delivery(
+            &mut connection,
+            ACCOUNT,
+            &oversized(),
+            &parsed(1, 120),
+            None,
+            0,
+        )
+        .await;
+
+        assert_refused_as_too_large_and_nothing_reserved(&mut connection, result).await;
+    }
+
+    #[test]
+    fn check_relay_size_the_limit_itself_passes() {
+        assert!(check_relay_size(&vec![0; MAX_RELAY_TX_SIZE]).is_ok());
     }
 
     fn parsed(txid: u8, expiry_height: u32) -> ParsedTransaction {
@@ -933,6 +1022,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -984,6 +1074,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -993,6 +1084,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -1002,6 +1094,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(2, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -1029,6 +1122,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 101),
             OwnInputs::Required,
             at_tip(TIP),
@@ -1061,6 +1155,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -1122,6 +1217,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             connection,
             ACCOUNT,
+            &[],
             &parsed(1, expiry_height),
             own_inputs,
             at_tip(tip),
@@ -1213,6 +1309,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 0),
             OwnInputs::Optional,
             async || -> Result<u32> { anyhow::bail!("tip unavailable") },
@@ -1278,6 +1375,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -1335,6 +1433,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1359,6 +1458,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1394,6 +1494,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1412,6 +1513,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1422,6 +1524,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(2, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1442,6 +1545,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1453,6 +1557,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(2, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1471,6 +1576,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1482,6 +1588,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1500,6 +1607,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 90),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1512,6 +1620,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(2, 120),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1530,6 +1639,7 @@ pub(crate) mod tests {
         let error = reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 100),
             OwnInputs::Optional,
             at_tip(TIP),
@@ -1781,6 +1891,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Required,
             at_tip(TIP),
@@ -1839,6 +1950,7 @@ pub(crate) mod tests {
         reserve_parsed_transaction(
             &mut connection,
             ACCOUNT,
+            &[],
             &parsed(1, 120),
             OwnInputs::Optional,
             at_tip(TIP),

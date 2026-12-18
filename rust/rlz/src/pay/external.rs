@@ -199,7 +199,7 @@ pub fn external_signing_view(
 
     let mut transparent_inputs = Vec::new();
     let mut transparent_outputs = Vec::new();
-    let verifier = Verifier::new(pczt)
+    let verifier = Verifier::new(pczt)?
         .with_transparent::<anyhow::Error, _>(|bundle| {
             transparent_inputs = bundle
                 .inputs()
@@ -488,7 +488,12 @@ fn view_action_bundle(
             orchard::value::Sign::Negative => -magnitude,
             orchard::value::Sign::Positive => magnitude,
         },
-        anchor: hex::encode(bundle.anchor().to_bytes()),
+        anchor: hex::encode(
+            bundle
+                .anchor()
+                .ok_or_else(|| anyhow!("orchard bundle has no anchor"))?
+                .to_bytes(),
+        ),
         note_plaintext_version: lead_byte(bundle.bundle_version().note_version())?,
         sign_indices,
     }))
@@ -832,6 +837,7 @@ pub(crate) mod tests {
         let ironwood_spend = built.ironwood_meta.spend_action_index(0);
         let pczt = Creator::build_from_parts(built.pczt_parts).expect("creator");
         let pczt = Updater::new(pczt)
+            .expect("updater")
             .update_transparent_with(|mut u| {
                 u.update_input_with(0, |mut u| {
                     let path = Bip32Derivation::parse([0u8; 32], vec![0, 0]).expect("path");

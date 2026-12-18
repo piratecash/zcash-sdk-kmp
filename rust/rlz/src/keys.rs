@@ -21,6 +21,17 @@ pub(crate) fn outpoint_bytes(outpoint: &OutPoint) -> Vec<u8> {
     bytes
 }
 
+/// The [`OutPoint`] that [`outpoint_bytes`] serialized.
+pub(crate) fn outpoint_from_bytes(bytes: &[u8]) -> anyhow::Result<OutPoint> {
+    let (hash, index) = bytes
+        .split_first_chunk::<32>()
+        .ok_or_else(|| anyhow::anyhow!("outpoint of {} bytes", bytes.len()))?;
+    let index: [u8; 4] = index
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("outpoint of {} bytes", bytes.len()))?;
+    Ok(OutPoint::new(*hash, u32::from_le_bytes(index)))
+}
+
 // ── ScopeExt ──────────────────────────────────────────────────────────────
 
 /// Convert a numeric scope (`u8` or `u32`) into the typed scope for the

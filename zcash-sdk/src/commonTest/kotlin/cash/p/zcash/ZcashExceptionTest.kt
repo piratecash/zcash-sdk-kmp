@@ -101,11 +101,45 @@ class ZcashExceptionTest {
 
     @Test
     fun postQuantumAddress_detectsMarkerAndIgnoresOtherErrors() {
-        val message = "[post-quantum-address] Post-quantum addresses are not supported yet"
+        val message = "[post-quantum-address] The signing device cannot pay a post-quantum address"
         val error = ZcashException(message)
         assertTrue(error.postQuantumAddress)
         assertFalse("zkool" in message.lowercase())
         assertFalse(ZcashException("No feasible note selection found").postQuantumAddress)
+    }
+
+    @Test
+    fun seedMismatch_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[seed-mismatch] The seed does not belong to this account").seedMismatch)
+        assertFalse(ZcashException("[post-quantum-key-required] Post-quantum inputs need the seed").seedMismatch)
+    }
+
+    @Test
+    fun postQuantumKeyRequired_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(
+            ZcashException("[post-quantum-key-required] Post-quantum inputs need the seed").postQuantumKeyRequired
+        )
+        assertFalse(ZcashException("[seed-mismatch] The seed does not belong").postQuantumKeyRequired)
+    }
+
+    @Test
+    fun transactionTooLarge_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(
+            ZcashException("[tx-too-large] The transaction would exceed the relay size limit").transactionTooLarge
+        )
+        assertFalse(ZcashException("[dust-output] A post-quantum output is below").transactionTooLarge)
+    }
+
+    @Test
+    fun dustOutput_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[dust-output] A post-quantum output is below the dust threshold").dustOutput)
+        assertFalse(ZcashException("[dust-change] Post-quantum change would be below").dustOutput)
+    }
+
+    @Test
+    fun dustChange_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[dust-change] Post-quantum change would be below the dust threshold").dustChange)
+        assertFalse(ZcashException("[dust-output] A post-quantum output is below").dustChange)
     }
 
     private fun assertCategory(expected: FailureCategory, vararg messages: String) {

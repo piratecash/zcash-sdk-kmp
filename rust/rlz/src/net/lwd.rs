@@ -805,10 +805,10 @@ mod tests {
         )
         .await
         .err()
-        .expect("PQ-only UA must fail in decompose_address");
+        .expect("unfunded PQ-only UA reaches NoFeasibleSelection");
         assert!(matches!(
             pq_err.downcast_ref::<PayError>(),
-            Some(PayError::PostQuantumAddressNotSupported)
+            Some(PayError::NoFeasibleSelection)
         ));
 
         let combined_err = plan_transaction(
@@ -1222,7 +1222,7 @@ mod tests {
                 let pczt = Pczt::parse(&pkg.pczt).expect("parse pczt");
                 assert_eq!(*pczt.global().tx_version(), 6);
                 assert_eq!(*pczt.global().consensus_branch_id(), 0x42e1_3092);
-                let signed = sign_transaction_with_key(&pkg, coin, usk)
+                let signed = sign_transaction_with_key(&pkg, coin, usk, None)
                     .await
                     .expect("sign_transaction_with_key");
                 let raw = extract_transaction(&signed).await.expect("extract");

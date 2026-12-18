@@ -20,6 +20,15 @@ public object ZcashSdk {
     private var initialized = false
 
     /**
+     * The largest serialized transaction a node relays (bytes). A larger one fails with
+     * [ZcashException.transactionTooLarge] before anything is reserved or sent.
+     */
+    public val MAX_RELAY_TX_SIZE: Int by lazy {
+        NativeLibrary.ensureLoadedBlocking()
+        mapNativeError { ZcashJni.maxRelayTxSize() }
+    }
+
+    /**
      * Loads the native library and points it at [dataDir]. Calling it again is a no-op.
      *
      * [legacyParamsDir], if given, is an extra read-only source for Sapling params — e.g. an
@@ -101,6 +110,25 @@ public suspend fun ZcashSdk.deriveSpendingKey(
 }
 
 /**
+ * Derives the 64-byte BIP-39 seed of [phrase] and [passphrase], the one
+ * [ZcashWallet.registerPostQuantumKey] and the `pqSeed` of [ZcashWallet.send] expect: derived the
+ * way a restore derives the account, so a passphrase in any Unicode form gives the same seed.
+ *
+ * Needs no [ZcashSdk.initialize] and no open wallet. The seed is returned to the caller, who wipes
+ * it, and never kept by the SDK.
+ */
+public suspend fun ZcashSdk.deriveSeed(phrase: String, passphrase: String? = null): ByteArray {
+    requirePhrase(phrase)
+    NativeLibrary.ensureLoaded()
+    return withContext(Dispatchers.IO) {
+        mapNativeError { ZcashJni.deriveSeed(phrase, passphrase) }
+    }
+}
+
+private fun requirePhrase(phrase: String) =
+    require(phrase.isNotBlank()) { "Phrase must not be blank" }
+
+/**
  * Derives the account-level transparent extended private key (`m/44'/<coin>'/0'`) of the wallet
  * [phrase] describes — the one key that covers every transparent address of the account, in the
  * form another wallet imports.
@@ -116,7 +144,7 @@ public suspend fun ZcashSdk.deriveTransparentAccountKey(
     network: ZcashNetwork,
     passphrase: String? = null,
 ): String {
-    require(phrase.isNotBlank()) { "Phrase must not be blank" }
+    requirePhrase(phrase)
     NativeLibrary.ensureLoaded()
     return withContext(Dispatchers.IO) {
         mapNativeError { ZcashJni.deriveTransparentAccountKey(network.coin, phrase, passphrase) }
@@ -138,7 +166,7 @@ public suspend fun ZcashSdk.deriveUfvk(
     network: ZcashNetwork,
     passphrase: String? = null,
 ): String {
-    require(phrase.isNotBlank()) { "Phrase must not be blank" }
+    requirePhrase(phrase)
     NativeLibrary.ensureLoaded()
     return withContext(Dispatchers.IO) {
         mapNativeError { ZcashJni.deriveUfvk(network.coin, phrase, passphrase) }

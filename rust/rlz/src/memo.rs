@@ -29,7 +29,7 @@ use zcash_transparent::{address::TransparentAddress, bundle::OutPoint};
 use crate::{
     account::{get_orchard_vk, get_sapling_vk},
     api::coin::Network,
-    pay::fee::{cost_per_action, FeeManager},
+    pay::fee::FeeManager,
     Client,
 };
 
@@ -74,7 +74,7 @@ pub async fn fetch_tx_details(
 }
 
 /// Every further request would wait out its own deadline, holding back the sync and server failover.
-fn server_stopped_answering(error: &anyhow::Error) -> bool {
+pub(crate) fn server_stopped_answering(error: &anyhow::Error) -> bool {
     matches!(
         error
             .downcast_ref::<tonic::Status>()
@@ -321,7 +321,7 @@ pub async fn decrypt_memo(
             .await
             .context("Failed to find transaction")?;
 
-    let mut fee_manager = FeeManager::new(cost_per_action(network, height));
+    let mut fee_manager = FeeManager::at(network, height);
     let svk = get_sapling_vk(connection, account).await?;
 
     let zip212_enforcement = zip212_enforcement(network, height.into());
@@ -348,6 +348,12 @@ pub async fn decrypt_memo(
                 &address,
             )
             .await?;
+        }
+        for (vout, value, receiver) in crate::pq::transparent_outputs(bundle) {
+            if let zcash_keys::address::TransparentReceiver::PqP2sh(receiver) = receiver {
+                let address = crate::pq::receiver_address(network, receiver);
+                store_output(connection, account, height, id_tx, 0, vout, value, &address).await?;
+            }
         }
     }
 
@@ -696,12 +702,7 @@ pub fn expand_address_to_receivers_with_pool(
             anyhow::bail!("Invalid network for address");
         }
         let parsed = UnifiedAddress::try_from(ua).map_err(|e| anyhow!(e))?;
-        if matches!(
-            crate::api::account::validate_unified_address(&parsed)?,
-            crate::api::account::ValidatedUaKind::PostQuantumOnly
-        ) {
-            anyhow::bail!("Post-quantum-only unified addresses are not supported");
-        }
+        crate::api::account::validate_unified_address(&parsed)?;
         let mut results = Vec::new();
         if let Some(zcash_keys::address::TransparentReceiver::Legacy(taddr)) = parsed.transparent()
         {
@@ -714,6 +715,10 @@ pub fn expand_address_to_receivers_with_pool(
             let oaddr_ua = UnifiedAddress::from_receivers(Some(*oaddr), None, None, None, None)
                 .ok_or_else(|| anyhow!("failed to wrap Orchard receiver"))?;
             results.push((oaddr_ua.encode(network), 2u8));
+        }
+        // A post-quantum-only address is stored as itself, the address its output is stored under.
+        if let Some(pq) = parsed.pq_p2sh().filter(|_| results.is_empty()) {
+            results.push((crate::pq::receiver_address(network, *pq), 0u8));
         }
         if results.is_empty() {
             anyhow::bail!("Address has no recognizable receivers");
@@ -1189,6 +1194,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_tx_details_post_quantum_output_is_stored_as_a_transparent_output() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme};
+        let pq_address = crate::pq::receiver_address(
+            &Network::Main,
+            PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x42; 32]),
+        );
+        let mut raw = vec![];
+        crate::sync::tests::transaction_paying_pq(&pq_address, 50_000)
+            .write(&mut raw)
+            .expect("write");
+        let server = OneTransactionServer::new(Some(raw), 3_700_000);
+        let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
+        let mut client = server.client();
+
+        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
+            .await
+            .expect("details");
+
+        let outputs: Vec<(u8, u32, i64, String)> =
+            sqlx::query_as("SELECT pool, vout, value, address FROM outputs ORDER BY vout")
+                .fetch_all(&mut connection)
+                .await
+                .expect("outputs");
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1], (0, 1, 50_000, pq_address));
+    }
+
+    #[tokio::test]
     async fn fetch_tx_details_body_of_another_transaction_stores_nothing_and_keeps_it_pending() {
         let server = OneTransactionServer::lying(transparent_transfer(), 3_590_000);
         let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
@@ -1281,8 +1314,21 @@ mod tests {
     }
 
     #[test]
+    fn expand_address_to_receivers_with_pool_pq_only_ua_is_its_own_transparent_receiver() {
+        use zcash_address::unified::{PqP2shReceiver, PqScheme};
+
+        let network = Network::Main;
+        let pq = PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x42; 32]);
+        let pq_only = crate::pq::receiver_address(&network, pq);
+
+        let expanded = expand_address_to_receivers_with_pool(&pq_only, &network).expect("PQ-only");
+
+        assert_eq!(expanded, vec![(pq_only, 0u8)]);
+    }
+
+    #[test]
     fn expand_address_to_receivers_with_pool_rejects_malformed_and_unsupported_uas() {
-        use zcash_address::unified::{PqP2shReceiver, PqScheme, Receiver, Revision, Uitem};
+        use zcash_address::unified::{Receiver, Revision, Uitem};
         use zcash_keys::address::UnifiedAddress;
         use zcash_protocol::consensus::NetworkType;
 
@@ -1304,13 +1350,6 @@ mod tests {
         )
         .expect("expiring")
         .encode(&network);
-        let pq_only = UnifiedAddress::from_pq_p2sh_receiver(
-            None,
-            PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x42; 32]),
-            None,
-            None,
-        )
-        .encode(&network);
         let corrupt_orchard = unified::Address::try_from_items(
             Revision::R0,
             vec![Uitem::Data(Receiver::Orchard([0xff; 43]))],
@@ -1324,13 +1363,7 @@ mod tests {
         .expect("corrupt sapling container")
         .encode(&NetworkType::Main);
 
-        for invalid in [
-            t_only_ua,
-            expiring_ua,
-            pq_only,
-            corrupt_orchard,
-            corrupt_sapling,
-        ] {
+        for invalid in [t_only_ua, expiring_ua, corrupt_orchard, corrupt_sapling] {
             assert!(
                 expand_address_to_receivers_with_pool(&invalid, &network).is_err(),
                 "must return Err without panicking for {invalid}"

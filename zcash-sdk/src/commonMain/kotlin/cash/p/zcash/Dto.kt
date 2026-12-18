@@ -47,8 +47,10 @@ internal data class AddressesDto(
     val orchard: String? = null,
     val transparent: String? = null,
     val diversifierIndex: Int,
+    val postQuantum: String? = null,
 ) {
-    fun toAddresses(): Addresses = Addresses(unified, sapling, orchard, transparent, diversifierIndex)
+    fun toAddresses(): Addresses =
+        Addresses(unified, sapling, orchard, transparent, diversifierIndex, postQuantum)
 }
 
 @Serializable
@@ -522,11 +524,12 @@ internal fun encodeSendSummary(summary: SendSummary?): String? =
 internal data class MaxSendableDto(
     val amount: Long,
     val fee: Long,
+    val limitedBySize: Boolean,
 )
 
 internal fun parseMaxSendable(json: String): MaxSendable =
     nativeJson.decodeFromString<MaxSendableDto>(json).let {
-        MaxSendable(amount = it.amount, fee = it.fee)
+        MaxSendable(amount = it.amount, fee = it.fee, limitedBySize = it.limitedBySize)
     }
 
 @Serializable

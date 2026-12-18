@@ -62,6 +62,7 @@ pub struct AddressesDto {
     pub orchard: Option<String>,
     pub transparent: Option<String>,
     pub diversifier_index: u32,
+    pub post_quantum: Option<String>,
 }
 
 impl AddressesDto {
@@ -72,6 +73,7 @@ impl AddressesDto {
             orchard: receivers.oaddr,
             transparent: receivers.taddr,
             diversifier_index,
+            post_quantum: None,
         }
     }
 }
@@ -84,6 +86,7 @@ impl From<Addresses> for AddressesDto {
             orchard: addresses.oaddr,
             transparent: addresses.taddr,
             diversifier_index: addresses.diversifier_index,
+            post_quantum: None,
         }
     }
 }
@@ -284,6 +287,7 @@ impl From<SendSummaryDto> for SendSummary {
 pub struct MaxSendableDto {
     pub amount: u64,
     pub fee: u64,
+    pub limited_by_size: bool,
 }
 
 impl From<MaxSendable> for MaxSendableDto {
@@ -291,6 +295,7 @@ impl From<MaxSendable> for MaxSendableDto {
         MaxSendableDto {
             amount: max.amount,
             fee: max.fee,
+            limited_by_size: max.limited_by_size,
         }
     }
 }

@@ -45,7 +45,7 @@ use crate::{
     pay::{
         delivery::{error_kind, SendSummary},
         error::Error,
-        fee::{cost_per_action, fee_rule, FeeManager},
+        fee::{fee_rule, FeeManager},
         plan::{
             extract_pczt, get_transparent_address, is_tex, is_zec, label_transparent_inputs,
             require_transparent_key, sign_transparent_inputs, transaction_id,
@@ -626,6 +626,7 @@ async fn write_mined_parent_notes(connection: &mut SqliteConnection, account: u3
                 height,
                 outpoint(&parent_txid, vout),
                 value,
+                false,
             )],
             ..WindowRows::default()
         };
@@ -726,7 +727,7 @@ pub(crate) async fn plan_two_steps(
     ensure_ephemeral_ready(connection, account).await?;
     refresh_ephemeral_addresses(network, connection, account).await?;
     let ephemeral_index = next_ephemeral_index(connection, account).await?;
-    let mut child_fee = FeeManager::new(cost_per_action(network, target_height));
+    let mut child_fee = FeeManager::at(network, target_height);
     child_fee.add_input(0);
     child_fee.add_output(0);
     Ok(Some(TwoSteps {
@@ -852,13 +853,15 @@ pub(crate) async fn sign_child(
             Zatoshis::from_u64(follow_up.amount)?,
         )
         .map_err(|error| anyhow!("{error:?}"))?;
-    let cost = cost_per_action(network, follow_up.target_height);
     let built = builder
-        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(cost))
+        .build_for_pczt(
+            UnwrapErr(SysRng),
+            &fee_rule(network, follow_up.target_height),
+        )
         .map_err(|error| anyhow!("failed to build the child transaction: {error:?}"))?;
 
     let pczt = Creator::build_from_parts(built.pczt_parts)
-        .ok_or_else(|| anyhow!("failed to create the child PCZT"))?;
+        .map_err(|error| anyhow!("failed to create the child PCZT: {error:?}"))?;
     let input = (
         pubkey,
         EPHEMERAL_SCOPE,
@@ -866,7 +869,7 @@ pub(crate) async fn sign_child(
         follow_up.ephemeral_address.clone(),
         false,
     );
-    let pczt = Updater::new(pczt)
+    let pczt = Updater::new(pczt)?
         .update_transparent_with(|mut u| label_transparent_inputs(&mut u, vec![input]))
         .map_err(|error| anyhow!("failed to label the child input: {error:?}"))?
         .finish();
@@ -1033,6 +1036,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn shielded_key_pools_account_with_a_pq_address_lists_no_pq_source() {
+        let mut connection = memory_db().await;
+        let account = crate::account::tests::restore(
+            &mut connection,
+            crate::account::tests::TEST_PHRASE,
+            0,
+            None,
+        )
+        .await
+        .expect("restore");
+
+        let pools = shielded_key_pools(&mut connection, account)
+            .await
+            .expect("pools");
+
+        assert_ne!(pools, 0);
+        assert_eq!(pools & (1 << crate::pay::pool::PQ_SOURCE), 0);
+    }
+
     fn refusal(error: anyhow::Error) -> TexRefusal {
         *error.downcast_ref::<TexRefusal>().expect("typed refusal")
     }
@@ -1161,7 +1184,8 @@ pub(crate) mod payment_tests {
     use crate::pay::delivery::{
         broadcast_package, reserve_package,
         tests::{
-            failed, kept_raws, logged, pass, server, BUSY, DEFINITIVE, EXPIRY, PROOF, SCANNED, TIME,
+            failed, kept_raws, logged, pass, server, BUSY, DEFINITIVE, EXPIRY, NOW, PROOF, SCANNED,
+            TIME,
         },
         FailedSend,
     };
@@ -1943,6 +1967,52 @@ pub(crate) mod payment_tests {
             vec![("delivered".to_string(), true, false)]
         );
         assert!(failed(&mut connection).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn finish_ingest_and_deliver_parent_details_fetched_by_tex_tracking_syncs() {
+        let child_height = PARENT_HEIGHT + 1;
+        let synced = SCANNED + 10;
+        let (mut connection, pair) = mined_parent_payment(synced).await;
+        sqlx::query("UPDATE transactions SET details = FALSE WHERE txid = ?")
+            .bind(txid(&pair.parent))
+            .execute(&mut connection)
+            .await
+            .expect("parent pending its details");
+        let server = server(BUSY);
+        server.answer_lookups(
+            &txid(&pair.parent),
+            [
+                LookupReply::NotFound,
+                LookupReply::Found(PARENT_HEIGHT, pair.parent.clone()),
+            ],
+        );
+        server.answer_lookup(
+            &txid(pair.child()),
+            LookupReply::Found(child_height, pair.child().to_vec()),
+        );
+        let (_cancel, mut rx_cancel) = tokio::sync::broadcast::channel(1);
+
+        crate::sync::finish_ingest_and_deliver(
+            &Network::Main,
+            &mut connection,
+            &mut server.client(),
+            "tex-tracking",
+            &[ACCOUNT],
+            synced,
+            false,
+            NOW,
+            &mut rx_cancel,
+        )
+        .await
+        .expect("tracking fetched the details the first pass missed");
+
+        let pending: u32 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM transactions WHERE details = FALSE")
+                .fetch_one(&mut connection)
+                .await
+                .expect("pending details");
+        assert_eq!(pending, 0);
     }
 
     #[tokio::test]

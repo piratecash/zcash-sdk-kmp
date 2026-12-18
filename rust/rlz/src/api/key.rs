@@ -3,6 +3,7 @@ use anyhow::{anyhow, Result};
 use flutter_rust_bridge::frb;
 use rand::rngs::SysRng;
 use rand_core::{Rng as _, UnwrapErr};
+use secrecy::zeroize::Zeroizing;
 
 use crate::{
     account,
@@ -17,6 +18,12 @@ pub fn generate_seed() -> Result<String> {
     UnwrapErr(SysRng).fill_bytes(&mut entropy);
     let m = bip39::Mnemonic::from_entropy(&entropy)?;
     Ok(m.to_string())
+}
+
+/// The BIP-39 seed accounts restored from `phrase` and `passphrase` derive from, for hosts that
+/// hand it back (post-quantum keys); derived the way a restore derives it.
+pub fn derive_seed(phrase: &str, passphrase: Option<&str>) -> Result<Zeroizing<[u8; 64]>> {
+    account::seed_from_phrase(phrase, passphrase.unwrap_or_default())
 }
 
 /// Hosts that keep the spending key outside the SDK derive it here.

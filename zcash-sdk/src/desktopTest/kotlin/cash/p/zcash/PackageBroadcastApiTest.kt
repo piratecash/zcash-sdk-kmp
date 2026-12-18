@@ -104,9 +104,10 @@ class PackageBroadcastApiTest {
 
     @Test
     fun toPoolBalance_trailingGroupCount_isSetOnTheTransparentPoolOnly() {
-        val balance = (LongArray(16) + 2L).toPoolBalance()
+        val balance = (LongArray(20) + 2L).toPoolBalance()
 
         assertEquals(2, balance[Pool.TRANSPARENT].transparentGroups)
         assertEquals(0, balance[Pool.SAPLING].transparentGroups)
+        assertEquals(Balance(), balance[Pool.POST_QUANTUM])
     }
 }

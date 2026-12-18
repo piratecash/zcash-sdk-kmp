@@ -17,6 +17,9 @@ internal object ZcashJni {
     /** Process-wide compact-block stream counters, as JSON. Needs no wallet. */
     external fun networkStats(): String
 
+    /** The largest serialized transaction a node relays. Needs no wallet. */
+    external fun maxRelayTxSize(): Int
+
     external fun probeServer(
         url: String,
         transport: Byte,
@@ -56,6 +59,8 @@ internal object ZcashJni {
     external fun setAccount(handle: Long, account: Int)
 
     external fun setServer(handle: Long, url: String, serverType: Byte, transport: Byte, proxy: String)
+
+    external fun postQuantumHistoryAvailable(handle: Long): Boolean
 
     external fun accountAddresses(handle: Long, account: Int): String
 
@@ -200,7 +205,11 @@ internal object ZcashJni {
         account: Int,
         pkg: ByteArray,
         spendingKey: ByteArray,
+        pqSeed: ByteArray?,
     ): ByteArray
+
+    /** Null when the account has no seed or the network no NU8. */
+    external fun registerPostQuantumKey(handle: Long, account: Int, seed: ByteArray): String?
 
     /** Stateless: needs no open wallet. */
     external fun deriveSpendingKey(
@@ -209,6 +218,9 @@ internal object ZcashJni {
         passphrase: String?,
         accountIndex: Int,
     ): ByteArray
+
+    /** Stateless: needs no open wallet. */
+    external fun deriveSeed(phrase: String, passphrase: String?): ByteArray
 
     /** Stateless: needs no open wallet. */
     external fun deriveTransparentAccountKey(

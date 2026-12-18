@@ -15,16 +15,17 @@ use zcash_keys::{
         transparent::{AccountPrivKey, AccountPubKey},
     },
 };
-use zcash_protocol::consensus::NetworkUpgrade;
 use zcash_protocol::consensus::Parameters;
+use zcash_protocol::consensus::{NetworkUpgrade, COINBASE_MATURITY_BLOCKS};
 
 use crate::api::account::Folder;
 use crate::api::account::TAddressTxCount;
 use crate::api::account::{Account, Memo, Tx};
 use crate::api::coin::{get_connect_options, password_key_pragma, Network};
 use crate::api::sync::{Balance, PoolBalance, PoolBalanceBreakdown};
-use crate::pay::fee::cost_per_action;
-use crate::pay::pool::{PoolMask, NUM_POOLS};
+use crate::pay::fee::{cost_per_action, revision_3, TransparentCounts, MAX_PQ_INPUTS};
+use crate::pay::pool::{PoolMask, PQ_SOURCE};
+use crate::pay::solve::{self, best_pq_prefix, Rules, N_POOLS};
 use crate::sync::BlockHeader;
 use crate::{api::account::TxNote, tiu};
 
@@ -174,6 +175,7 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     )
     .execute(&mut *connection)
     .await?;
+    migrate_columns(connection, "notes", &NOTE_COLUMNS).await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS spends(
@@ -533,8 +535,15 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     .execute(&mut *connection)
     .await?;
 
-    sqlx::query(
-        "CREATE VIEW IF NOT EXISTS active_pending_spend_inputs AS
+    // Recreated on every open, so an edit reaches databases that already hold the view. A send
+    // spending a post-quantum coin holds its inputs until that address's own walk passed the
+    // margin `never_mined` waits for: the sync height says nothing about it.
+    let mut db_tx = connection.begin().await?;
+    sqlx::query("DROP VIEW IF EXISTS active_pending_spend_inputs")
+        .execute(&mut *db_tx)
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE VIEW active_pending_spend_inputs AS
         SELECT p.account, p.nullifier, p.owner_txid, p.expiry_height
         FROM pending_spend_inputs p
         WHERE p.expiry_height = 0
@@ -542,10 +551,17 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
                 SELECT MIN(s.height)
                 FROM sync_heights s
                 WHERE s.account = p.account
-            ), 0)",
-    )
-    .execute(&mut *connection)
+            ), 0)
+            OR EXISTS (SELECT 1 FROM pending_spend_inputs q
+                JOIN notes n ON n.account = q.account AND n.nullifier = q.nullifier
+                JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress AND ta.scope = 3
+                WHERE q.account = p.account AND q.owner_txid = p.owner_txid
+                    AND COALESCE(ta.backfilled_height, 0) < p.expiry_height + {})",
+        crate::api::pay::DEFAULT_CONFIRMATIONS
+    )))
+    .execute(&mut *db_tx)
     .await?;
+    db_tx.commit().await?;
 
     // An ephemeral output of an own payment belongs to its ZIP 320 child until a check past the
     // pair's shared expiry found it unspent, or a node answered that the child can never be mined.
@@ -752,6 +768,9 @@ const TRANSPARENT_ADDRESS_COLUMNS: [(&str, &str); 7] = [
     ("checked_height", "INTEGER"),
     ("released", "BOOL NOT NULL DEFAULT FALSE"),
 ];
+
+/// Outputs of a coinbase transaction, which mature after `COINBASE_MATURITY_BLOCKS`.
+const NOTE_COLUMNS: [(&str, &str); 1] = [("coinbase", "BOOL NOT NULL DEFAULT FALSE")];
 
 /// NULL until the transaction's details are stored.
 const TRANSACTION_COLUMNS: [(&str, &str); 1] = [("expiry_height", "INTEGER")];
@@ -1976,6 +1995,15 @@ const OWNED_UNSPENT_ZEC_NOTES: &str = "FROM notes n
         WHERE n.account = ?1 AND n.id_asset IS NULL AND s.id_note IS NULL
             AND n.id_note NOT IN (SELECT id_note FROM hidden_ephemeral_notes)";
 
+/// A post-quantum coin: a pool 0 note of the account's scope-3 address.
+pub(crate) const PQ_NOTE: &str = "EXISTS (SELECT 1 FROM transparent_address_accounts ta
+        WHERE ta.id_taddress = n.taddress AND ta.scope = 3)";
+
+/// The pool of note `n` as balances and history report it: a post-quantum coin under its own.
+pub(crate) fn logical_pool() -> String {
+    format!("CASE WHEN {PQ_NOTE} THEN {PQ_SOURCE} ELSE n.pool END")
+}
+
 /// The ephemeral address id of a note's address, NULL for any other address: a transparent
 /// input set may hold one ephemeral address or only non-ephemeral ones.
 const LINKABILITY_GROUP: &str = "(SELECT ta.id_taddress FROM transparent_address_accounts ta
@@ -1999,19 +2027,16 @@ pub(crate) fn keep_largest_transparent_group<T>(
     items.retain(|item| Some(group(item)) == largest);
 }
 
-/// Available ZEC value and note count per pool and transparent linkability group at or above
-/// `min_value`.
+/// Available ZEC notes as (pool, transparent linkability group, value) at or above `min_value`.
 async fn available_zec_by_group(
     connection: &mut SqliteConnection,
     account: u32,
     confirmed_height: u32,
     min_value: u64,
-) -> Result<Vec<(u8, Option<u32>, i64, i64)>> {
+) -> Result<Vec<(u8, Option<u32>, i64)>> {
     let query = format!(
-        "SELECT n.pool, CASE WHEN n.pool = 0 THEN {LINKABILITY_GROUP} END AS grp,
-            SUM(n.value), COUNT(*)
-        {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE} AND n.value >= ?3
-        GROUP BY n.pool, grp"
+        "SELECT n.pool, CASE WHEN n.pool = 0 THEN {LINKABILITY_GROUP} END AS grp, n.value
+        {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE} AND n.value >= ?3 AND NOT {PQ_NOTE}"
     );
     // Interpolates only the SQL constants above; values are bound.
     let rows = sqlx::query_as(sqlx::AssertSqlSafe(query))
@@ -2031,18 +2056,23 @@ pub async fn transparent_groups(
     confirmations: u32,
 ) -> Result<u32> {
     let confirmed_height = confirmed_height(&mut *connection, account, confirmations).await?;
-    let groups = available_zec_by_group(connection, account, confirmed_height, 0).await?;
-    Ok(groups.iter().filter(|(pool, ..)| *pool == 0).count() as u32)
+    let notes = available_zec_by_group(connection, account, confirmed_height, 0).await?;
+    let groups: std::collections::HashSet<Option<u32>> = notes
+        .iter()
+        .filter(|(pool, ..)| *pool == 0)
+        .map(|(_, group, _)| *group)
+        .collect();
+    Ok(groups.len() as u32)
 }
 
-/// Available ZEC value and note count per pool at or above `min_value`, the transparent pool
-/// narrowed to its largest linkability group.
-async fn available_zec_by_pool(
+/// Available ZEC notes as (pool, value) at or above `min_value`, the transparent pool narrowed
+/// to its largest linkability group.
+async fn available_zec_notes(
     connection: &mut SqliteConnection,
     account: u32,
     confirmed_height: u32,
     min_value: u64,
-) -> Result<Vec<(u8, u64, u64)>> {
+) -> Result<Vec<(u8, u64)>> {
     let rows = available_zec_by_group(connection, account, confirmed_height, min_value).await?;
     let (mut transparent, shielded): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|(pool, ..)| *pool == 0);
@@ -2050,12 +2080,31 @@ async fn available_zec_by_pool(
     Ok(transparent
         .into_iter()
         .chain(shielded)
-        .map(|(pool, _, value, count)| (pool, value as u64, count as u64))
+        .map(|(pool, _, value)| (pool, value as u64))
         .collect())
 }
 
-/// A note counts as available only when confirmed against `?2`, unlocked and unreserved.
-const AVAILABLE_NOTE: &str = "n.height <= ?2 AND NOT n.locked AND p.nullifier IS NULL";
+/// Confirmed against `?2`, and a coinbase output only once mature: see `is_mature`.
+macro_rules! confirmed_note {
+    () => {
+        "(n.height <= ?2 AND (NOT n.coinbase OR n.height + 100 <= ?2 + 1))"
+    };
+}
+const _: () = assert!(COINBASE_MATURITY_BLOCKS == 100);
+const CONFIRMED_NOTE: &str = confirmed_note!();
+
+/// A note counts as available only when confirmed, unlocked and unreserved.
+const AVAILABLE_NOTE: &str = concat!(
+    confirmed_note!(),
+    " AND NOT n.locked AND p.nullifier IS NULL"
+);
+
+/// Whether a note at `height` may be spent by a transaction built on `confirmed_height`: a
+/// coinbase output only from `COINBASE_MATURITY_BLOCKS` after its block.
+pub(crate) fn is_mature(coinbase: bool, height: u32, confirmed_height: u32) -> bool {
+    !coinbase
+        || height.saturating_add(COINBASE_MATURITY_BLOCKS) <= confirmed_height.saturating_add(1)
+}
 
 pub async fn confirmed_height(
     connection: &mut SqliteConnection,
@@ -2105,15 +2154,16 @@ pub async fn calculate_balance_breakdown(
 ) -> Result<PoolBalanceBreakdown> {
     let confirmed_height = confirmed_height(&mut *connection, account, confirmations).await?;
 
-    let mut balance = PoolBalanceBreakdown(vec![Balance::default(); NUM_POOLS]);
+    let mut balance = PoolBalanceBreakdown(vec![Balance::default(); PQ_SOURCE as usize + 1]);
+    let logical_pool = logical_pool();
     let query = format!(
-        "SELECT n.pool,
+        "SELECT {logical_pool} AS logical_pool,
             SUM(CASE WHEN {AVAILABLE_NOTE} THEN n.value ELSE 0 END),
-            SUM(CASE WHEN n.height <= ?2 AND (n.locked OR p.nullifier IS NOT NULL) THEN n.value ELSE 0 END),
-            SUM(CASE WHEN n.height > ?2 AND n.scope = 1 THEN n.value ELSE 0 END),
-            SUM(CASE WHEN n.height > ?2 AND (n.scope IS NULL OR n.scope <> 1) THEN n.value ELSE 0 END)
+            SUM(CASE WHEN {CONFIRMED_NOTE} AND (n.locked OR p.nullifier IS NOT NULL) THEN n.value ELSE 0 END),
+            SUM(CASE WHEN NOT {CONFIRMED_NOTE} AND n.scope = 1 THEN n.value ELSE 0 END),
+            SUM(CASE WHEN NOT {CONFIRMED_NOTE} AND (n.scope IS NULL OR n.scope <> 1) THEN n.value ELSE 0 END)
         {OWNED_UNSPENT_ZEC_NOTES}
-        GROUP BY n.pool"
+        GROUP BY logical_pool"
     );
     // Interpolates only the SQL constants above; values are bound.
     let mut rows = sqlx::query(sqlx::AssertSqlSafe(query))
@@ -2251,25 +2301,29 @@ async fn fetch_pool_values(
     connection: &mut SqliteConnection,
     account: u32,
 ) -> Result<HashMap<u32, Vec<(u8, i64)>>> {
-    let rows = sqlx::query(
+    let logical_pool = logical_pool();
+    let query = format!(
         "SELECT tx, pool, SUM(value) FROM (
-            SELECT n.tx, n.pool, n.value FROM notes n
-                WHERE n.account = ?1 AND n.id_asset IS NULL
+            SELECT n.tx, {logical_pool} AS pool, n.value
+                FROM notes n WHERE n.account = ?1 AND n.id_asset IS NULL
             UNION ALL
-            SELECT s.tx, s.pool, s.value FROM spends s JOIN notes n ON n.id_note = s.id_note
+            SELECT s.tx, {logical_pool} AS pool, s.value
+                FROM spends s JOIN notes n ON n.id_note = s.id_note
                 WHERE s.account = ?1 AND n.id_asset IS NULL)
-        GROUP BY tx, pool ORDER BY tx, pool",
-    )
-    .bind(account)
-    .map(|row: SqliteRow| {
-        (
-            row.get::<u32, _>(0),
-            row.get::<u8, _>(1),
-            row.get::<i64, _>(2),
-        )
-    })
-    .fetch_all(&mut *connection)
-    .await?;
+        GROUP BY tx, pool ORDER BY tx, pool"
+    );
+    // Interpolates only the SQL constants above; values are bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(account)
+        .map(|row: SqliteRow| {
+            (
+                row.get::<u32, _>(0),
+                row.get::<u8, _>(1),
+                row.get::<i64, _>(2),
+            )
+        })
+        .fetch_all(&mut *connection)
+        .await?;
     let mut by_tx: HashMap<u32, Vec<(u8, i64)>> = HashMap::new();
     for (tx, pool, value) in rows {
         by_tx.entry(tx).or_default().push((pool, value));
@@ -3086,8 +3140,8 @@ pub async fn max_spendable(connection: &mut SqliteConnection, account: u32) -> R
         crate::api::pay::DEFAULT_CONFIRMATIONS,
     )
     .await?;
-    let available = available_zec_by_pool(connection, account, confirmed_height, 0).await?;
-    Ok(available.iter().map(|(_, value, _)| value).sum())
+    let available = available_zec_notes(connection, account, confirmed_height, 0).await?;
+    Ok(available.iter().map(|(_, value)| value).sum())
 }
 
 /// The marginal fee a transaction built now pays, as far as this account has synced.
@@ -3115,30 +3169,97 @@ pub async fn max_spendable_from_pools(
 ) -> Result<u64> {
     let confirmed_height = confirmed_height(&mut *connection, account, confirmations).await?;
     let cost = next_block_cost(network, &mut *connection, account).await?;
-    let mut available = 0u64;
-    let mut actions = 0u64;
-    for (pool, value, count) in
-        available_zec_by_pool(connection, account, confirmed_height, cost).await?
-    {
-        if !pools.has_pool(pool) {
-            continue;
-        }
-        available += value;
-        // A shielded bundle is padded to two logical actions (ZIP-317);
-        // transparent inputs are counted one by one.
-        actions += if pool == 0 { count } else { count.max(2) };
+    let revision_3 = revision_3(network, confirmed_height.saturating_add(1));
+    let mut candidates = available_zec_notes(connection, account, confirmed_height, cost).await?;
+    candidates.retain(|(pool, _)| pools.has_pool(*pool));
+    if pools.has_pool(PQ_SOURCE) {
+        let pq = available_pq_coins(connection, account, confirmed_height, cost).await?;
+        candidates.extend(pq.into_iter().map(|value| (PQ_SOURCE, value)));
     }
+    let spent = spendable_within_relay_size(&candidates, Rules::new(cost, revision_3));
+
+    let mut available = 0u64;
+    let mut counts = [0u64; N_POOLS];
+    let mut pq_coins = vec![];
+    for note in spent {
+        if note.pool == PQ_SOURCE {
+            pq_coins.push(note.amount);
+        } else {
+            available += note.amount;
+            counts[note.pool as usize] += 1;
+        }
+    }
+    // A shielded bundle is padded to two logical actions (ZIP-317);
+    // transparent inputs are counted one by one.
+    let actions: u64 = counts
+        .iter()
+        .enumerate()
+        .map(|(pool, &count)| match (pool, count) {
+            (_, 0) => 0,
+            (0, count) => count,
+            (_, count) => count.max(2),
+        })
+        .sum();
 
     // At most two outputs (recipient and change) can land in pools outside the mask,
     // and each such bundle costs at most two more actions.
     let fee_bound = (actions + 4).max(2) * cost;
-    Ok(available.saturating_sub(fee_bound))
+    let (_, pq_deliverable) = best_pq_prefix(&pq_coins, MAX_PQ_INPUTS, |pq_inputs| {
+        let counts = TransparentCounts {
+            pq_inputs: pq_inputs as u64,
+            ..TransparentCounts::default()
+        };
+        Some(counts.logical_actions(revision_3) * cost)
+    });
+    let pq_deliverable = u64::try_from(pq_deliverable).unwrap_or(0);
+    Ok((available + pq_deliverable).saturating_sub(fee_bound))
+}
+
+/// The notes a Max payment to the recipient pool that fits the fewest of them spends.
+fn spendable_within_relay_size(candidates: &[(u8, u64)], rules: Rules) -> Vec<solve::Note> {
+    let notes: Vec<solve::Note> = candidates
+        .iter()
+        .enumerate()
+        .map(|(pool_index, &(pool, amount))| solve::Note {
+            pool,
+            amount,
+            pool_index,
+            asset_index: 0,
+        })
+        .collect();
+    (0..N_POOLS as u8)
+        .map(|recipient_pool| solve::max_spend(&notes, recipient_pool, rules).notes)
+        .min_by_key(|spent| spent.iter().map(|note| note.amount).sum::<u64>())
+        .unwrap_or_default()
+}
+
+/// Available post-quantum coins at or above `min_value`, largest first.
+async fn available_pq_coins(
+    connection: &mut SqliteConnection,
+    account: u32,
+    confirmed_height: u32,
+    min_value: u64,
+) -> Result<Vec<u64>> {
+    let query = format!(
+        "SELECT n.value {OWNED_UNSPENT_ZEC_NOTES} AND {AVAILABLE_NOTE} AND n.value >= ?3
+            AND {PQ_NOTE}
+        ORDER BY n.value DESC"
+    );
+    // Interpolates only the SQL constants above; values are bound.
+    let values: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .bind(account)
+        .bind(confirmed_height)
+        .bind(min_value as i64)
+        .fetch_all(connection)
+        .await?;
+    Ok(values.into_iter().map(|value| value as u64).collect())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::pay::fee::LEGACY_COST_PER_ACTION;
+    use crate::pay::pool::{ALL_POOLS, NUM_POOLS};
 
     /// Every column a pre-ECC database used for spending secrets.
     pub(crate) const SECRET_COLUMNS: [(&str, &str); 4] = [
@@ -3433,6 +3554,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn create_schema_replaces_a_reservation_view_without_the_pq_guard() {
+        let mut connection = memory_db().await;
+        sqlx::query("DROP VIEW active_pending_spend_inputs")
+            .execute(&mut connection)
+            .await
+            .expect("drop");
+        sqlx::query(
+            "CREATE VIEW active_pending_spend_inputs AS
+            SELECT p.account, p.nullifier, p.owner_txid, p.expiry_height
+            FROM pending_spend_inputs p WHERE p.expiry_height = 0",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("old view");
+
+        create_schema(&mut connection).await.expect("reopen");
+
+        let view: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'active_pending_spend_inputs'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .expect("view");
+        assert!(view.contains("backfilled_height"), "{view}");
+    }
+
+    #[tokio::test]
     async fn create_schema_migration_is_idempotent() {
         let mut connection = pre_can_sign_migration_db().await;
         create_schema(&mut connection).await.expect("first open");
@@ -3720,6 +3868,91 @@ pub(crate) mod tests {
         );
     }
 
+    /// One available transparent coin of 100 000 and one available post-quantum coin of 1 000 000.
+    async fn transparent_and_pq_coins(connection: &mut SqliteConnection) {
+        set_sync_height(connection, 100).await;
+        insert_note(connection, 1, 0, 0, 50, 100_000, None).await;
+        insert_note(connection, 2, 0, 0, 50, 1_000_000, None).await;
+        insert_scoped_taddress(connection, 9, crate::pq::PQ_SCOPE, 0, "pq").await;
+        sqlx::query("UPDATE notes SET taddress = 9 WHERE id_note = 2")
+            .execute(connection)
+            .await
+            .expect("pq coin");
+    }
+
+    #[tokio::test]
+    async fn calculate_balance_breakdown_pq_coin_is_its_own_entry_and_not_transparent() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+
+        let breakdown = calculate_balance_breakdown(&mut connection, ACCOUNT, 10)
+            .await
+            .expect("breakdown");
+
+        assert_eq!(breakdown.0.len(), NUM_POOLS + 1);
+        assert_eq!(breakdown.0[0].available, 100_000);
+        assert_eq!(breakdown.0[PQ_SOURCE as usize].available, 1_000_000);
+    }
+
+    async fn spendable(connection: &mut SqliteConnection, pools: u8) -> u64 {
+        max_spendable_from_pools(&Network::Main, connection, ACCOUNT, PoolMask(pools), 10)
+            .await
+            .expect("max")
+    }
+
+    #[tokio::test]
+    async fn max_spendable_from_pools_counts_a_pq_coin_only_with_the_pq_bit() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+        let cost = next_block_cost(&Network::Main, &mut connection, ACCOUNT)
+            .await
+            .expect("cost");
+        let pq_fee = TransparentCounts {
+            pq_inputs: 1,
+            ..TransparentCounts::default()
+        }
+        .logical_actions(false)
+            * cost;
+
+        assert_eq!(
+            spendable(&mut connection, ALL_POOLS).await,
+            100_000 - 5 * cost
+        );
+        assert_eq!(
+            spendable(&mut connection, ALL_POOLS | 1 << PQ_SOURCE).await,
+            100_000 - 5 * cost + 1_000_000 - pq_fee
+        );
+    }
+
+    #[tokio::test]
+    async fn max_spendable_from_pools_pq_coin_worth_less_than_its_fee_adds_nothing() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+        sqlx::query("UPDATE notes SET value = 200000 WHERE id_note = 2")
+            .execute(&mut connection)
+            .await
+            .expect("small pq coin");
+
+        assert_eq!(
+            spendable(&mut connection, ALL_POOLS | 1 << PQ_SOURCE).await,
+            spendable(&mut connection, ALL_POOLS).await
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_unspent_notes_by_pool_pq_coin_is_its_own_group() {
+        let mut connection = memory_db().await;
+        transparent_and_pq_coins(&mut connection).await;
+
+        let pools = crate::pay::plan::fetch_unspent_notes_by_pool(&mut connection, ACCOUNT)
+            .await
+            .expect("notes");
+
+        let ids = |pool: usize| pools[pool].iter().map(|note| note.id).collect::<Vec<_>>();
+        assert_eq!(ids(0), vec![1]);
+        assert_eq!(ids(PQ_SOURCE as usize), vec![2]);
+    }
+
     #[tokio::test]
     async fn calculate_balance_breakdown_confirmation_boundary_matches_spend_cutoff() {
         let mut connection = memory_db().await;
@@ -3900,6 +4133,24 @@ pub(crate) mod tests {
 
         assert_eq!(vec![(0, -153_400), (2, 147_400)], tx.pool_values);
         assert_eq!(tx.value, tx.pool_values.iter().map(|(_, v)| v).sum::<i64>());
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_own_transparent_to_pq_transfer_moves_value_between_pools() {
+        let mut connection = memory_db().await;
+        insert_scoped_taddress(&mut connection, 9, crate::pq::PQ_SCOPE, 0, "pq").await;
+        insert_tx(&mut connection, TX, -10_000, 10_000).await;
+        insert_note(&mut connection, 1, TX + 1, 0, 90, 500_000, Some(0)).await;
+        spend_note_in(&mut connection, 1, TX).await;
+        insert_note(&mut connection, 2, TX, 0, 100, 490_000, None).await;
+        sqlx::query("UPDATE notes SET taddress = 9 WHERE id_note = 2")
+            .execute(&mut connection)
+            .await
+            .expect("pq coin");
+
+        let tx = single_tx(&mut connection).await;
+
+        assert_eq!(vec![(0, -500_000), (PQ_SOURCE, 490_000)], tx.pool_values);
     }
 
     #[tokio::test]

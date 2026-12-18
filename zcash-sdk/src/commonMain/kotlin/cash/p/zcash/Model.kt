@@ -32,7 +32,7 @@ public data class PoolBalance(private val byPool: Map<Pool, Balance>) {
 
     public val total: Long get() = byPool.values.sumOf { it.total }
 
-    public val shielded: Long get() = total - get(Pool.TRANSPARENT).total
+    public val shielded: Long get() = total - get(Pool.TRANSPARENT).total - get(Pool.POST_QUANTUM).total
 }
 
 /**
@@ -45,6 +45,8 @@ public data class Addresses(
     val orchard: String?,
     val transparent: String?,
     val diversifierIndex: Int,
+    /** The ZIP 333 post-quantum address; `null` for an account without a seed or before NU8. */
+    val postQuantum: String? = null,
 )
 
 /** The kinds of address the SDK can decode. A UA is [UNIFIED] unless PQ-only. */
@@ -463,6 +465,8 @@ public data class SendSummary(
 public data class MaxSendable(
     val amount: Long,
     val fee: Long,
+    /** The relay size limit, not the balance, bounds [amount]: the rest needs another transaction. */
+    val limitedBySize: Boolean,
 )
 
 /**

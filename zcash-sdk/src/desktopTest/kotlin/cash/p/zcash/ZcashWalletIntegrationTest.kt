@@ -8,10 +8,13 @@ import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import kotlin.io.path.absolutePathString
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -135,6 +138,21 @@ private const val TRANSPARENT_SIGNING_FIXTURE_HEX =
         "010000000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000" +
         "000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000" +
         "000000000000000000000000000000000000000000000000000000000000000000000000"
+
+/**
+ * A package spending one post-quantum coin of [TEST_PHRASE]'s account 0 to a transparent address:
+ * what the Rust `plan_tests` planner builds for `pq_coin(1_000_000)` paying 300,000, packed with
+ * `pack_transaction`.
+ */
+private const val PQ_SPEND_FIXTURE_HEX =
+    "340100000000000050435a540300000007a0c69ebc0892e184970401008bf6e001904e0085010000010001e0a7121976" +
+        "a9149564d9fed247986b15a2f57d0b3b032eeb28476c88ac000001237431585658574376704d67427655616564345844" +
+        "7157746751674a53753147687a3746000177777777777777777777777777777777777777777777777777777777777777" +
+        "770000000000c0843d0001f5c5c307775257e164331e634c8b97fdca91b9c926e395a81cd3c758d9de8ea7012a286169" +
+        "1b20974843ac91e8022c542c13ef9e681a2ab6eaf8074b5c041af2e888f6704df28b00628bbbba00000001d08e2a0001" +
+        "f5c5c307775257e164331e634c8b97fdca91b9c926e395a81cd3c758d9de8ea700000000010000000001000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" +
+        "000000000000000000000000000000000000000000000000000000000000000000000000010000000000"
 
 /** Speculos' default seed: what the Ledger emulator holds, never funds. */
 private const val SPECULOS_PHRASE =
@@ -634,6 +652,96 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun restoreAccount_poolsWithoutATransparentSaplingOrOrchardKey_areRejectedBeforeTheNativeCall() =
+        withWallet { wallet ->
+            listOf(
+                PoolSet.of(Pool.POST_QUANTUM),
+                PoolSet.of(Pool.IRONWOOD, Pool.POST_QUANTUM),
+                PoolSet.of(Pool.IRONWOOD),
+            ).forEach { pools ->
+                assertFailsWith<IllegalArgumentException>("pools ${pools.toList()}") {
+                    wallet.restoreAccount(name = "keyless", key = TEST_PHRASE, pools = pools)
+                }
+            }
+
+            assertTrue(wallet.accounts().isEmpty())
+        }
+
+    @Test
+    fun registerPostQuantumKey_ownSeed_isTheAddressTheAccountReports() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        val registered = wallet.registerPostQuantumKey(id, bip39Seed(TEST_PHRASE))
+
+        assertEquals(assertNotNull(wallet.addresses(id).postQuantum), registered)
+    }
+
+    @Test
+    fun registerPostQuantumKey_foreignSeed_failsWithSeedMismatch() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+
+        val error = assertFailsWith<ZcashException> {
+            wallet.registerPostQuantumKey(id, bip39Seed(TEST_PHRASE, passphrase = TEST_PASSPHRASE))
+        }
+
+        assertTrue(error.seedMismatch, error.message)
+    }
+
+    @Test
+    fun deriveSeed_passphraseInNfc_isTheSeedTheAccountRestoredWithItOwns() = withWallet { wallet ->
+        val nfc = "\u0439"
+        val nfkd = Normalizer.normalize(nfc, Normalizer.Form.NFKD)
+        val id = wallet.restoreAccount(
+            name = "nfc",
+            key = TEST_PHRASE,
+            birthHeight = BIRTH_HEIGHT,
+            passphrase = nfc,
+        )
+
+        val seed = ZcashSdk.deriveSeed(TEST_PHRASE, nfc)
+        val registered = wallet.registerPostQuantumKey(id, seed)
+
+        assertNotEquals(nfc, nfkd)
+        assertContentEquals(seed, ZcashSdk.deriveSeed(TEST_PHRASE, nfkd))
+        assertFalse(seed.contentEquals(bip39Seed(TEST_PHRASE, passphrase = nfc)))
+        assertEquals(assertNotNull(wallet.addresses(id).postQuantum), registered)
+    }
+
+    @Test
+    fun deriveSeed_blankPhrase_failsBeforeTheNativeCall() = runBlocking {
+        assertFailsWith<IllegalArgumentException> { ZcashSdk.deriveSeed("   ") }
+        Unit
+    }
+
+    @Test
+    fun registerPostQuantumKey_accountWithoutASeed_isNull() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "watch-only", key = TEST_UFVK, birthHeight = BIRTH_HEIGHT)
+
+        assertNull(wallet.registerPostQuantumKey(id, bip39Seed(TEST_PHRASE)))
+        assertNull(wallet.addresses(id).postQuantum)
+    }
+
+    @Test
+    fun sign_postQuantumSpend_signsOnlyWithTheAccountsOwnSeed() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val key = ZcashSdk.deriveSpendingKey(TEST_PHRASE, ZcashNetwork.MAIN)
+        val unsigned = PreparedTransaction(PQ_SPEND_FIXTURE_HEX.hexToBytes())
+
+        val withoutSeed = assertFailsWith<ZcashException> { wallet.sign(id, unsigned, key) }
+        val foreignSeed = assertFailsWith<ZcashException> {
+            wallet.sign(id, unsigned, key, pqSeed = bip39Seed(TEST_PHRASE, passphrase = TEST_PASSPHRASE))
+        }
+        val signed = wallet.sign(id, unsigned, key, pqSeed = bip39Seed(TEST_PHRASE))
+
+        assertTrue(withoutSeed.postQuantumKeyRequired, withoutSeed.message)
+        assertTrue(foreignSeed.postQuantumKeyRequired, foreignSeed.message)
+        assertContentEquals(
+            byteArrayOf(0x07, 0x00, 0x00, 0x80.toByte()),
+            wallet.extract(signed).copyOfRange(0, 4),
+        )
+    }
+
+    @Test
     fun restoreAccount_unifiedFullViewingKey_yieldsAddressesAndAZeroBalance() = withWallet { wallet ->
         val id = wallet.restoreAccount(name = "watch-only", key = TEST_UFVK, birthHeight = BIRTH_HEIGHT)
 
@@ -755,10 +863,11 @@ class ZcashWalletIntegrationTest {
     fun deriveAddresses_withoutOpeningAWallet_matchTheRestoredAccount() = withWallet { wallet ->
         val id = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = BIRTH_HEIGHT)
 
-        assertEquals(
-            wallet.addresses(id),
-            ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN),
-        )
+        val derived = ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN)
+
+        assertEquals(wallet.addresses(id), derived)
+        val postQuantum = assertNotNull(derived.postQuantum)
+        assertEquals(ZcashAddressKind.POST_QUANTUM, ZcashSdk.addressKind(postQuantum, ZcashNetwork.MAIN))
     }
 
     @Test
@@ -1652,7 +1761,7 @@ class ZcashWalletIntegrationTest {
                 val options = PaymentOptions(externalPcztSigning = true)
 
                 assertEquals(
-                    MaxSendable(amount = 0, fee = 0),
+                    MaxSendable(amount = 0, fee = 0, limitedBySize = false),
                     wallet.maxSendable(account, unified, options = options),
                 )
                 val refusal = assertFailsWith<ZcashException> {
@@ -1668,7 +1777,34 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
-    fun prepare_pqOnlyUa_failsWithPostQuantumAddress() =
+    fun prepare_pqOnlyUaWithDeviceSigners_failsWithPostQuantumAddress() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                for (options in listOf(
+                    PaymentOptions(hardwareSigning = true),
+                    PaymentOptions(externalPcztSigning = true),
+                )) {
+                    val prepareError = assertFailsWith<ZcashException> {
+                        wallet.prepare(account, listOf(Recipient(PQ_ONLY_UA, 20_000)), options)
+                    }
+                    val maxError = assertFailsWith<ZcashException> {
+                        wallet.maxSendable(account, PQ_ONLY_UA, options = options)
+                    }
+
+                    assertTrue(prepareError.postQuantumAddress, prepareError.message)
+                    assertTrue(maxError.postQuantumAddress, maxError.message)
+                }
+            }
+        }
+
+    @Test
+    fun prepare_pqOnlyUaFromASeedWallet_isNotRefusedAsAPostQuantumAddress() =
         LoopbackZebra().use { zebra ->
             withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
                 val account = wallet.restoreAccount(
@@ -1681,7 +1817,28 @@ class ZcashWalletIntegrationTest {
                     wallet.prepare(account, listOf(Recipient(PQ_ONLY_UA, 20_000)))
                 }
 
-                assertTrue(error.postQuantumAddress, error.message)
+                assertFalse(error.postQuantumAddress, error.message)
+            }
+        }
+
+    @Test
+    fun shieldingAmount_emptyAccount_isZeroForBothSourcePoolsAndRefusesOthers() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+                val unified = assertNotNull(wallet.addresses(account).unified)
+
+                val amounts = listOf(Pool.TRANSPARENT, Pool.POST_QUANTUM)
+                    .map { wallet.shieldingAmount(account, it, unified) }
+
+                assertEquals(listOf(0L, 0L), amounts)
+                assertFailsWith<IllegalArgumentException> {
+                    wallet.shieldingAmount(account, Pool.ORCHARD, unified)
+                }
             }
         }
 
@@ -1692,6 +1849,18 @@ class ZcashWalletIntegrationTest {
                 assertFailsWith<ZcashException> { wallet.setServer(ServerConfig("not a url")) }
 
                 assertEquals(LOOPBACK_TIP, wallet.latestHeight())
+            }
+        }
+
+    @Test
+    fun postQuantumHistoryAvailable_noSyncAskedYet_isTrue() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                assertTrue(wallet.postQuantumHistoryAvailable())
+
+                wallet.setServer(ServerConfig(zebra.url, ServerType.ZEBRA))
+
+                assertTrue(wallet.postQuantumHistoryAvailable())
             }
         }
 
@@ -1743,6 +1912,11 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun maxRelayTxSize_isTheNativeRelayLimit() {
+        assertEquals(320_000, ZcashSdk.MAX_RELAY_TX_SIZE)
+    }
+
+    @Test
     fun networkStats_offlineSuite_readsZeros() {
         // No test here ever opens a compact-block stream, so nothing can have broken one.
         assertEquals(NetworkStats(streamBreaks = 0, streamResumed = 0), ZcashSdk.networkStats())
@@ -1782,6 +1956,11 @@ class ZcashWalletIntegrationTest {
             wallet.close()
         }
         return dbFile
+    }
+
+    private fun bip39Seed(phrase: String, passphrase: String = ""): ByteArray {
+        val spec = PBEKeySpec(phrase.toCharArray(), "mnemonic$passphrase".toByteArray(), 2048, 512)
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA512").generateSecret(spec).encoded
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

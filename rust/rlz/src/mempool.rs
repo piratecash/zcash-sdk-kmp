@@ -15,14 +15,19 @@ use sqlx::SqliteConnection;
 use sqlx::{sqlite::SqliteRow, Row};
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
-use zcash_keys::{address::UnifiedAddress, encoding::AddressCodec as _};
+use zcash_keys::{
+    address::{TransparentReceiver, UnifiedAddress},
+    encoding::AddressCodec as _,
+};
 use zcash_note_encryption::try_note_decryption;
 use zcash_primitives::transaction::{
     components::sapling::zip212_enforcement, Authorized, Transaction, TransactionData,
 };
 use zcash_protocol::memo::Memo;
-use zcash_transparent::address::TransparentAddress;
 
+use crate::db::logical_pool;
+use crate::pay::pool::PQ_SOURCE;
+use crate::pq::{stored_receiver, transparent_outputs};
 use crate::{Client, Sink};
 
 pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
@@ -136,23 +141,25 @@ pub async fn run_mempool_impl<S: Sink<MempoolMsg> + Send + 'static>(
 async fn incoming_transparent_addresses(
     network: &Network,
     connection: &mut SqliteConnection,
-) -> Result<Vec<(u32, String, TransparentAddress)>> {
-    sqlx::query(
+) -> Result<Vec<TransparentKey>> {
+    let rows: Vec<(u32, String, String)> = sqlx::query_as(
         r#"SELECT a.id_account, a.name, ta.address FROM accounts a
         JOIN transparent_address_accounts ta
-        ON a.id_account = ta.account AND ta.scope < 2"#,
+        ON a.id_account = ta.account AND ta.scope <> 2"#,
     )
-    .map(|row: SqliteRow| {
-        let account: u32 = row.get(0);
-        let name: String = row.get(1);
-        let address: String = row.get(2);
-        let address = TransparentAddress::decode(network, &address).unwrap();
-        (account, name, address)
-    })
     .fetch_all(&mut *connection)
     .await
-    .context("transparent_accounts")
+    .context("transparent_accounts")?;
+    rows.into_iter()
+        .map(|(account, name, address)| {
+            let receiver = stored_receiver(network, &address)?;
+            Ok((account, name, address, receiver))
+        })
+        .collect()
 }
+
+/// Account, account name, stored address and the receiver it decodes to.
+pub type TransparentKey = (u32, String, String, TransparentReceiver);
 
 fn memo_bytes_to_text(bytes: &[u8]) -> Option<String> {
     Memo::from_bytes(bytes).ok().and_then(|m| match m {
@@ -165,7 +172,7 @@ pub async fn decode_raw_transaction(
     network: &Network,
     connection: &mut SqliteConnection,
     height: u32,
-    tkeys: &[(u32, String, TransparentAddress)],
+    tkeys: &[TransparentKey],
     zkeys: &[(u32, String, DiversifiableFullViewingKey)],
     okeys: &[(u32, String, orchard::keys::FullViewingKey)],
     tx_data: &TransactionData<Authorized>,
@@ -173,22 +180,20 @@ pub async fn decode_raw_transaction(
     let mut notes = spent_notes(connection, tx_data).await?;
 
     if let Some(tbundle) = tx_data.transparent_bundle() {
-        for v in tbundle.vout().iter() {
-            if let Some(vout_address) = v.recipient_address() {
-                if let Some((account, name, _)) = tkeys.iter().find(|(_, _, a)| a == &vout_address)
-                {
-                    notes.push(MempoolNote {
-                        account: *account,
-                        name: name.clone(),
-                        value: v.value().into_u64() as i64,
-                        pool: 0,
-                        scope: 0,
-                        diversifier: None,
-                        diversifier_index: None,
-                        address: Some(vout_address.encode(network)),
-                        memo: None,
-                    });
-                }
+        for (_, value, receiver) in transparent_outputs(tbundle) {
+            if let Some((account, name, address, _)) = tkeys.iter().find(|key| key.3 == receiver) {
+                let pq = matches!(receiver, TransparentReceiver::PqP2sh(_));
+                notes.push(MempoolNote {
+                    account: *account,
+                    name: name.clone(),
+                    value: value as i64,
+                    pool: if pq { PQ_SOURCE } else { 0 },
+                    scope: 0,
+                    diversifier: None,
+                    diversifier_index: None,
+                    address: Some(address.clone()),
+                    memo: None,
+                });
             }
         }
     }
@@ -299,28 +304,32 @@ async fn spent_notes(
     tx_data: &TransactionData<Authorized>,
 ) -> Result<Vec<MempoolNote>> {
     let mut notes = Vec::new();
+    let query = format!(
+        "SELECT a.id_account, a.name, n.value,
+            {}, n.scope, n.diversifier, m.memo_text
+        FROM notes n
+        JOIN accounts a ON n.account = a.id_account
+        LEFT JOIN memos m ON m.note = n.id_note
+        WHERE n.nullifier = ? AND n.id_asset IS NULL",
+        logical_pool()
+    );
     for input in crate::pay::reserve::transaction_inputs(tx_data) {
-        let spent = sqlx::query(
-            "SELECT a.id_account, a.name, n.value, n.pool, n.scope, n.diversifier, m.memo_text
-            FROM notes n
-            JOIN accounts a ON n.account = a.id_account
-            LEFT JOIN memos m ON m.note = n.id_note
-            WHERE n.nullifier = ? AND n.id_asset IS NULL",
-        )
-        .bind(input)
-        .map(|row: SqliteRow| MempoolNote {
-            account: row.get(0),
-            name: row.get(1),
-            value: -row.get::<i64, _>(2),
-            pool: row.get(3),
-            scope: row.get::<Option<u8>, _>(4).unwrap_or(0),
-            diversifier: row.get(5),
-            diversifier_index: None,
-            address: None,
-            memo: row.get(6),
-        })
-        .fetch_all(&mut *connection)
-        .await?;
+        // Interpolates only the SQL constants above; values are bound.
+        let spent = sqlx::query(sqlx::AssertSqlSafe(query.clone()))
+            .bind(input)
+            .map(|row: SqliteRow| MempoolNote {
+                account: row.get(0),
+                name: row.get(1),
+                value: -row.get::<i64, _>(2),
+                pool: row.get(3),
+                scope: row.get::<Option<u8>, _>(4).unwrap_or(0),
+                diversifier: row.get(5),
+                diversifier_index: None,
+                address: None,
+                memo: row.get(6),
+            })
+            .fetch_all(&mut *connection)
+            .await?;
         notes.extend(spent);
     }
     Ok(notes)
@@ -350,7 +359,7 @@ mod tests {
             .await
             .expect("restore");
         let receive: Vec<String> = sqlx::query_scalar(
-            "SELECT address FROM transparent_address_accounts WHERE scope < 2 ORDER BY id_taddress",
+            "SELECT address FROM transparent_address_accounts WHERE scope <> 2 ORDER BY id_taddress",
         )
         .fetch_all(&mut connection)
         .await
@@ -362,12 +371,83 @@ mod tests {
 
         let watched: Vec<String> = watched
             .into_iter()
-            .map(|(id, _, address)| {
+            .map(|(id, _, address, _)| {
                 assert_eq!(id, account);
-                address.encode(&Network::Main)
+                address
             })
             .collect();
         assert_eq!(watched, receive);
+    }
+
+    #[tokio::test]
+    async fn decode_raw_transaction_payment_to_the_pq_address_is_a_pq_note() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let pq_address = crate::pq::stored_address(&mut connection, account)
+            .await
+            .expect("query")
+            .expect("pq address");
+        let tx = crate::sync::tests::transaction_paying_pq(&pq_address, 70_000);
+        let tkeys = incoming_transparent_addresses(&Network::Main, &mut connection)
+            .await
+            .expect("addresses");
+
+        let notes = decode_raw_transaction(
+            &Network::Main,
+            &mut connection,
+            0,
+            &tkeys,
+            &[],
+            &[],
+            &tx.into_data(),
+        )
+        .await
+        .expect("decode");
+
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].pool, crate::pay::pool::PQ_SOURCE);
+        assert_eq!(notes[0].value, 70_000);
+        assert_eq!(notes[0].address.as_deref(), Some(pq_address.as_str()));
+    }
+
+    #[tokio::test]
+    async fn decode_raw_transaction_spend_of_a_pq_coin_debits_the_pq_source() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let funding = [5u8; 32];
+        let mut nullifier = funding.to_vec();
+        nullifier.extend_from_slice(&1u32.to_le_bytes());
+        sqlx::query(
+            "INSERT INTO notes(height, account, pool, nullifier, tx, value, taddress)
+             SELECT 10, ?1, 0, ?2, 1, 80_000, id_taddress FROM transparent_address_accounts
+             WHERE account = ?1 AND scope = 3",
+        )
+        .bind(account)
+        .bind(&nullifier)
+        .execute(&mut connection)
+        .await
+        .expect("pq coin");
+        let tx = crate::sync::tests::transaction_spending_pq(&funding, 1, 80_000);
+
+        let notes = decode_raw_transaction(
+            &Network::Main,
+            &mut connection,
+            0,
+            &[],
+            &[],
+            &[],
+            &tx.into_data(),
+        )
+        .await
+        .expect("decode");
+
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].pool, crate::pay::pool::PQ_SOURCE);
+        assert_eq!(notes[0].value, -80_000);
     }
 
     #[derive(Clone)]

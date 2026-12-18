@@ -4,7 +4,7 @@ use sqlx::SqliteConnection;
 
 use crate::account::asset_display;
 use crate::api::{account::Tx, coin::Network, pay::DEFAULT_CONFIRMATIONS};
-use crate::db::get_sync_height;
+use crate::db::{get_sync_height, logical_pool};
 use crate::net::BroadcastOutcome;
 use crate::pay::plan::transaction_id;
 use crate::pay::reserve::{
@@ -84,8 +84,15 @@ pub(crate) async fn reserve_package(
             reserve_for_delivery(connection, account, raw, &parsed, Some(&summary), time).await?
         }
         None => {
-            reserve_parsed_transaction(connection, account, &parsed, OwnInputs::Required, chain_tip)
-                .await?
+            reserve_parsed_transaction(
+                connection,
+                account,
+                raw,
+                &parsed,
+                OwnInputs::Required,
+                chain_tip,
+            )
+            .await?
         }
     }
     transaction_id(raw)
@@ -316,7 +323,7 @@ async fn make_ephemeral_check_due(
 }
 
 /// Whether a scan at or past `height` saw the input's note: the sync for most notes, the
-/// address's own check for an ephemeral one.
+/// address's own check for an ephemeral one, the address's own history walk for a post-quantum one.
 async fn observed_since(
     connection: &mut SqliteConnection,
     account: u32,
@@ -324,7 +331,8 @@ async fn observed_since(
     height: u32,
 ) -> Result<bool> {
     let unobserved: Option<bool> = sqlx::query_scalar(
-        "SELECT COALESCE(ta.scope = 2 AND COALESCE(ta.checked_height, 0) < ?3, FALSE)
+        "SELECT COALESCE(ta.scope = 2 AND COALESCE(ta.checked_height, 0) < ?3
+            OR ta.scope = 3 AND COALESCE(ta.backfilled_height, 0) < ?3, FALSE)
         FROM notes n LEFT JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress
         WHERE n.account = ?1 AND n.nullifier = ?2",
     )
@@ -363,22 +371,26 @@ pub(crate) async fn store(
     let recipients = summary
         .map(|summary| serde_json::to_string(&summary.recipients))
         .transpose()?;
-    sqlx::query(
+    let query = format!(
         "UPDATE pending_txs SET deliver = TRUE, raw = ?3, recipients = ?4, amount = ?5, time = ?6,
-            source_pool = (SELECT n.pool FROM pending_spend_inputs p
+            source_pool = (SELECT {} AS logical FROM pending_spend_inputs p
                 JOIN notes n ON n.account = p.account AND n.nullifier = p.nullifier
                 WHERE p.account = ?1 AND p.owner_txid = ?2
-                GROUP BY n.pool ORDER BY SUM(n.value) DESC, n.pool LIMIT 1)
+                GROUP BY logical ORDER BY SUM(n.value) DESC, logical LIMIT 1)
         WHERE account = ?1 AND txid = ?2",
-    )
-    .bind(account)
-    .bind(txid)
-    .bind(raw)
-    .bind(recipients)
-    .bind(summary.map(|summary| summary.amount as i64))
-    .bind(time)
-    .execute(connection)
-    .await?;
+        logical_pool()
+    );
+    // Interpolates only the SQL constants above; values are bound. The alias must not be a
+    // column name: SQLite resolves GROUP BY to the column first.
+    sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(account)
+        .bind(txid)
+        .bind(raw)
+        .bind(recipients)
+        .bind(summary.map(|summary| summary.amount as i64))
+        .bind(time)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 
@@ -448,7 +460,8 @@ pub(crate) mod tests {
         tests::{insert_scoped_taddress, memory_db, ACCOUNT},
     };
     use crate::net::BroadcastStatus;
-    use crate::pay::plan_tests::{BroadcastReply, ScriptedServer};
+    use crate::pay::plan_tests::{BroadcastReply, LookupReply, ScriptedServer};
+    use crate::pay::pool::PQ_SOURCE;
     use crate::pay::reserve::{
         reserve_and_send, reserve_transaction,
         tests::{
@@ -456,6 +469,7 @@ pub(crate) mod tests {
             set_sync_height, spend_transaction, BRANCH_ID_REJECTION, BRANCH_OVER_TIP,
         },
     };
+    use crate::pq::PQ_SCOPE;
     use crate::sync::trim_sync_data;
     use std::sync::{Arc, Mutex};
 
@@ -768,6 +782,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn finish_ingest_and_deliver_details_not_found_still_resends_at_an_unchanged_tip() {
+        let mut connection = wallet().await;
+        let raw = reserved_send(&mut connection, 1, EXPIRY).await;
+        let stuck = [0xD7u8; 32];
+        sqlx::query(
+            "INSERT INTO transactions(account, txid, height, time, value, details)
+            VALUES (?1, ?2, ?3, 0, 0, FALSE)",
+        )
+        .bind(ACCOUNT)
+        .bind(stuck.to_vec())
+        .bind(SCANNED)
+        .execute(&mut connection)
+        .await
+        .expect("transaction pending its details");
+        let server = server(BUSY);
+        server.answer_lookup(&stuck, LookupReply::NotFound);
+        let (_cancel, mut rx_cancel) = tokio::sync::broadcast::channel(1);
+
+        let mut synced = vec![];
+        for _ in 0..2 {
+            let result = crate::sync::finish_ingest_and_deliver(
+                &Network::Main,
+                &mut connection,
+                &mut server.client(),
+                "details-not-found",
+                &[ACCOUNT],
+                BRANCH_OVER_TIP,
+                false,
+                NOW,
+                &mut rx_cancel,
+            )
+            .await;
+            synced.push(result.is_ok());
+        }
+
+        assert_eq!(synced, vec![false, false]);
+        assert_eq!(server.posted(), vec![raw.clone(), raw.clone()]);
+        assert_eq!(kept_raws(&mut connection).await, vec![raw]);
+    }
+
+    #[tokio::test]
     async fn deliver_kept_sends_tip_at_the_deadline_stops_resending() {
         let mut connection = wallet().await;
         let raw = reserved_send(&mut connection, 1, EXPIRY).await;
@@ -923,6 +978,75 @@ pub(crate) mod tests {
         assert_eq!(failed(&mut connection).await, vec![failed_record(&raw, 1)]);
     }
 
+    async fn active_reservations(connection: &mut SqliteConnection) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM active_pending_spend_inputs")
+            .fetch_one(connection)
+            .await
+            .expect("active reservations")
+    }
+
+    #[tokio::test]
+    async fn deliver_kept_sends_pq_input_is_proven_only_by_pq_coverage_past_the_deadline() {
+        let mut connection = wallet().await;
+        let raw = own_send(&mut connection, 1, EXPIRY, &[(0, 50_000)]).await;
+        insert_scoped_taddress(&mut connection, 5, PQ_SCOPE, 0, "pq").await;
+        sqlx::query("UPDATE notes SET taddress = 5")
+            .execute(&mut connection)
+            .await
+            .expect("pq note");
+        reserve_kept(&mut connection, &raw).await;
+        set_sync_height(&mut connection, ACCOUNT, PROOF).await;
+
+        let mut waiting = vec![];
+        for covered in [None, Some(PROOF - 1)] {
+            sqlx::query("UPDATE transparent_address_accounts SET backfilled_height = ?")
+                .bind(covered)
+                .execute(&mut connection)
+                .await
+                .expect("coverage");
+            pass(&mut connection, &server(BUSY), PROOF).await;
+            waiting.push((
+                failed(&mut connection).await.is_empty(),
+                active_reservations(&mut connection).await,
+            ));
+        }
+        let no_check_made_due = ephemeral_check_state(&mut connection).await;
+        sqlx::query("UPDATE transparent_address_accounts SET backfilled_height = ?")
+            .bind(PROOF)
+            .execute(&mut connection)
+            .await
+            .expect("coverage");
+        pass(&mut connection, &server(BUSY), PROOF).await;
+
+        assert_eq!(waiting, vec![(true, 1), (true, 1)]);
+        assert_eq!(no_check_made_due, (None, None));
+        assert_eq!(
+            failed(&mut connection).await,
+            vec![failed_record(&raw, PQ_SOURCE)]
+        );
+    }
+
+    #[tokio::test]
+    async fn deliver_kept_sends_ephemeral_input_is_not_held_by_pq_coverage() {
+        let mut connection = wallet().await;
+        let raw = reserved_send(&mut connection, 1, EXPIRY).await;
+        insert_scoped_taddress(&mut connection, 5, 2, 0, "t1ephemeral").await;
+        sqlx::query("UPDATE notes SET taddress = 5")
+            .execute(&mut connection)
+            .await
+            .expect("ephemeral note");
+        sqlx::query("UPDATE transparent_address_accounts SET checked_height = ?")
+            .bind(PROOF)
+            .execute(&mut connection)
+            .await
+            .expect("checked");
+        set_sync_height(&mut connection, ACCOUNT, PROOF).await;
+
+        pass(&mut connection, &server(BUSY), PROOF).await;
+
+        assert_eq!(failed(&mut connection).await, vec![failed_record(&raw, 1)]);
+    }
+
     #[tokio::test]
     async fn deliver_kept_sends_overdue_check_of_an_ephemeral_input_is_made_due_now() {
         let mut connection = wallet().await;
@@ -958,6 +1082,49 @@ pub(crate) mod tests {
         pass(&mut connection, &server(BUSY), PROOF).await;
 
         assert_eq!(failed(&mut connection).await, vec![failed_record(&raw, 1)]);
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_failed_send_of_a_pq_coin_is_under_the_pq_source() {
+        let mut connection = wallet().await;
+        let raw = own_send(&mut connection, 1, EXPIRY, &[(0, 50_000)]).await;
+        insert_scoped_taddress(&mut connection, 5, PQ_SCOPE, 0, "pq").await;
+        sqlx::query("UPDATE notes SET taddress = 5")
+            .execute(&mut connection)
+            .await
+            .expect("pq note");
+        reserve_kept(&mut connection, &raw).await;
+        pass(&mut connection, &server(DEFINITIVE), BRANCH_OVER_TIP).await;
+
+        let pool_values: Vec<_> = fetch_txs(&mut connection, ACCOUNT)
+            .await
+            .expect("history")
+            .into_iter()
+            .map(|tx| tx.pool_values)
+            .collect();
+
+        assert_eq!(
+            failed(&mut connection).await,
+            vec![failed_record(&raw, PQ_SOURCE)]
+        );
+        assert_eq!(pool_values, vec![vec![(PQ_SOURCE, -40_000)]]);
+    }
+
+    #[tokio::test]
+    async fn deliver_kept_sends_failed_mixed_send_is_under_its_largest_logical_pool() {
+        let mut connection = wallet().await;
+        let notes = [(0, 21_000), (0, 22_000), (3, 30_000)];
+        let raw = own_send(&mut connection, 1, EXPIRY, &notes).await;
+        insert_scoped_taddress(&mut connection, 5, PQ_SCOPE, 0, "pq").await;
+        sqlx::query("UPDATE notes SET taddress = 5 WHERE value = 22000")
+            .execute(&mut connection)
+            .await
+            .expect("pq note");
+        reserve_kept(&mut connection, &raw).await;
+
+        pass(&mut connection, &server(DEFINITIVE), BRANCH_OVER_TIP).await;
+
+        assert_eq!(failed(&mut connection).await, vec![failed_record(&raw, 3)]);
     }
 
     #[tokio::test]

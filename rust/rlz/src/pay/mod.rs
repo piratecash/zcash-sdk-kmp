@@ -6,7 +6,7 @@ use crate::api::coin::Network;
 use anyhow::Result;
 use orchard::note::AssetBase;
 use pczt::{roles::verifier::Verifier, Pczt};
-use pool::PoolMask;
+use pool::{PoolMask, PQ_SOURCE};
 use serde::{Deserialize, Serialize};
 use tracing::{info, span, Level};
 use zcash_keys::encoding::AddressCodec as _;
@@ -54,8 +54,6 @@ impl RecipientState {
     pub fn new(recipient: Recipient) -> Result<Self> {
         let amount = recipient.amount;
         let pool_mask = PoolMask::from_address(&recipient.address)?.trim_transparent()?;
-        let pm = pool_mask.0;
-        assert!(pm == 1 || pm == 2 || pm == 12 || pm == 14);
         let asset_base = if recipient.asset_base.is_empty() {
             [0u8; 32].to_vec()
         } else {
@@ -97,6 +95,7 @@ pub struct InputNote {
     pub asset_base: Vec<u8>,
     pub taddress: Option<u32>,
     pub ephemeral: bool,
+    pub coinbase: bool,
 }
 
 impl InputNote {
@@ -228,14 +227,16 @@ impl TxPlan {
             .is_ok_and(|branch_id| branch_id == BranchId::Zsa);
         let height = *pczt.global().expiry_height();
         let mut fee = 0i64;
-        let verifier = Verifier::new(pczt);
+        let verifier = Verifier::new(pczt)?;
 
         let verifier = verifier
             .with_transparent(|bundle| {
-                for i in bundle.inputs().iter() {
-                    let value = i.value().into_u64();
+                let legacy_inputs = bundle.inputs().iter().map(|i| (0, i.value()));
+                let pq_inputs = bundle.pq_inputs().iter().map(|i| (PQ_SOURCE, i.value()));
+                for (pool, value) in legacy_inputs.chain(pq_inputs) {
+                    let value = value.into_u64();
                     inputs.push(TxPlanIn {
-                        pool: 0,
+                        pool,
                         amount: Some(value),
                         asset_name: "ZEC".to_string(),
                     });
@@ -248,6 +249,17 @@ impl TxPlan {
                         pool: 0,
                         amount: o.value().into_u64(),
                         address: address.encode(network),
+                        asset_name: "ZEC".to_string(),
+                    });
+                    fee -= o.value().into_u64() as i64;
+                }
+                // ZIP 273 numbers the post-quantum outputs after the legacy ones.
+                for o in bundle.pq_outputs().iter() {
+                    let receiver = crate::pq::output_receiver(*o.scheme(), o.commitment());
+                    outputs.push(TxPlanOut {
+                        pool: PQ_SOURCE,
+                        amount: o.value().into_u64(),
+                        address: crate::pq::receiver_address(network, receiver),
                         asset_name: "ZEC".to_string(),
                     });
                     fee -= o.value().into_u64() as i64;

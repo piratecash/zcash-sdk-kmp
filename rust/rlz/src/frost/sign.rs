@@ -460,7 +460,7 @@ pub async fn do_sign_impl(
             let sigpackage = SigningPackage::new(c.clone(), &sighash);
 
             // get the randomizer from the pczt
-            let signer = Signer::new(pczt.clone());
+            let signer = Signer::new(pczt.clone())?;
             let mut alpha = Fq::zero();
             if idx < pczt_pkg.orchard_indices.len() {
                 let action_index = pczt_pkg.orchard_indices[idx];
@@ -718,7 +718,7 @@ pub async fn do_sign_impl(
         let sapling_prover = get_sapling_prover().await?;
 
         let orchard_pk = get_orchard_pk(*pczt.global().consensus_branch_id())?;
-        let pczt = Prover::new(pczt)
+        let pczt = Prover::new(pczt)?
             .create_sapling_proofs(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 sapling_prover,
@@ -781,19 +781,17 @@ mod tests {
     #[test]
     fn get_sighash_rejects_v7_pczt_without_panicking() {
         let pczt = pczt::roles::creator::Creator::build_from_parts(
-            zcash_primitives::transaction::builder::PcztParts {
-                params: crate::api::coin::Network::Main,
-                version: zcash_primitives::transaction::TxVersion::V7,
-                consensus_branch_id: zcash_protocol::consensus::BranchId::Nu8,
-                lock_time: 0,
-                expiry_height: zcash_protocol::consensus::BlockHeight::from_u32(4_000_000),
-                transparent: None,
-                sapling: None,
-                orchard: None,
-                ironwood: None,
-                orchard_zsa: None,
-                issuance_builder: None,
-            },
+            zcash_primitives::transaction::builder::PcztParts::from_parts(
+                crate::api::coin::Network::Main,
+                zcash_primitives::transaction::TxVersion::V7,
+                zcash_protocol::consensus::BranchId::Nu8,
+                0,
+                zcash_protocol::consensus::BlockHeight::from_u32(4_000_000),
+                None,
+                None,
+                None,
+                None,
+            ),
         )
         .expect("build v7 pczt");
         let err = get_sighash(pczt).expect_err("v7 PCZT has no shared shielded sighash");
@@ -806,19 +804,17 @@ mod tests {
         let pczt_pkg = |version: zcash_primitives::transaction::TxVersion,
                         branch: zcash_protocol::consensus::BranchId| {
             let pczt = pczt::roles::creator::Creator::build_from_parts(
-                zcash_primitives::transaction::builder::PcztParts {
-                    params: crate::api::coin::Network::Main,
+                zcash_primitives::transaction::builder::PcztParts::from_parts(
+                    crate::api::coin::Network::Main,
                     version,
-                    consensus_branch_id: branch,
-                    lock_time: 0,
-                    expiry_height: zcash_protocol::consensus::BlockHeight::from_u32(4_000_000),
-                    transparent: None,
-                    sapling: None,
-                    orchard: None,
-                    ironwood: None,
-                    orchard_zsa: None,
-                    issuance_builder: None,
-                },
+                    branch,
+                    0,
+                    zcash_protocol::consensus::BlockHeight::from_u32(4_000_000),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
             )
             .expect("build pczt")
             .serialize()

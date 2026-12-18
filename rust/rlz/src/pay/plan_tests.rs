@@ -39,6 +39,7 @@ use crate::net::{BroadcastOutcome, LwdServer};
 use crate::pay::delivery::reserve_package;
 use crate::pay::error::Error;
 use crate::pay::external::prove_transaction;
+use crate::pay::fee::MAX_RELAY_TX_SIZE;
 use crate::pay::plan::{
     extract_pczt, extract_transaction, get_transparent_address, is_sapling_closed, max_sendable,
     plan_one_transaction, plan_transaction, sign_transaction, tests::transparent_only_tprv,
@@ -47,7 +48,10 @@ use crate::pay::plan::{
 use crate::pay::pool::{ALL_POOLS, NUM_POOLS};
 use crate::pay::reserve::read_transaction;
 use crate::pay::zip320::TexRefusal;
-use crate::pay::{pool::PoolMask, Recipient, TxPlan};
+use crate::pay::{
+    pool::{PoolMask, PQ_SOURCE},
+    Recipient, TxPlan,
+};
 use crate::warp::{legacy::CommitmentTreeFrontier, Witness};
 use crate::Client;
 
@@ -85,7 +89,7 @@ pub(crate) struct ScriptedServer {
     orchard_tree: Vec<u8>,
     ironwood_tree: Vec<u8>,
     posted: Arc<Mutex<Vec<Vec<u8>>>>,
-    lookups: Arc<Mutex<HashMap<Vec<u8>, LookupReply>>>,
+    lookups: Arc<Mutex<HashMap<Vec<u8>, VecDeque<LookupReply>>>>,
     block_times: Arc<Mutex<HashMap<u32, u32>>>,
 }
 
@@ -117,7 +121,17 @@ impl ScriptedServer {
 
     /// Answers lookups of `txid` (internal byte order) with `reply` from now on.
     pub(crate) fn answer_lookup(&self, txid: &[u8], reply: LookupReply) {
-        self.lookups.lock().unwrap().insert(txid.to_vec(), reply);
+        self.answer_lookups(txid, [reply]);
+    }
+
+    /// Answers lookups of `txid` with `replies` in order, the last one repeating.
+    pub(crate) fn answer_lookups(
+        &self,
+        txid: &[u8],
+        replies: impl IntoIterator<Item = LookupReply>,
+    ) {
+        let replies = replies.into_iter().collect();
+        self.lookups.lock().unwrap().insert(txid.to_vec(), replies);
     }
 
     /// Serves the block at `height` with `time` from now on; any other block is a failure.
@@ -194,7 +208,7 @@ impl LwdServer for ScriptedServer {
     }
 
     async fn transaction(&mut self, _network: &Network, txid: &[u8]) -> Result<(u32, Transaction)> {
-        let reply = self.lookups.lock().unwrap().get(txid).cloned();
+        let reply = self.lookups.lock().unwrap().get_mut(txid).and_then(next_in);
         match reply {
             Some(LookupReply::Found(height, raw)) => Ok((height, read_transaction(&raw)?)),
             Some(LookupReply::NotFound) => {
@@ -245,7 +259,10 @@ impl LwdServer for ScriptedServer {
 
 /// The script's next entry; the last one repeats.
 fn next_scripted<T: Clone>(script: &Mutex<VecDeque<T>>) -> Option<T> {
-    let mut script = script.lock().unwrap();
+    next_in(&mut script.lock().unwrap())
+}
+
+fn next_in<T: Clone>(script: &mut VecDeque<T>) -> Option<T> {
     if script.len() > 1 {
         script.pop_front()
     } else {
@@ -283,7 +300,9 @@ async fn funded_account_of(
     .await
     .expect("transparent address");
     for (index, value) in values.iter().enumerate() {
-        let mut outpoint = vec![index as u8 + 1; 32];
+        let mut outpoint = vec![(index as u8).wrapping_add(1); 32];
+        // The high byte keeps past 255 notes distinct and leaves fewer as they were.
+        outpoint[31] ^= (index >> 8) as u8;
         outpoint.extend_from_slice(&0u32.to_le_bytes());
         sqlx::query(
             "INSERT INTO notes(height, account, pool, nullifier, tx, value, taddress)
@@ -328,6 +347,7 @@ struct Payment {
     src_pools: u8,
     others: Vec<Recipient>,
     asset_base: Vec<u8>,
+    memo: Option<String>,
 }
 
 impl Payment {
@@ -342,6 +362,7 @@ impl Payment {
             src_pools: ALL_POOLS,
             others: vec![],
             asset_base: vec![],
+            memo: None,
         }
     }
 }
@@ -357,6 +378,7 @@ async fn plan(
         amount: payment.amount,
         pools: payment.pools,
         asset_base: payment.asset_base,
+        user_memo: payment.memo,
         ..Recipient::default()
     };
     let recipients = [vec![recipient], payment.others].concat();
@@ -677,7 +699,8 @@ async fn plan_transaction_plain_plan_for_the_max_amount_strands_a_note_at_anothe
         max,
         MaxSendable {
             amount: 85_000,
-            fee: 20_000
+            fee: 20_000,
+            limited_by_size: false,
         }
     );
     assert_eq!(fee_of(&package), 15_000);
@@ -719,7 +742,8 @@ async fn max_sendable_transparent_recipient_send_spends_every_note_without_chang
         max,
         MaxSendable {
             amount: 112_000,
-            fee: 15_000
+            fee: 15_000,
+            limited_by_size: false,
         }
     );
     assert_eq!(fee_of(&package), max.fee);
@@ -741,6 +765,7 @@ async fn max_sendable_dust_floor_follows_the_target_height() {
             MaxSendable {
                 amount: 45_000,
                 fee: 10_000,
+                limited_by_size: false,
             },
         ),
         (
@@ -749,6 +774,7 @@ async fn max_sendable_dust_floor_follows_the_target_height() {
             MaxSendable {
                 amount: 49_000,
                 fee: 2_000,
+                limited_by_size: false,
             },
         ),
     ];
@@ -779,6 +805,7 @@ async fn max_sendable_server_tip_below_scanned_height_uses_scanned_height_fee() 
         MaxSendable {
             amount: 49_000,
             fee: 2_000,
+            limited_by_size: false,
         }
     );
 }
@@ -794,7 +821,7 @@ async fn max_sendable_balance_below_the_fee_quotes_zero() {
 
         let max = quote_max(&mut connection, &server, account, address).await;
 
-        assert_eq!(max, MaxSendable { amount: 0, fee: 0 }, "{notes:?}");
+        assert_eq!(max, MaxSendable::default(), "{notes:?}");
     }
 }
 
@@ -889,14 +916,16 @@ async fn max_sendable_forced_transparent_pool_quotes_what_the_send_builds() {
         free,
         MaxSendable {
             amount: 85_000,
-            fee: 15_000
+            fee: 15_000,
+            limited_by_size: false,
         }
     );
     assert_eq!(
         max,
         MaxSendable {
             amount: 90_000,
-            fee: 10_000
+            fee: 10_000,
+            limited_by_size: false,
         }
     );
     let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
@@ -941,7 +970,8 @@ async fn max_sendable_hardware_signing_forced_transparent_pool_avoids_the_ironwo
         max,
         MaxSendable {
             amount: 90_000,
-            fee: 10_000
+            fee: 10_000,
+            limited_by_size: false,
         }
     );
 }
@@ -1615,7 +1645,8 @@ async fn max_sendable_tex_from_ironwood_quotes_inputs_less_both_fees() {
         max,
         MaxSendable {
             amount: 75_000,
-            fee: 25_000
+            fee: 25_000,
+            limited_by_size: false,
         }
     );
     assert_eq!(delivered, max.amount);
@@ -1634,7 +1665,8 @@ async fn max_sendable_tex_from_transparent_funds_of_a_unified_account_quotes_two
         max,
         MaxSendable {
             amount: 85_000,
-            fee: 20_000
+            fee: 20_000,
+            limited_by_size: false,
         }
     );
     assert_eq!(delivered, max.amount);
@@ -2159,28 +2191,21 @@ async fn orchard_pq_ua(connection: &mut SqliteConnection, account: u32) -> Strin
 }
 
 #[tokio::test]
-async fn zip273_pq_only_ua_rejected_with_post_quantum_error() {
+async fn zip273_pq_only_ua_from_a_seed_wallet_builds_v7_paying_one_pq_output() {
     let tip = NU8_ACTIVATION - 1;
     let mut connection = memory_db().await;
     let (account, server) = ironwood_funded(&mut connection, tip, 100_000).await;
     let pq_ua = pq_only_ua();
 
-    let err = plan(
+    let package = plan(
         &mut connection,
         &server,
         account,
         Payment::to(pq_ua.clone(), 10_000),
     )
     .await
-    .err()
-    .expect("PQ-only UA must fail");
-    assert!(matches!(
-        err.downcast_ref::<Error>(),
-        Some(Error::PostQuantumAddressNotSupported)
-    ));
-    assert!(!err.to_string().to_lowercase().contains("zkool"));
-
-    let q_err = quote(
+    .expect("a seed wallet pays a post-quantum address");
+    let quoted = quote(
         &mut connection,
         &server,
         account,
@@ -2191,25 +2216,21 @@ async fn zip273_pq_only_ua_rejected_with_post_quantum_error() {
         false,
     )
     .await
-    .err()
-    .expect("quote PQ-only UA must fail");
-    assert!(matches!(
-        q_err.downcast_ref::<Error>(),
-        Some(Error::PostQuantumAddressNotSupported)
-    ));
+    .expect("quote");
 
-    let t_err = get_transparent_address(&Network::Main, &pq_ua)
-        .err()
-        .expect("get_transparent_address PQ-only UA must fail");
-    assert!(matches!(
-        t_err.downcast_ref::<Error>(),
-        Some(Error::PostQuantumAddressNotSupported)
-    ));
-
-    let m_err = PoolMask::from_address(&pq_ua)
-        .err()
-        .expect("PoolMask PQ-only UA must fail");
-    assert!(matches!(m_err, Error::PostQuantumAddressNotSupported));
+    assert_eq!(header_of(&package).1, 7);
+    let outputs = TxPlan::from_package(&Network::Main, &package)
+        .expect("plan")
+        .outputs;
+    assert!(outputs
+        .iter()
+        .any(|o| (o.pool, o.amount, o.address.as_str()) == (PQ_SOURCE, 10_000, pq_ua.as_str())));
+    assert!(quoted.amount > 0);
+    assert!(get_transparent_address(&Network::Main, &pq_ua).is_err());
+    assert_eq!(
+        PoolMask::from_address(&pq_ua).expect("PoolMask PQ-only UA"),
+        PoolMask::from_pool(PQ_SOURCE)
+    );
 }
 
 #[tokio::test]
@@ -2223,13 +2244,6 @@ async fn zip273_combined_orchard_pq_ua_succeeds_via_ironwood_and_rejects_forced_
         PoolMask::from_address(&combined).expect("pool mask"),
         PoolMask(4 | 8)
     );
-    let t_err = get_transparent_address(&Network::Main, &combined)
-        .err()
-        .expect("forced transparent lookup on combined UA must reject PQ");
-    assert!(matches!(
-        t_err.downcast_ref::<Error>(),
-        Some(Error::PostQuantumAddressNotSupported)
-    ));
 
     let package = plan(
         &mut connection,
@@ -2255,19 +2269,18 @@ async fn zip273_combined_orchard_pq_ua_succeeds_via_ironwood_and_rejects_forced_
     )
     .await
     .err()
-    .expect("explicit transparent pool on combined UA must reject PQ");
-    assert!(matches!(
-        forced_err.downcast_ref::<Error>(),
-        Some(Error::PostQuantumAddressNotSupported)
-    ));
+    .expect("explicit transparent pool on a UA without a legacy transparent receiver");
+    assert!(
+        forced_err
+            .to_string()
+            .contains("Invalid transparent address"),
+        "{forced_err}"
+    );
     for ua in [pq_only_ua(), orchard_pq_ua(&mut connection, account).await] {
-        let taddr_err = get_transparent_address(&Network::Main, &ua).err().expect(
-            "get_transparent_address must reject PQ UA with PostQuantumAddressNotSupported",
+        assert!(
+            get_transparent_address(&Network::Main, &ua).is_err(),
+            "{ua}"
         );
-        assert!(matches!(
-            taddr_err.downcast_ref::<Error>(),
-            Some(Error::PostQuantumAddressNotSupported)
-        ));
     }
 }
 
@@ -2415,19 +2428,26 @@ async fn trezor_v5_and_ledger_v6_plan_for_nu8() {
     }
 }
 
-async fn insert_two_legacy_orchard_notes(
+/// Legacy Orchard notes of `values` at positions 0.. of a tree holding only them; returns the
+/// tree the server reports for it.
+async fn insert_orchard_notes(
     connection: &mut SqliteConnection,
     account: u32,
     height: u32,
-    values: [u64; 2],
+    values: &[u64],
 ) -> Vec<u8> {
     let fvk = FullViewingKey::from(test_usk(0).orchard().expect("orchard"));
     let address = fvk.address_at(0u32, Scope::External);
-    let mut cmxs = [[0u8; 32]; 2];
-    let mut id_notes = [0u32; 2];
-    for (idx, value) in values.into_iter().enumerate() {
-        let rho = Rho::from_bytes(&[idx as u8 + 10; 32]).expect("rho");
-        let rcm = [idx as u8 + 20; 32];
+    let mut cmxs = vec![];
+    let mut id_notes = vec![];
+    for (idx, &value) in values.iter().enumerate() {
+        let seed = |offset: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..2].copy_from_slice(&((idx + offset) as u16).to_le_bytes());
+            bytes
+        };
+        let rho = Rho::from_bytes(&seed(10)).expect("rho");
+        let rcm = seed(20);
         let rseed = RandomSeed::from_bytes(rcm, &rho).expect("rseed");
         let note = Note::from_parts(
             address,
@@ -2439,39 +2459,43 @@ async fn insert_two_legacy_orchard_notes(
         )
         .expect("note");
         let cmx = ExtractedNoteCommitment::from(note.commitment()).to_bytes();
-        cmxs[idx] = cmx;
-        id_notes[idx] = sqlx::query_scalar(
-            "INSERT INTO notes(height, account, pool, scope, nullifier, tx, value, cmx, position,
-                diversifier, rcm, rho)
-            VALUES (?1, ?2, 2, 0, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id_note",
-        )
-        .bind(height)
-        .bind(account)
-        .bind(note.nullifier(&fvk).to_bytes().to_vec())
-        .bind(value as i64)
-        .bind(cmx.to_vec())
-        .bind(idx as u32)
-        .bind(address.diversifier().as_array().to_vec())
-        .bind(rcm.to_vec())
-        .bind(rho.to_bytes().to_vec())
-        .fetch_one(&mut *connection)
-        .await
-        .expect("orchard note");
+        cmxs.push(cmx);
+        id_notes.push(
+            sqlx::query_scalar::<_, u32>(
+                "INSERT INTO notes(height, account, pool, scope, nullifier, tx, value, cmx,
+                    position, diversifier, rcm, rho)
+                VALUES (?1, ?2, 2, 0, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id_note",
+            )
+            .bind(height)
+            .bind(account)
+            .bind(note.nullifier(&fvk).to_bytes().to_vec())
+            .bind(value as i64)
+            .bind(cmx.to_vec())
+            .bind(idx as u32)
+            .bind(address.diversifier().as_array().to_vec())
+            .bind(rcm.to_vec())
+            .bind(rho.to_bytes().to_vec())
+            .fetch_one(&mut *connection)
+            .await
+            .expect("orchard note"),
+        );
     }
 
-    let mut w0 = Witness {
-        value: cmxs[0],
-        position: 0,
-        ..Witness::default()
-    };
-    w0.ommers.0[0] = Some(cmxs[1]);
-    let mut w1 = Witness {
-        value: cmxs[1],
-        position: 1,
-        ..Witness::default()
-    };
-    w1.ommers.0[0] = Some(cmxs[0]);
-    for (id_note, witness) in id_notes.into_iter().zip([w0, w1]) {
+    let levels = orchard_tree_levels(&cmxs);
+    let size = cmxs.len();
+    for (position, (id_note, cmx)) in id_notes.into_iter().zip(&cmxs).enumerate() {
+        let mut witness = Witness {
+            value: *cmx,
+            position: position as u32,
+            ..Witness::default()
+        };
+        // A sibling is an ommer once every leaf under it exists; the rest the edge supplies.
+        for (level, nodes) in levels.iter().enumerate() {
+            let sibling = (position >> level) ^ 1;
+            if (sibling + 1) << level <= size {
+                witness.ommers.0[level] = Some(nodes[sibling]);
+            }
+        }
         sqlx::query(
             "INSERT INTO witnesses(account, note, height, witness) VALUES (?1, ?2, ?3, ?4)",
         )
@@ -2484,15 +2508,47 @@ async fn insert_two_legacy_orchard_notes(
         .expect("witness");
     }
 
+    let last = size - 1;
+    let parents = (1..levels.len())
+        .map(|level| ((last >> level) & 1 == 1).then(|| levels[level][(last >> level) - 1]))
+        .collect::<Vec<_>>();
+    let used = parents
+        .iter()
+        .rposition(Option::is_some)
+        .map_or(0, |i| i + 1);
     let mut tree = vec![];
     CommitmentTreeFrontier {
-        left: Some(cmxs[0]),
-        right: Some(cmxs[1]),
-        parents: vec![],
+        left: Some(cmxs[last & !1]),
+        right: (last & 1 == 1).then(|| cmxs[last]),
+        parents: parents[..used].to_vec(),
     }
     .write(&mut tree)
     .expect("orchard tree");
     tree
+}
+
+/// The nodes of every level of an Orchard tree over `leaves`, padded with empty nodes, up to the
+/// level of a single node.
+fn orchard_tree_levels(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
+    use crate::warp::{hasher::OrchardHasher, Hasher as _};
+    let hasher = OrchardHasher::default();
+    let mut empty = hasher.empty();
+    let mut levels = vec![leaves.to_vec()];
+    while levels.last().map_or(0, Vec::len) > 1 {
+        let level = levels.len() - 1;
+        let mut nodes = levels[level].clone();
+        if nodes.len() % 2 == 1 {
+            nodes.push(empty);
+        }
+        levels.push(
+            nodes
+                .chunks(2)
+                .map(|pair| hasher.combine(level as u8, &pair[0], &pair[1]))
+                .collect(),
+        );
+        empty = hasher.combine(level as u8, &empty, &empty);
+    }
+    levels
 }
 
 #[tokio::test]
@@ -2501,8 +2557,7 @@ async fn zip219_max_sendable_mixed_sapling_and_legacy_orchard_matches_builder_fe
     let mut connection = memory_db().await;
     let account = funded_account(&mut connection, tip, &[]).await;
     let s_tree = insert_sapling_note(&mut connection, account, tip, 100_000).await;
-    let o_tree =
-        insert_two_legacy_orchard_notes(&mut connection, account, tip, [3_000, 3_000]).await;
+    let o_tree = insert_orchard_notes(&mut connection, account, tip, &[3_000, 3_000]).await;
     let addr = sapling_only_recipient(&mut connection, account).await;
     let srv = silent_server(&[tip])
         .with_sapling_tree(s_tree)
@@ -2518,8 +2573,7 @@ async fn zip219_max_sendable_mixed_sapling_and_legacy_orchard_zero_change_bounda
     let mut connection = memory_db().await;
     let account = funded_account(&mut connection, tip, &[]).await;
     let s_tree = insert_sapling_note(&mut connection, account, tip, 100_000).await;
-    let o_tree =
-        insert_two_legacy_orchard_notes(&mut connection, account, tip, [2_500, 2_500]).await;
+    let o_tree = insert_orchard_notes(&mut connection, account, tip, &[2_500, 2_500]).await;
     let addr = sapling_only_recipient(&mut connection, account).await;
     let srv = silent_server(&[tip])
         .with_sapling_tree(s_tree)
@@ -2884,7 +2938,8 @@ async fn nu8_single_taddr_and_sapling_account_uses_single_taddr_for_transparent_
         max,
         MaxSendable {
             amount: 100_000,
-            fee: 3_000
+            fee: 3_000,
+            limited_by_size: false,
         }
     );
     let package = plan(
@@ -2924,4 +2979,805 @@ async fn nu8_single_taddr_and_sapling_account_uses_single_taddr_for_transparent_
         ),
         "expected RequiresTransparentKey, got {tex_err:#}"
     );
+}
+
+/// Adds a post-quantum coin of `value` at `height` to `account`'s post-quantum address.
+async fn pq_coin(connection: &mut SqliteConnection, account: u32, height: u32, value: u64) {
+    let stored: Option<u32> = sqlx::query_scalar(
+        "SELECT id_taddress FROM transparent_address_accounts WHERE account = ?1 AND scope = 3",
+    )
+    .bind(account)
+    .fetch_optional(&mut *connection)
+    .await
+    .expect("pq address");
+    let taddress = match stored {
+        Some(id) => id,
+        None => {
+            crate::db::tests::insert_scoped_taddress_for_account(
+                connection, account, 9_000, 3, 0, "pq",
+            )
+            .await;
+            9_000
+        }
+    };
+    let coins: u32 = sqlx::query_scalar("SELECT COUNT(*) FROM notes WHERE taddress = ?1")
+        .bind(taddress)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("count");
+    let mut outpoint = vec![0x77; 32];
+    outpoint.extend_from_slice(&coins.to_le_bytes());
+    sqlx::query(
+        "INSERT INTO notes(height, account, pool, nullifier, tx, value, taddress)
+        VALUES (?1, ?2, 0, ?3, 0, ?4, ?5)",
+    )
+    .bind(height)
+    .bind(account)
+    .bind(outpoint)
+    .bind(value as i64)
+    .bind(taddress)
+    .execute(&mut *connection)
+    .await
+    .expect("pq coin");
+}
+
+const WITH_PQ: u8 = ALL_POOLS | 1 << PQ_SOURCE;
+
+#[tokio::test]
+async fn plan_transaction_hardware_signing_with_the_pq_bit_plans_as_without_it() {
+    let tip = NU7_ACTIVATION - 1;
+    let mut packages = vec![];
+    for src_pools in [ALL_POOLS, WITH_PQ] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, tip, &[50_000, 30_000]).await;
+        let address = transparent_recipient(&mut connection, account).await;
+        let package = plan(
+            &mut connection,
+            &silent_server(&[tip]),
+            account,
+            Payment {
+                hardware_signing: true,
+                src_pools,
+                ..Payment::to(address, 60_000)
+            },
+        )
+        .await
+        .expect("plan");
+        packages.push((
+            paid_outputs_and_inputs(&package),
+            fee_of(&package),
+            header_of(&package),
+        ));
+    }
+
+    assert_eq!(packages[0], packages[1]);
+}
+
+#[tokio::test]
+async fn plan_transaction_without_the_pq_bit_never_spends_a_pq_coin() {
+    let tip = LAST_LEGACY_TARGET - 1;
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, tip, &[100_000]).await;
+    pq_coin(&mut connection, account, tip, 1_000_000).await;
+    let address = transparent_recipient(&mut connection, account).await;
+
+    let paid = plan(
+        &mut connection,
+        &silent_server(&[tip]),
+        account,
+        Payment::to(address.clone(), 50_000),
+    )
+    .await
+    .expect("plan");
+    let short = plan(
+        &mut connection,
+        &silent_server(&[tip]),
+        account,
+        Payment::to(address, 500_000),
+    )
+    .await
+    .err()
+    .expect("short");
+
+    assert_eq!(paid_outputs_and_inputs(&paid).1, vec![100_000]);
+    assert!(is_no_feasible_selection(&short), "{short}");
+}
+
+#[tokio::test]
+async fn plan_transaction_tex_recipient_never_spends_a_pq_coin() {
+    let tip = LAST_LEGACY_TARGET - 1;
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, tip, &[100_000]).await;
+    pq_coin(&mut connection, account, tip, 1_000_000).await;
+
+    let error = plan(
+        &mut connection,
+        &silent_server(&[tip]),
+        account,
+        Payment {
+            src_pools: WITH_PQ,
+            ..Payment::to(tex_address(), 500_000)
+        },
+    )
+    .await
+    .err()
+    .expect("only the transparent coin");
+
+    assert!(is_no_feasible_selection(&error), "{error}");
+}
+
+#[tokio::test]
+async fn max_sendable_tex_recipient_leaves_the_pq_coin_out() {
+    let tip = LAST_LEGACY_TARGET - 1;
+    let mut quotes = vec![];
+    for with_coin in [false, true] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, tip, &[100_000]).await;
+        if with_coin {
+            pq_coin(&mut connection, account, tip, 1_000_000).await;
+        }
+        let options = PaymentOptions {
+            src_pools: WITH_PQ,
+            recipient_pays_fee: false,
+            smart_transparent: false,
+            confirmations: 0,
+            category: None,
+            hardware_signing: false,
+            external_pczt_signing: false,
+        };
+        let recipient = Recipient {
+            address: tex_address(),
+            ..Recipient::default()
+        };
+        quotes.push(
+            max_sendable(
+                &Network::Main,
+                &mut connection,
+                &mut silent_server(&[tip]).client(),
+                account,
+                &recipient,
+                &options,
+            )
+            .await
+            .expect("max"),
+        );
+    }
+
+    assert_eq!(quotes[0], quotes[1]);
+    assert!(quotes[1].amount > 0);
+}
+
+#[tokio::test]
+async fn plan_transaction_amount_only_past_the_relay_size_is_transaction_too_large() {
+    let tip = LAST_LEGACY_TARGET - 1;
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, tip, &[100_000; 2_300]).await;
+    let address = transparent_recipient(&mut connection, account).await;
+
+    let error = plan(
+        &mut connection,
+        &silent_server(&[tip]),
+        account,
+        Payment::to(address, 209_000_000),
+    )
+    .await
+    .err()
+    .expect("refused");
+
+    assert!(
+        matches!(error.downcast_ref(), Some(Error::TransactionTooLarge)),
+        "{error}"
+    );
+}
+
+/// The account's own Orchard receiver beside a post-quantum one.
+async fn orchard_and_pq_recipient(connection: &mut SqliteConnection, account: u32) -> String {
+    let address = shielded_recipient(connection, account).await;
+    let orchard = *UnifiedAddress::decode(&Network::Main, &address)
+        .expect("ua")
+        .orchard()
+        .expect("orchard");
+    UnifiedAddress::from_pq_p2sh_receiver(
+        Some(orchard),
+        PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x42; 32]),
+        None,
+        None,
+    )
+    .encode(&Network::Main)
+}
+
+#[tokio::test]
+async fn plan_transaction_pq_recipient_below_the_dust_threshold_is_dust_output() {
+    let tip = LAST_LEGACY_TARGET - 1;
+    let mut errors = vec![];
+    for amount in [56, 57] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, tip, &[100_000]).await;
+        let address = orchard_and_pq_recipient(&mut connection, account).await;
+        let error = plan(
+            &mut connection,
+            &silent_server(&[tip]),
+            account,
+            Payment {
+                pools: Some(1 << PQ_SOURCE),
+                ..Payment::to(address, amount)
+            },
+        )
+        .await
+        .err()
+        .expect("refused");
+        errors.push(matches!(error.downcast_ref(), Some(Error::DustOutput)));
+    }
+
+    assert_eq!(errors, vec![true, false]);
+}
+
+/// Past NU8, where a post-quantum input or output can be built.
+const PQ_TIP: u32 = NU8_ACTIVATION + 10;
+
+fn pq_options(
+    src_pools: u8,
+    hardware_signing: bool,
+    external_pczt_signing: bool,
+) -> PaymentOptions {
+    PaymentOptions {
+        src_pools,
+        recipient_pays_fee: false,
+        smart_transparent: false,
+        confirmations: 0,
+        category: None,
+        hardware_signing,
+        external_pczt_signing,
+    }
+}
+
+async fn quote_with(
+    connection: &mut SqliteConnection,
+    server: &ScriptedServer,
+    account: u32,
+    address: String,
+    options: &PaymentOptions,
+) -> Result<MaxSendable> {
+    let recipient = Recipient {
+        address,
+        ..Recipient::default()
+    };
+    max_sendable(
+        &Network::Main,
+        connection,
+        &mut server.client(),
+        account,
+        &recipient,
+        options,
+    )
+    .await
+}
+
+async fn own_pq_address(connection: &mut SqliteConnection, account: u32) -> String {
+    crate::pq::stored_address(connection, account)
+        .await
+        .expect("query")
+        .expect("pq address")
+}
+
+#[tokio::test]
+async fn plan_transaction_builds_v7_only_with_a_pq_input_or_output() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let transparent = transparent_recipient(&mut connection, account).await;
+    let server = silent_server(&[PQ_TIP]);
+
+    let mut versions = vec![];
+    for payment in [
+        Payment {
+            src_pools: WITH_PQ,
+            ..Payment::to(transparent.clone(), 50_000)
+        },
+        Payment {
+            src_pools: WITH_PQ,
+            ..Payment::to(transparent, 500_000)
+        },
+        Payment::to(pq_only_ua(), 50_000),
+    ] {
+        let package = plan(&mut connection, &server, account, payment)
+            .await
+            .expect("plan");
+        versions.push(header_of(&package).1);
+    }
+
+    assert_eq!(versions, vec![6, 7, 7]);
+}
+
+#[tokio::test]
+async fn plan_one_transaction_transparent_change_of_a_pq_spend_goes_to_the_pq_address() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let recipient = Recipient {
+        address: transparent_recipient(&mut connection, account).await,
+        amount: 300_000,
+        ..Recipient::default()
+    };
+
+    let package = plan_one_transaction(
+        &Network::Main,
+        &mut connection,
+        &mut silent_server(&[PQ_TIP]).client(),
+        account,
+        WITH_PQ,
+        &[recipient],
+        false,
+        Some(0),
+        false,
+        None,
+        None,
+        false,
+        None,
+        None,
+        false,
+        false,
+        PQ_TIP + 1,
+        1,
+    )
+    .await
+    .expect("plan");
+
+    let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+    let pq_outputs: Vec<(u64, String)> = plan
+        .outputs
+        .iter()
+        .filter(|output| output.pool == PQ_SOURCE)
+        .map(|output| (output.amount, output.address.clone()))
+        .collect();
+    assert_eq!(
+        pq_outputs,
+        vec![(
+            1_000_000 - 300_000 - plan.fee,
+            own_pq_address(&mut connection, account).await
+        )]
+    );
+}
+
+/// The raw transaction of `package` signed the way `send` signs it, with the seed.
+async fn signed_with_the_seed(
+    connection: &mut SqliteConnection,
+    account: u32,
+    package: &PcztPackage,
+) -> Vec<u8> {
+    let usk = derive_spending_key(&Network::Main, TEST_PHRASE, None, 0).expect("usk");
+    let seed = crate::account::seed_from_phrase(TEST_PHRASE, "").expect("seed");
+    let signed = crate::pay::plan::sign_transaction_with_seed(
+        connection,
+        account,
+        &Network::Main,
+        package,
+        &usk,
+        Some(seed.as_slice()),
+    )
+    .await
+    .expect("signed");
+    extract_transaction(&signed).await.expect("extracted")
+}
+
+#[tokio::test]
+async fn sign_transaction_with_seed_planned_pq_spend_extracts_a_v7_spending_the_pq_coin() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let address = transparent_recipient(&mut connection, account).await;
+    let package = plan(
+        &mut connection,
+        &silent_server(&[PQ_TIP]),
+        account,
+        Payment {
+            src_pools: WITH_PQ,
+            ..Payment::to(address, 300_000)
+        },
+    )
+    .await
+    .expect("plan");
+
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+    let tx = read_transaction(&raw).expect("transaction");
+    let bundle = tx.transparent_bundle().expect("transparent bundle");
+    let spent: Vec<Vec<u8>> = bundle
+        .pq_inputs()
+        .iter()
+        .map(|input| crate::keys::outpoint_bytes(input.prevout()))
+        .collect();
+    let mut coin = vec![0x77; 32];
+    coin.extend_from_slice(&0u32.to_le_bytes());
+    assert!(package.can_sign);
+    assert_eq!(tx.version(), zcash_primitives::transaction::TxVersion::V7);
+    assert_eq!(spent, vec![coin]);
+}
+
+#[tokio::test]
+async fn max_sendable_to_a_pq_recipient_sends_everything_in_one_pq_output() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000, 50_000]).await;
+    let server = silent_server(&[PQ_TIP]);
+
+    let max = quote_max(&mut connection, &server, account, pq_only_ua()).await;
+    let package = send_everything(&mut connection, &server, account, pq_only_ua(), &max).await;
+
+    let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+    let outputs: Vec<(u8, u64)> = plan.outputs.iter().map(|o| (o.pool, o.amount)).collect();
+    assert_eq!(header_of(&package).1, 7);
+    assert_eq!(outputs, vec![(PQ_SOURCE, max.amount)]);
+    assert_eq!(max.amount + max.fee, 150_000);
+}
+
+/// The recipient-paid plan of the whole of one PQ coin worth `value`, to a PQ recipient.
+async fn pq_coin_sent_whole_to_a_pq_recipient(value: u64) -> Result<PcztPackage> {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    pq_coin(&mut connection, account, PQ_TIP, value).await;
+    plan(
+        &mut connection,
+        &silent_server(&[PQ_TIP]),
+        account,
+        Payment {
+            src_pools: 1 << PQ_SOURCE,
+            recipient_pays_fee: true,
+            ..Payment::to(pq_only_ua(), value)
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn plan_transaction_recipient_paid_fee_leaving_pq_dust_is_dust_output() {
+    let fee = fee_of(
+        &pq_coin_sent_whole_to_a_pq_recipient(1_000_000)
+            .await
+            .expect("plan"),
+    );
+
+    let dust = pq_coin_sent_whole_to_a_pq_recipient(fee + 56).await;
+    let paid = pq_coin_sent_whole_to_a_pq_recipient(fee + 57).await;
+
+    let error = dust.err().expect("dust");
+    assert!(
+        matches!(error.downcast_ref(), Some(Error::DustOutput)),
+        "{error}"
+    );
+    assert!(paid.is_ok());
+}
+
+#[tokio::test]
+async fn max_sendable_to_a_pq_recipient_without_an_economic_coin_is_zero() {
+    let mut quotes = vec![];
+    for coins in [&[][..], &[10_000]] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+        for &coin in coins {
+            pq_coin(&mut connection, account, PQ_TIP, coin).await;
+        }
+        quotes.push(
+            quote_with(
+                &mut connection,
+                &silent_server(&[PQ_TIP]),
+                account,
+                pq_only_ua(),
+                &pq_options(WITH_PQ, false, false),
+            )
+            .await
+            .expect("max"),
+        );
+    }
+
+    assert_eq!(quotes, [MaxSendable::default(), MaxSendable::default()]);
+}
+
+#[tokio::test]
+async fn max_sendable_pq_coins_to_the_own_unified_address_shields_at_most_38_into_one_output() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    for _ in 0..40 {
+        pq_coin(&mut connection, account, PQ_TIP, 100_000).await;
+    }
+    let unified = shielded_recipient(&mut connection, account).await;
+    let server = silent_server(&[PQ_TIP]);
+    let shield_from = 1 << PQ_SOURCE;
+
+    let max = quote_with(
+        &mut connection,
+        &server,
+        account,
+        unified.clone(),
+        &pq_options(shield_from, false, false),
+    )
+    .await
+    .expect("max");
+    let package = plan(
+        &mut connection,
+        &server,
+        account,
+        Payment {
+            src_pools: shield_from,
+            recipient_pays_fee: true,
+            ..Payment::to(unified, max.amount + max.fee)
+        },
+    )
+    .await
+    .expect("shield");
+
+    let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+    let inputs: Vec<u8> = plan
+        .inputs
+        .iter()
+        .filter(|input| input.amount.unwrap_or_default() > 0)
+        .map(|input| input.pool)
+        .collect();
+    assert_eq!(header_of(&package).1, 7);
+    assert_eq!(inputs, vec![PQ_SOURCE; crate::pay::fee::MAX_PQ_INPUTS]);
+    assert_eq!(paid_outputs(&plan), vec![(3, None, max.amount)]);
+    assert_eq!(max.amount + max.fee, 38 * 100_000);
+    assert!(max.limited_by_size);
+}
+
+#[tokio::test]
+async fn max_sendable_150_orchard_notes_to_a_unified_address_serializes_within_the_relay_size() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    let tree = insert_orchard_notes(&mut connection, account, PQ_TIP, &[100_000; 150]).await;
+    let unified = shielded_recipient(&mut connection, account).await;
+    let server = silent_server(&[PQ_TIP]).with_orchard_tree(tree);
+
+    let max = quote_max(&mut connection, &server, account, unified.clone()).await;
+    let package = plan(
+        &mut connection,
+        &server,
+        account,
+        Payment {
+            recipient_pays_fee: true,
+            ..Payment::to(unified, max.amount + max.fee)
+        },
+    )
+    .await
+    .expect("max package");
+    let effects = Pczt::parse(&package.pczt)
+        .expect("pczt")
+        .into_effects()
+        .expect("effects");
+    let ironwood_actions = effects
+        .ironwood_bundle()
+        .map(|bundle| bundle.actions().len());
+    let raw = serialized_with_placeholder_authorization(effects);
+
+    assert!(max.limited_by_size);
+    assert!(ironwood_actions.is_some());
+    assert!(raw.len() <= MAX_RELAY_TX_SIZE, "{} bytes", raw.len());
+}
+
+/// `effects` as a transaction whose proofs and signatures are zeros of their real sizes.
+fn serialized_with_placeholder_authorization(
+    effects: zcash_primitives::transaction::TransactionData<
+        zcash_primitives::transaction::EffectsOnly,
+    >,
+) -> Vec<u8> {
+    use orchard::{bundle::Authorized, primitives::redpallas::Signature, tree::Anchor, Proof};
+    let authorized = effects.map_bundles::<zcash_primitives::transaction::Authorized>(
+        |transparent| {
+            assert!(transparent.is_none(), "an Orchard-only package");
+            None
+        },
+        |sapling| {
+            assert!(sapling.is_none(), "an Orchard-only package");
+            None
+        },
+        |bundle| {
+            bundle.map(|bundle| {
+                let proof = Proof::new(vec![0; Proof::expected_proof_size(bundle.actions().len())]);
+                bundle.map_authorization_with_anchor(
+                    &mut (),
+                    |_, anchor| anchor.unwrap_or_else(Anchor::empty_tree),
+                    |_, _, _| Signature::from([0; 64]),
+                    |_, _| Authorized::from_parts(proof, Signature::from([0; 64])),
+                )
+            })
+        },
+    );
+    let mut raw = vec![];
+    authorized
+        .freeze()
+        .expect("transaction")
+        .write(&mut raw)
+        .expect("write");
+    raw
+}
+
+#[tokio::test]
+async fn plan_transaction_memo_to_a_pq_recipient_is_memo_not_allowed() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+    let combined = orchard_and_pq_recipient(&mut connection, account).await;
+    let server = silent_server(&[PQ_TIP]);
+
+    let mut refused = vec![];
+    for (address, pools) in [
+        (pq_only_ua(), None),
+        (combined.clone(), Some(1 << PQ_SOURCE)),
+        (combined, None),
+    ] {
+        let result = plan(
+            &mut connection,
+            &server,
+            account,
+            Payment {
+                pools,
+                memo: Some("hello".to_string()),
+                ..Payment::to(address, 10_000)
+            },
+        )
+        .await;
+        refused.push(matches!(
+            result.as_ref().err().and_then(|error| error.downcast_ref()),
+            Some(Error::MemoNotAllowed)
+        ));
+    }
+
+    assert_eq!(refused, vec![true, true, false]);
+}
+
+#[tokio::test]
+async fn plan_and_max_sendable_device_signer_pq_recipient_is_hardware_recipient_unsupported() {
+    for (hardware_signing, external_pczt_signing) in [(true, false), (false, true)] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+        let server = silent_server(&[PQ_TIP]);
+
+        let planned = plan(
+            &mut connection,
+            &server,
+            account,
+            Payment {
+                hardware_signing,
+                external_pczt_signing,
+                src_pools: WITH_PQ,
+                ..Payment::to(pq_only_ua(), 10_000)
+            },
+        )
+        .await;
+        let quoted = quote_with(
+            &mut connection,
+            &server,
+            account,
+            pq_only_ua(),
+            &pq_options(WITH_PQ, hardware_signing, external_pczt_signing),
+        )
+        .await;
+
+        for error in [planned.err(), quoted.err()] {
+            let error = error.expect("refused");
+            assert!(
+                matches!(
+                    error.downcast_ref(),
+                    Some(Error::HardwareRecipientUnsupported)
+                ),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_hardware_signing_with_the_pq_bit_quotes_as_without_it() {
+    let tip = NU7_ACTIVATION - 1;
+    let mut quotes = vec![];
+    for src_pools in [ALL_POOLS, WITH_PQ] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, tip, &[50_000, 30_000]).await;
+        let address = transparent_recipient(&mut connection, account).await;
+        quotes.push(
+            quote_with(
+                &mut connection,
+                &silent_server(&[tip]),
+                account,
+                address,
+                &pq_options(src_pools, true, false),
+            )
+            .await
+            .expect("max"),
+        );
+    }
+
+    assert_eq!(quotes[0], quotes[1]);
+    assert!(quotes[0].amount > 0);
+}
+
+async fn shield_pq(
+    connection: &mut SqliteConnection,
+    account: u32,
+    tip: u32,
+) -> Result<PcztPackage> {
+    let unified = shielded_recipient(connection, account).await;
+    let server = silent_server(&[tip]);
+    let max = quote_with(
+        connection,
+        &server,
+        account,
+        unified.clone(),
+        &pq_options(1 << PQ_SOURCE, false, false),
+    )
+    .await?;
+    plan(
+        connection,
+        &server,
+        account,
+        Payment {
+            src_pools: 1 << PQ_SOURCE,
+            recipient_pays_fee: true,
+            ..Payment::to(unified, max.amount + max.fee)
+        },
+    )
+    .await
+}
+
+async fn set_pq_coverage(connection: &mut SqliteConnection, account: u32, height: u32) {
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET backfilled_height = ?2
+        WHERE account = ?1 AND scope = 3",
+    )
+    .bind(account)
+    .bind(height)
+    .execute(connection)
+    .await
+    .expect("coverage");
+}
+
+#[tokio::test]
+async fn reserve_and_send_pq_shield_after_a_broadcast_failure_holds_the_coin_until_pq_coverage_passes_expiry(
+) {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let first = shield_pq(&mut connection, account, PQ_TIP)
+        .await
+        .expect("first shield");
+    let raw = signed_with_the_seed(&mut connection, account, &first).await;
+    let expiry = header_of(&first).2;
+    let mut client = ScriptedServer::new(&[PQ_TIP], BroadcastReply::TransportFailure).client();
+    crate::pay::reserve::reserve_and_send(
+        &Network::Main,
+        &mut connection,
+        &mut client,
+        account,
+        PQ_TIP,
+        &raw,
+        crate::pay::reserve::OwnInputs::Required,
+    )
+    .await
+    .expect_err("the bytes may have left");
+    let past_expiry = expiry + crate::api::pay::DEFAULT_CONFIRMATIONS;
+    for pool in 0..NUM_POOLS as u8 {
+        set_pool_sync_height_for_account(&mut connection, account, pool, past_expiry).await;
+    }
+    sqlx::query("INSERT INTO headers(height, hash, time) VALUES (?1, ?2, 0)")
+        .bind(past_expiry)
+        .bind(vec![0u8; 32])
+        .execute(&mut connection)
+        .await
+        .expect("header");
+
+    let mut shields = vec![shield_pq(&mut connection, account, past_expiry)
+        .await
+        .is_ok()];
+    set_pq_coverage(&mut connection, account, past_expiry - 1).await;
+    shields.push(
+        shield_pq(&mut connection, account, past_expiry)
+            .await
+            .is_ok(),
+    );
+    set_pq_coverage(&mut connection, account, past_expiry).await;
+    shields.push(
+        shield_pq(&mut connection, account, past_expiry)
+            .await
+            .is_ok(),
+    );
+
+    assert_eq!(shields, vec![false, false, true]);
 }

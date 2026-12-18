@@ -14,8 +14,16 @@ pub enum Error {
     PaysTexFromShielded,
     #[error("[sapling-closed] Sapling pool deposits are closed after NU8")]
     SaplingPoolClosed,
-    #[error("[post-quantum-address] Post-quantum addresses are not supported yet")]
-    PostQuantumAddressNotSupported,
+    #[error("[post-quantum-address] The signing device cannot pay a post-quantum address")]
+    HardwareRecipientUnsupported,
+    #[error("[memo-not-allowed] A post-quantum output cannot carry a memo")]
+    MemoNotAllowed,
+    #[error("[tx-too-large] The transaction would exceed the relay size limit")]
+    TransactionTooLarge,
+    #[error("[dust-output] A post-quantum output is below the dust threshold")]
+    DustOutput,
+    #[error("[dust-change] Post-quantum change would be below the dust threshold")]
+    DustChange,
     #[error(transparent)]
     Sqlx(#[from] sqlx::Error),
     #[error(transparent)]

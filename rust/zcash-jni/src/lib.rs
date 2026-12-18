@@ -21,17 +21,19 @@ use jni::sys::{jboolean, jbyte, jint, jlong};
 use jni::{Env, EnvUnowned};
 use rlz::api::account::{
     address_kind, address_receivers, addresses_from_key, balance_and_transparent_groups,
-    delete_account, derive_unified_address, generate_next_receive_address, get_account_pools,
-    get_account_ufvk, highest_stored_receive_index, highest_used_receive_index, list_accounts,
-    list_tx_history, new_account, next_unused_receive_address, orchard_only_address,
-    receivers_from_ua, receivers_of, reserve_receive_addresses_through, sapling_only_address,
-    transparent_address_balance, transparent_address_of_tex, transparent_coverage,
-    transparent_receive_index, ua_from_ufvk, unified_address, AddressKind, NewAccount,
+    delete_account, derive_post_quantum_address, derive_unified_address,
+    generate_next_receive_address, get_account_pools, get_account_ufvk,
+    highest_stored_receive_index, highest_used_receive_index, list_accounts, list_tx_history,
+    new_account, next_unused_receive_address, orchard_only_address, post_quantum_address,
+    receivers_from_ua, receivers_of, register_post_quantum_key, reserve_receive_addresses_through,
+    sapling_only_address, transparent_address_balance, transparent_address_of_tex,
+    transparent_coverage, transparent_receive_index, ua_from_ufvk, unified_address, AddressKind,
+    NewAccount,
 };
 use rlz::api::coin::{database_stats, init_datadir, release_pool, Coin};
 use rlz::api::key::{
-    derive_sapling_viewing_key, derive_spending_key, derive_transparent_account_key, derive_ufvk,
-    generate_seed, get_key_pools, import_spending_key, is_spending_key,
+    derive_sapling_viewing_key, derive_seed, derive_spending_key, derive_transparent_account_key,
+    derive_ufvk, generate_seed, get_key_pools, import_spending_key, is_spending_key,
 };
 use rlz::api::migrate::{migration_status, migration_step};
 use rlz::api::network::{get_current_height, is_sapling_closed_for_coin, probe_server};
@@ -48,7 +50,8 @@ use rlz::api::sweep::{discover_transparent_address_range, discover_transparent_a
 use rlz::api::sync::{cancel_sync, max_spendable_from_pools};
 use rlz::net::network_stats;
 use rlz::pay::delivery::SendSummary;
-use rlz::pay::pool::ALL_POOLS;
+use rlz::pay::fee::MAX_RELAY_TX_SIZE;
+use rlz::pay::pool::{ALL_POOLS, PQ_SOURCE};
 use rlz::pay::reserve::OwnInputs;
 use rlz::pay::Recipient;
 use rlz::sync::fetch::BlockDownload;
@@ -383,6 +386,19 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_databaseStats<'local>(
         .resolve::<ThrowNativeError>()
 }
 
+/// The largest serialized transaction a node relays: the SDK refuses to reserve or send more.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_maxRelayTxSize<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> Result<jint, BridgeError> {
+            Ok(jint::try_from(MAX_RELAY_TX_SIZE).map_err(anyhow::Error::from)?)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
 /// Process-wide: needs no open wallet, and reads only in-memory counters.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_networkStats<'local>(
@@ -567,6 +583,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_setServer<'local>(
             let proxy = proxy.try_to_string(env)?;
             let server = with_server(wallet(handle)?, url, server_type, transport, proxy)?;
             server.check_server()?;
+            rlz::pq::reset_server(&server.url);
             registry::update(handle, |coin| {
                 coin.url = server.url;
                 coin.server_type = server.server_type;
@@ -574,6 +591,20 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_setServer<'local>(
                 coin.proxy = server.proxy;
             });
             Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// False once a sync found the wallet's server refusing post-quantum lookups; `setServer` clears it.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_postQuantumHistoryAvailable<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jboolean {
+    unowned_env
+        .with_env(|_env| -> Result<jboolean, BridgeError> {
+            Ok(rlz::pq::history_available(&wallet(handle)?.url))
         })
         .resolve::<ThrowNativeError>()
 }
@@ -590,21 +621,25 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_accountAddresses<'local>(
             let coin = wallet(handle)?;
             let account = account as u32;
 
-            let (ufvk, dindex) = runtime().block_on(async {
+            let (ufvk, dindex, post_quantum) = runtime().block_on(async {
                 let ufvk = account_ufvk(account, &coin).await?;
                 let dindex = list_accounts(&coin)
                     .await?
                     .into_iter()
                     .find(|a| a.id == account)
                     .map(|a| a.dindex);
-                anyhow::Ok((ufvk, dindex))
+                let post_quantum = post_quantum_address(account, &coin).await?;
+                anyhow::Ok((ufvk, dindex, post_quantum))
             })?;
 
             let unified = ua_from_ufvk(&ufvk, dindex, &coin)?;
             let receivers = receivers_from_ua(&unified, &coin)?;
             to_json(
                 env,
-                &AddressesDto::new(unified, receivers, dindex.unwrap_or(0)),
+                &AddressesDto {
+                    post_quantum,
+                    ..AddressesDto::new(unified, receivers, dindex.unwrap_or(0))
+                },
             )
         })
         .resolve::<ThrowNativeError>()
@@ -890,8 +925,20 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_deriveAddresses<'local>(
             let passphrase = optional_string(&passphrase, env)?;
             let (unified, dindex) =
                 derive_unified_address(coin, &phrase, passphrase.as_deref(), account_index as u32)?;
+            let post_quantum = derive_post_quantum_address(
+                coin,
+                &phrase,
+                passphrase.as_deref(),
+                account_index as u32,
+            )?;
             let receivers = receivers_of(coin, &unified)?;
-            to_json(env, &AddressesDto::new(unified, receivers, dindex))
+            to_json(
+                env,
+                &AddressesDto {
+                    post_quantum,
+                    ..AddressesDto::new(unified, receivers, dindex)
+                },
+            )
         })
         .resolve::<ThrowNativeError>()
 }
@@ -1152,7 +1199,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_maxSpendable<'local>(
         .with_env(|_env| -> Result<jlong, BridgeError> {
             let coin = wallet_account(handle, account)?;
             let confirmations = confirmations.max(0) as u32;
-            let pool_mask = (pool_mask.max(0) as u32 & ALL_POOLS as u32) as u8;
+            let pool_mask = (pool_mask.max(0) as u32 & (ALL_POOLS | 1 << PQ_SOURCE) as u32) as u8;
             let max =
                 runtime().block_on(max_spendable_from_pools(confirmations, pool_mask, &coin))?;
             Ok(max as jlong)
@@ -1526,14 +1573,47 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_signTransaction<'local>(
     account: jint,
     pkg: JByteArray<'local>,
     spending_key: JByteArray<'local>,
+    pq_seed: JByteArray<'local>,
 ) -> JByteArray<'local> {
     unowned_env
         .with_env(|env| -> Result<JByteArray<'local>, BridgeError> {
             let package = unpack_package(env, &pkg)?;
             let coin = wallet_account(handle, account)?;
             let usk = Zeroizing::new(env.convert_byte_array(&spending_key)?);
-            let signed = runtime().block_on(sign_transaction_with_key(&package, &coin, &usk))?;
+            let pq_seed = optional_bytes(&pq_seed, env)?.map(Zeroizing::new);
+            let signed = runtime().block_on(sign_transaction_with_key(
+                &package,
+                &coin,
+                &usk,
+                pq_seed.as_deref().map(Vec::as_slice),
+            ))?;
             pack_package(env, &signed)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// The account's post-quantum address, or null for an account without a seed or a network
+/// without NU8. The seed is erased here; only the address is stored.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_registerPostQuantumKey<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    seed: JByteArray<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'local>, BridgeError> {
+            let seed = Zeroizing::new(env.convert_byte_array(&seed)?);
+            let address = runtime().block_on(register_post_quantum_key(
+                account as u32,
+                &seed,
+                &wallet(handle)?,
+            ))?;
+            match address {
+                Some(address) => Ok(env.new_string(address)?),
+                None => Ok(JString::default()),
+            }
         })
         .resolve::<ThrowNativeError>()
 }
@@ -1559,6 +1639,24 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_deriveSpendingKey<'local>(
                 account_index as u32,
             )?);
             Ok(env.byte_array_from_slice(&key)?)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Stateless: no database is opened, nothing is stored. The caller owns the seed.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_deriveSeed<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    phrase: JString<'local>,
+    passphrase: JString<'local>,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JByteArray<'local>, BridgeError> {
+            let phrase = Zeroizing::new(phrase.try_to_string(env)?);
+            let passphrase = Zeroizing::new(optional_string(&passphrase, env)?);
+            let seed = derive_seed(&phrase, passphrase.as_deref())?;
+            Ok(env.byte_array_from_slice(seed.as_slice())?)
         })
         .resolve::<ThrowNativeError>()
 }

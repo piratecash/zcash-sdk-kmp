@@ -357,6 +357,13 @@ public class ZcashWallet private constructor(
     }
 
     /**
+     * False once a sync found the server refusing post-quantum lookups: payments to the
+     * post-quantum address are then not seen. [setServer] lets the next sync ask again.
+     */
+    public suspend fun postQuantumHistoryAvailable(): Boolean =
+        withNative { ZcashJni.postQuantumHistoryAvailable(handle) }
+
+    /**
      * Balance of [id], split into spendable and pending value.
      *
      * A note counts as available once it is [confirmations] blocks deep in the locally
@@ -369,6 +376,15 @@ public class ZcashWallet private constructor(
 
     public suspend fun addresses(id: Int): Addresses =
         withNative { parseAddresses(ZcashJni.accountAddresses(handle, id)) }
+
+    /**
+     * Stores the post-quantum address of [id], an account restored before the SDK derived one,
+     * and returns it; `null` for an account not made from a seed phrase. [seed] is the
+     * account's 64-byte BIP-39 seed: it is only checked and derived from, never stored, and a
+     * seed of another wallet fails with [ZcashException.seedMismatch]. Repeating is harmless.
+     */
+    public suspend fun registerPostQuantumKey(id: Int, seed: ByteArray): String? =
+        withNative { ZcashJni.registerPostQuantumKey(handle, id, seed) }
 
     /** The unified full viewing key of [id], covering every pool the account holds keys for. */
     public suspend fun viewingKey(id: Int): String =
@@ -553,6 +569,24 @@ public class ZcashWallet private constructor(
         )
     }
 
+    /**
+     * The amount a Shield of [source] into the own [address] pays with `recipientPaysFee = true`, the fee
+     * included; zero when nothing is worth shielding. Within the relay size and, for post-quantum coins,
+     * the 38 most economic ones.
+     */
+    public suspend fun shieldingAmount(
+        account: Int,
+        source: Pool,
+        address: String,
+        options: PaymentOptions = PaymentOptions(),
+    ): Long {
+        require(source == Pool.TRANSPARENT || source == Pool.POST_QUANTUM) {
+            "Only transparent or post-quantum coins are shielded: $source"
+        }
+        val max = maxSendable(account, address, options = options.copy(sourcePools = PoolSet.of(source)))
+        return if (max.amount > 0) max.amount + max.fee else 0
+    }
+
     /** ZIP-317 marginal fee at [targetHeight]: a transaction built now targets [latestHeight] + 1. */
     public suspend fun feePerAction(targetHeight: Int): Long {
         require(targetHeight >= 0) { "Target height must not be negative: $targetHeight" }
@@ -569,15 +603,18 @@ public class ZcashWallet private constructor(
      * [transaction] must be the one [plan] was called on, built for [account] and for the same
      * set of pools: the signer checks each pool separately and rejects a bundle whose spends the
      * key does not cover. [spendingKey] must belong to [account]; see [send] for the
-     * key-handling contract.
+     * key-handling contract. [pqSeed], the account's 64-byte BIP-39 seed, is needed only when
+     * [transaction] spends post-quantum coins: without it, or with another wallet's seed, the
+     * signer fails with [ZcashException.postQuantumKeyRequired] and signs nothing.
      */
     public suspend fun sign(
         account: Int,
         transaction: PreparedTransaction,
         spendingKey: ByteArray,
+        pqSeed: ByteArray? = null,
     ): PreparedTransaction = withNative {
         PreparedTransaction(
-            ZcashJni.signTransaction(handle, account, transaction.bytes, spendingKey),
+            ZcashJni.signTransaction(handle, account, transaction.bytes, spendingKey, pqSeed),
         )
     }
 
@@ -757,19 +794,21 @@ public class ZcashWallet private constructor(
      * [spendingKey] must cover every pool [account] holds a viewing key for: a key from
      * another seed or account index, and a partial key missing one of the account's pools,
      * are both rejected rather than signing part of the transaction. The SDK stores no
-     * spending key, so holding, passing and wiping these bytes is the caller's job.
+     * spending key, so holding, passing and wiping these bytes is the caller's job; the same
+     * holds for [pqSeed], passed on to [sign].
      */
     public suspend fun send(
         account: Int,
         recipients: List<Recipient>,
         spendingKey: ByteArray,
         options: PaymentOptions = PaymentOptions(),
+        pqSeed: ByteArray? = null,
     ): String {
         // The caller may change its list while signing suspends: prepare and the summary read one copy.
         val payees = recipients.toList()
         val prepared = prepare(account, payees, options)
         val plan = plan(prepared)
-        val signed = sign(account, prepared, spendingKey)
+        val signed = sign(account, prepared, spendingKey, pqSeed)
         val result = broadcast(account, signed, plan.height, signedSummary(payees, plan, options))
         if (!result.accepted) {
             throw ZcashException("Broadcast rejected (${result.errorCode}): ${result.message}")
@@ -866,7 +905,10 @@ public class ZcashWallet private constructor(
         pools: PoolSet,
         accountIndex: Int,
     ): Int {
-        require(!pools.isEmpty) { "An account needs at least one pool" }
+        // Only these pools carry viewing keys; Ironwood and post-quantum ride on them.
+        require(listOf(Pool.TRANSPARENT, Pool.SAPLING, Pool.ORCHARD).any { it in pools }) {
+            "An account needs a transparent, Sapling or Orchard pool"
+        }
         return withNative {
             ZcashJni.newAccount(handle, name, key, passphrase, birthHeight, pools.mask, accountIndex)
         }

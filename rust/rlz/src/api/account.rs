@@ -137,6 +137,34 @@ pub fn derive_unified_address(
     unified_address(coin, &ufvk, None)
 }
 
+/// The ZIP 333 post-quantum address of `aindex` for the wallet `phrase` describes, derived
+/// without a database; `None` on a network without NU8.
+pub fn derive_post_quantum_address(
+    coin: u8,
+    phrase: &str,
+    passphrase: Option<&str>,
+    aindex: u32,
+) -> Result<Option<String>> {
+    let seed = crate::account::seed_from_phrase(phrase, passphrase.unwrap_or_default())?;
+    crate::pq::derive_address(&network_from_coin(coin), seed.as_slice(), aindex)
+}
+
+/// The account's stored post-quantum address, if it has one.
+pub async fn post_quantum_address(account: u32, c: &Coin) -> Result<Option<String>> {
+    let mut connection = c.get_connection().await?;
+    crate::pq::stored_address(&mut connection, account).await
+}
+
+/// Stores the post-quantum address of an account made from `seed`; see [`crate::pq::register_pq_key`].
+pub async fn register_post_quantum_key(
+    account: u32,
+    seed: &[u8],
+    c: &Coin,
+) -> Result<Option<String>> {
+    let mut connection = c.get_connection().await?;
+    crate::pq::register_pq_key(&mut connection, &c.network(), account, seed).await
+}
+
 #[cfg_attr(feature = "flutter", frb(sync))]
 pub fn receivers_from_ua(ua: &str, c: &Coin) -> Result<Receivers> {
     receivers_of(c.coin, ua)
@@ -152,7 +180,7 @@ pub(crate) fn validate_unified_address(ua: &UnifiedAddress) -> Result<ValidatedU
         anyhow::bail!("Expiring unified addresses are not supported");
     }
     if !ua.has_orchard() && !ua.has_sapling() {
-        if ua.has_pq_p2sh() {
+        if crate::pq::payable_receiver(ua)?.is_some() {
             return Ok(ValidatedUaKind::PostQuantumOnly);
         }
         anyhow::bail!("Unified address has no shielded receivers");

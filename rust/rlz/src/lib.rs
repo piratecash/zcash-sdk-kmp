@@ -32,6 +32,7 @@ pub mod openalias;
 pub mod pay;
 #[cfg(feature = "plugin")]
 pub mod plugin;
+pub mod pq;
 pub mod recover;
 pub mod sync;
 pub mod vault;
