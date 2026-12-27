@@ -54,7 +54,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use zcash_keys::encoding::AddressCodec;
-use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+use zcash_protocol::consensus::{NetworkUpgrade, Parameters, COINBASE_MATURITY_BLOCKS};
 
 pub mod fetch;
 
@@ -1893,27 +1893,15 @@ pub async fn check_witness_consistency(_connection: &mut SqliteConnection) -> Re
     Ok(())
 }
 
-// for each account, find the latest checkpoint before the given height
-// and trim the synchronization data to that height
+// trim the account's synchronization data to a height below the given one that a scan can resume from
 pub async fn rewind_sync(
     network: &Network,
     connection: &mut SqliteConnection,
     account: u32,
     height: u32,
 ) -> Result<()> {
-    let prev_height =
-        sqlx::query("SELECT MAX(height) FROM witnesses WHERE height < ? AND account = ?")
-            .bind(height)
-            .bind(account)
-            .map(|row: SqliteRow| {
-                let height: Option<u32> = row.get(0);
-                height
-            })
-            .fetch_one(&mut *connection)
-            .await?;
-
-    if let Some(prev_height) = prev_height {
-        trim_sync_data(&mut *connection, account, prev_height).await?;
+    if let Some(point) = rewind_point(&mut *connection, account, height).await? {
+        trim_sync_data(&mut *connection, account, point).await?;
         // A walk already in flight was started against the chain this rewind discards.
         crate::db::retire_transparent_walks(&mut *connection, account).await?;
     } else {
@@ -1927,6 +1915,32 @@ pub async fn rewind_sync(
         .await?;
 
     Ok(())
+}
+
+/// The scan resumes above this height and needs a witness there for every shielded note unspent at
+/// it. The latest checkpoint has them; with no such note, a depth usual reorgs never reach will do.
+async fn rewind_point(
+    connection: &mut SqliteConnection,
+    account: u32,
+    height: u32,
+) -> Result<Option<u32>> {
+    let point = sqlx::query_scalar(
+        "SELECT MAX(point) FROM (
+            SELECT MAX(height) AS point FROM witnesses WHERE account = ?1 AND height < ?2
+            UNION ALL
+            SELECT ?3 WHERE ?3 >= (SELECT birth FROM accounts WHERE id_account = ?1)
+                AND ?3 <= (SELECT MIN(height) FROM sync_heights WHERE account = ?1)
+                AND NOT EXISTS (SELECT 1 FROM notes n
+                    WHERE n.account = ?1 AND n.pool > 0 AND n.height <= ?3
+                    AND NOT EXISTS (SELECT 1 FROM spends s
+                        WHERE s.id_note = n.id_note AND s.height <= ?3)))",
+    )
+    .bind(account)
+    .bind(height)
+    .bind(height.checked_sub(COINBASE_MATURITY_BLOCKS))
+    .fetch_one(connection)
+    .await?;
+    Ok(point)
 }
 
 pub async fn prune_old_checkpoints(
@@ -12339,6 +12353,176 @@ pub(crate) mod tests {
             "{error:#}"
         );
         assert_eq!(asked.len(), 1 + REORG_RETRIES as usize);
+    }
+
+    // ---- Where a rewind lands ----
+
+    const FORK: u32 = 2_000_150;
+    const FLOOR: u32 = FORK - 100;
+
+    async fn account_at_fork() -> (SqliteConnection, u32) {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        synced_to(&mut connection, account, FORK).await;
+        (connection, account)
+    }
+
+    async fn note(
+        connection: &mut SqliteConnection,
+        account: u32,
+        pool: u8,
+        received: u32,
+        spent: Option<u32>,
+        witness: Option<u32>,
+    ) {
+        let id_note: i64 = sqlx::query_scalar(
+            "INSERT INTO notes(height, account, pool, nullifier, tx, value)
+            VALUES (?, ?, ?, x'01', 0, 1) RETURNING id_note",
+        )
+        .bind(received)
+        .bind(account)
+        .bind(pool)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("note");
+        if let Some(height) = spent {
+            sqlx::query(
+                "INSERT INTO spends(id_note, height, account, pool, tx, value)
+                VALUES (?, ?, ?, ?, 0, -1)",
+            )
+            .bind(id_note)
+            .bind(height)
+            .bind(account)
+            .bind(pool)
+            .execute(&mut *connection)
+            .await
+            .expect("spend");
+        }
+        if let Some(height) = witness {
+            sqlx::query(
+                "INSERT INTO witnesses(account, note, height, witness) VALUES (?, ?, ?, x'00')",
+            )
+            .bind(account)
+            .bind(id_note)
+            .bind(height)
+            .execute(&mut *connection)
+            .await
+            .expect("witness");
+        }
+    }
+
+    async fn insert_transaction(connection: &mut SqliteConnection, account: u32, height: u32) {
+        sqlx::query("INSERT INTO transactions(account, txid, height, time) VALUES (?, ?, ?, 0)")
+            .bind(account)
+            .bind(height.to_le_bytes().as_slice())
+            .bind(height)
+            .execute(connection)
+            .await
+            .expect("transaction");
+    }
+
+    async fn transaction_heights(connection: &mut SqliteConnection, account: u32) -> Vec<u32> {
+        sqlx::query_scalar("SELECT height FROM transactions WHERE account = ? ORDER BY height")
+            .bind(account)
+            .fetch_all(connection)
+            .await
+            .expect("transactions")
+    }
+
+    #[tokio::test]
+    async fn rewind_sync_without_shielded_notes_goes_back_100_blocks_not_to_birth() {
+        let (mut connection, account) = account_at_fork().await;
+        note(&mut connection, account, 0, 2_000_010, None, None).await;
+        insert_transaction(&mut connection, account, FLOOR).await;
+        insert_transaction(&mut connection, account, FLOOR + 1).await;
+
+        rewind_sync(&Network::Main, &mut connection, account, FORK)
+            .await
+            .expect("rewind");
+
+        let heights = sync_heights(&mut connection).await;
+        assert!(heights.iter().all(|h| *h == FLOOR), "{heights:?}");
+        assert_eq!(
+            transaction_heights(&mut connection, account).await,
+            vec![FLOOR]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_point_respects_notes_unspent_at_the_fixed_depth() {
+        const OLD: u32 = 2_000_020;
+        const RECENT: u32 = 2_000_140;
+        for (received, spent, witness, expected) in [
+            (FLOOR + 1, None, None, Some(FLOOR)),
+            (FLOOR, None, None, None),
+            (OLD, Some(OLD + 1), Some(OLD), Some(FLOOR)),
+            (OLD, Some(FLOOR), Some(OLD), Some(FLOOR)),
+            (OLD, Some(FLOOR + 1), Some(OLD), Some(OLD)),
+            (OLD, None, Some(OLD), Some(OLD)),
+            (OLD, None, Some(RECENT), Some(RECENT)),
+            (FLOOR + 1, None, Some(RECENT), Some(RECENT)),
+        ] {
+            let (mut connection, account) = account_at_fork().await;
+            note(&mut connection, account, 1, received, spent, witness).await;
+
+            let point = rewind_point(&mut connection, account, FORK)
+                .await
+                .expect("point");
+
+            assert_eq!(point, expected, "{received} {spent:?} {witness:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rewind_point_stays_between_birth_and_the_lowest_pool() {
+        let (mut connection, account) = account_at_fork().await;
+        let at_birth = rewind_point(&mut connection, account, 2_000_100).await;
+        let below_birth = rewind_point(&mut connection, account, 2_000_099).await;
+        set_pool_sync_height_for_account(&mut connection, account, 1, FLOOR - 1).await;
+        let above_a_pool = rewind_point(&mut connection, account, FORK).await;
+
+        assert_eq!(at_birth.expect("point"), Some(2_000_000));
+        assert_eq!(below_birth.expect("point"), None);
+        assert_eq!(above_a_pool.expect("point"), None);
+    }
+
+    #[tokio::test]
+    async fn sync_height_ranges_resumes_100_blocks_below_a_replaced_block() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let blocks = Fake {
+            forks_at: Some(FORK + 1),
+            forking_streams: Arc::new(AtomicU32::new(1)),
+            ..Fake::new(0, 100)
+        };
+        let asked = blocks.asked.clone();
+        let mut client: Client = Box::new(AnchoredPayments {
+            blocks: Some(blocks),
+            ..AnchoredPayments::paying(vec![])
+        });
+
+        for tip in [FORK, FORK + 50] {
+            sync_cycle(&coin, &mut connection, &mut client, &[account], tip)
+                .await
+                .expect("sync");
+        }
+
+        assert_eq!(
+            *asked.lock().expect("lock"),
+            vec![
+                (2_000_001, FORK),
+                (FORK + 1, FORK + 50),
+                (FLOOR + 1, FORK + 50)
+            ]
+        );
+        let heights = sync_heights(&mut connection).await;
+        assert!(heights.iter().all(|h| *h == FORK + 50), "{heights:?}");
     }
 
     #[test]
