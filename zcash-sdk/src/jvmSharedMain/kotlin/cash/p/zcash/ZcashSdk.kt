@@ -86,6 +86,18 @@ public suspend fun ZcashSdk.probeServer(
 }
 
 /**
+ * Whether [url] can be the search server of a [PrivateLookupConfig]: HTTPS, or plain HTTP to this
+ * very machine. Makes no network call.
+ *
+ * The very first call blocks while the native library loads, unless [ZcashSdk.initialize] or any
+ * other SDK call already did it.
+ */
+public fun ZcashSdk.isPrivateLookupUrl(url: String): Boolean {
+    NativeLibrary.ensureLoadedBlocking()
+    return mapNativeError { ZcashJni.isPrivateLookupUrl(url) }
+}
+
+/**
  * Derives the unified spending key for [accountIndex] of the wallet [phrase] describes.
  *
  * Needs no [ZcashSdk.initialize] and no open wallet: nothing is read from or written to a

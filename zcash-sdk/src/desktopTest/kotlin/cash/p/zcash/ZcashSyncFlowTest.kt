@@ -9,9 +9,11 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.test.runTest
@@ -57,6 +59,29 @@ class ZcashSyncFlowTest {
         val failure = assertIs<SyncState.Failed>(states.last())
         assertTrue(failure.error.message.orEmpty().contains("before target"))
         assertTrue(SyncState.Synced !in states)
+    }
+
+    @Test
+    fun syncFlow_nativeWentToALowerHeight_isSyncedOnceTheWalletIsThere() = runTest {
+        listOf(LOCAL_HEIGHT to true, LOCAL_HEIGHT - 1 to false).forEach { (localHeight, synced) ->
+            val backend = FakeSyncBackend(localHeight = localHeight, reached = LOCAL_HEIGHT)
+
+            val states = syncFlowOf(backend).toList()
+
+            assertEquals(synced, states.last() == SyncState.Synced, "localHeight=$localHeight")
+        }
+    }
+
+    @Test
+    fun syncFlow_nativeWentToALowerHeight_endsItsProgressThere() = runTest {
+        val backend = FakeSyncBackend(localHeight = LOCAL_HEIGHT, reached = LOCAL_HEIGHT)
+
+        val states = syncFlowOf(backend).toList()
+
+        assertEquals(
+            listOf(SyncState.Syncing(LOCAL_HEIGHT, LOCAL_HEIGHT), SyncState.Synced),
+            states.takeLast(2),
+        )
     }
 
     @Test
@@ -311,6 +336,40 @@ class ZcashSyncFlowTest {
     }
 
     @Test
+    fun sync_publicLookupConsent_reachesTheBackendOnlyWhenGiven() = runTest {
+        listOf(PublicLookupConsent(7), null).forEach { consent ->
+            val backend = FakeSyncBackend()
+
+            ZcashWallet.forSyncTest(backend).sync(listOf(ACCOUNT_ID), publicLookup = consent).toList()
+
+            assertEquals(consent, backend.receivedPublicLookup)
+        }
+    }
+
+    @Test
+    fun sync_flowCollectedAgain_doesNotReuseTheConsent() = runTest {
+        val backend = FakeSyncBackend()
+        val sync = ZcashWallet.forSyncTest(backend).sync(listOf(ACCOUNT_ID), publicLookup = PublicLookupConsent(7))
+        sync.toList()
+
+        sync.toList()
+
+        assertNull(backend.receivedPublicLookup)
+    }
+
+    @Test
+    fun sync_collectionStoppedBeforeTheSync_spendsTheConsent() = runTest {
+        val backend = FakeSyncBackend()
+        val sync = ZcashWallet.forSyncTest(backend).sync(listOf(ACCOUNT_ID), publicLookup = PublicLookupConsent(7))
+        sync.first()
+        assertFalse(backend.synchronizeCalled)
+
+        sync.toList()
+
+        assertNull(backend.receivedPublicLookup)
+    }
+
+    @Test
     fun sync_successfulNoOp_writesNoLogs() = runTest {
         val records = captureLogs {
             ZcashWallet.forSyncTest(FakeSyncBackend()).sync(listOf(ACCOUNT_ID)).toList()
@@ -391,6 +450,7 @@ class ZcashSyncFlowTest {
 private class FakeSyncBackend(
     private val localHeight: Int? = TARGET_HEIGHT,
     private val target: Int = TARGET_HEIGHT,
+    private val reached: Int = target,
     private val heightBeforeSync: Int? = null,
     private val targetFailure: Throwable? = null,
     private val syncFailure: ZcashException? = null,
@@ -404,6 +464,9 @@ private class FakeSyncBackend(
         private set
 
     var receivedBlockDownload: BlockDownload? = null
+        private set
+
+    var receivedPublicLookup: PublicLookupConsent? = null
         private set
 
     var synchronizeCalled = false
@@ -421,12 +484,15 @@ private class FakeSyncBackend(
         transparentLimit: Int,
         checkpointAge: Int,
         blockDownload: BlockDownload,
-    ) {
+        publicLookup: PublicLookupConsent?,
+    ): Int {
         synchronizeCalled = true
         receivedActionsPerSync = actionsPerSync
         receivedBlockDownload = blockDownload
+        receivedPublicLookup = publicLookup
         delay(syncDelayMs)
         syncFailure?.let { throw it }
+        return reached
     }
 
     override suspend fun progress(): SyncProgress? = progress

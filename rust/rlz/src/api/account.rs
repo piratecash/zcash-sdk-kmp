@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::str::FromStr;
 
 use crate::keys::{SaplingAddressDerivation, ScopeExt};
@@ -36,8 +37,10 @@ use crate::{
         calculate_balance_breakdown, clear_transparent_coverage, get_account_dindex,
         get_account_hw, read_transparent_coverage, transparent_groups, TransparentCoverage,
     },
+    details::{missing_reasons, MissingReason},
     io::{decrypt, encrypt},
     ledger::HWAPI,
+    net::transparent_pir::remove_store,
 };
 #[cfg(feature = "flutter")]
 use crate::{api::pay::PcztPackage, frb_generated::StreamSink};
@@ -389,6 +392,7 @@ pub async fn update_account(update: &AccountUpdate, c: &Coin) -> Result<()> {
 pub async fn delete_account(account: u32, c: &Coin) -> Result<()> {
     let (_guard, mut connection) = locked_connection(c).await?;
 
+    remove_store(Path::new(&c.db_filepath)).await?;
     crate::db::delete_account(&mut connection, account).await?;
 
     Ok(())
@@ -527,6 +531,7 @@ pub async fn generate_next_change_address(c: &Coin) -> Result<Option<String>> {
 pub async fn reset_sync(id: u32, c: &Coin) -> Result<()> {
     let (_guard, mut connection) = locked_connection(c).await?;
 
+    remove_store(Path::new(&c.db_filepath)).await?;
     crate::account::reset_sync(&c.network(), &mut connection, id).await
 }
 
@@ -609,6 +614,8 @@ pub struct Tx {
     pub pool_values: Vec<(u8, i64)>,
     /// A kept send proven never mined: nothing left the wallet.
     pub failed: bool,
+    /// Set only with a private lookup: without one the next sync fetches the details itself.
+    pub missing_details: Option<MissingReason>,
 }
 
 pub struct TAddressTxCount {
@@ -630,7 +637,12 @@ pub async fn remove_account(account_id: u32, c: &Coin) -> Result<()> {
 pub async fn list_tx_history(c: &Coin) -> Result<Vec<Tx>> {
     tracing::debug!("list_tx_history: start for account {}", c.account);
     let mut connection = c.get_connection().await?;
-    let txs = crate::db::fetch_txs(&mut connection, c.account).await?;
+    let mut txs = crate::db::fetch_txs(&mut connection, c.account).await?;
+    let mode = c.private_lookup.mode();
+    let missing = missing_reasons(&mut connection, mode, c.account).await?;
+    for tx in txs.iter_mut() {
+        tx.missing_details = missing.get(&tx.id).copied();
+    }
     tracing::debug!("list_tx_history: got {} transactions", txs.len());
     Ok(txs)
 }
@@ -1344,6 +1356,8 @@ mod tests {
     use crate::api::coin::Network;
     use crate::api::sync::{file_backed_coin, LOCK_TEST_SERIAL, SYNCING};
     use crate::db::tests::memory_db;
+    use crate::net::transparent_pir::store_dir;
+    use std::path::PathBuf;
     use std::time::Duration;
     use zcash_address::unified::Container as _;
     use zcash_address::unified::{Revision, Uitem};
@@ -1358,6 +1372,38 @@ mod tests {
             .find(|k| k.label == label)
             .unwrap_or_else(|| panic!("no fixture for {label}"))
             .key
+    }
+
+    async fn coin_with_a_private_lookup_store() -> (Coin, u32, PathBuf) {
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let dir = store_dir(Path::new(&coin.db_filepath));
+        std::fs::create_dir_all(&dir).expect("store");
+        std::fs::write(dir.join("store.db"), "history").expect("store file");
+        (coin, account, dir)
+    }
+
+    #[tokio::test]
+    async fn delete_account_deletes_the_private_lookup_store() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let (coin, account, dir) = coin_with_a_private_lookup_store().await;
+
+        delete_account(account, &coin).await.expect("delete");
+
+        assert!(!dir.exists());
+    }
+
+    #[tokio::test]
+    async fn reset_sync_deletes_the_private_lookup_store() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let (coin, account, dir) = coin_with_a_private_lookup_store().await;
+
+        reset_sync(account, &coin).await.expect("reset");
+
+        assert!(!dir.exists());
     }
 
     fn main_addresses() -> (String, Receivers) {

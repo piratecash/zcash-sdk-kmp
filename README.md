@@ -53,6 +53,34 @@ a `SendSummary` the wallet keeps the send and resends it until it is mined or pr
 The demo app below exercises all of it on Android and desktop. What is left is rewriting
 pcash's own ZEC layer against this SDK.
 
+## Private lookup
+
+Compact blocks do not say what the wallet's transparent and post-quantum addresses received, nor
+the recipient, memo and fee of its transactions, so a server is asked. `PrivateLookupMode` picks how:
+
+| Mode | Addresses | Transaction details |
+|---|---|---|
+| `OFF` (default) | the wallet's server, by address | the wallet's server, by txid |
+| `WHEN_POSSIBLE` | the search server, privately | privately; by txid when only that can get them |
+| `ALWAYS` | the search server, privately | privately or not at all |
+
+The search server (`PrivateLookupConfig.url`) answers through private information retrieval (PIR):
+
+- **It sees** the wallet's IP address (Tor's or the proxy's when the wallet's `Transport` is one),
+  when and how much the wallet asks, and which ranges of blocks it reads.
+- **It does not see** the addresses, the txids, the amounts, or whether it had an answer.
+- **It is trusted**, as the wallet's server is, not to leave anything out and to tell the amounts and
+  recipients of transparent transactions right. Shielded details are checked against the wallet's
+  keys, and the blocks against the chain of the wallet's own server.
+
+A failed private lookup is never replaced by a public one. The sync ends with
+`ZcashException.privateLookupFailure`; in `WHEN_POSSIBLE` the user can agree to public lookups for
+one sync, see `ZcashWallet.publicLookupConsent`. `Transaction.missingDetails` says why a transaction
+has no details, and `fetchDetailsPublicly` asks for those of one transaction in public.
+
+Private modes are for Mainnet only. What was looked up is kept, encrypted, in the directory
+`<database>.pir`: delete it together with the database.
+
 ## Demo app
 
 `:sample-shared` is a demo wallet built on this SDK — see

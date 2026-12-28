@@ -8,6 +8,7 @@ use std::sync::{
 use anyhow::Result;
 use pczt::Pczt;
 use sqlx::SqliteConnection;
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::async_trait;
 use zcash_keys::address::UnifiedAddress;
@@ -79,6 +80,19 @@ pub(crate) enum LookupReply {
     NotFound,
 }
 
+/// A request that tells a server something about the wallet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Address(String),
+    Transaction(Vec<u8>),
+    Block(u32),
+}
+
+/// The time in every block a [`ScriptedServer`] streams.
+pub(crate) fn streamed_time(height: u32) -> u32 {
+    1_500_000_000 + height
+}
+
 /// Reports heights and answers broadcasts from scripts, the last entry of each repeating.
 /// A `None` height is a height read that fails.
 #[derive(Clone)]
@@ -92,6 +106,10 @@ pub(crate) struct ScriptedServer {
     posted: Arc<Mutex<Vec<Vec<u8>>>>,
     lookups: Arc<Mutex<HashMap<Vec<u8>, VecDeque<LookupReply>>>>,
     block_times: Arc<Mutex<HashMap<u32, u32>>>,
+    anchors: Arc<Mutex<HashMap<u32, Vec<u8>>>>,
+    histories: Arc<Mutex<Option<HashMap<String, Vec<(u32, Vec<u8>)>>>>>,
+    fork: Arc<Mutex<Option<u32>>>,
+    asked: Arc<Mutex<Vec<Asked>>>,
 }
 
 impl ScriptedServer {
@@ -111,7 +129,32 @@ impl ScriptedServer {
             posted: Arc::default(),
             lookups: Arc::default(),
             block_times: Arc::default(),
+            anchors: Arc::default(),
+            histories: Arc::default(),
+            fork: Arc::default(),
+            asked: Arc::default(),
         }
+    }
+
+    /// Answers address lookups from now on; before that one is a test failure.
+    pub(crate) fn answer_addresses(&self, address: &str, transactions: Vec<(u32, Vec<u8>)>) {
+        let mut histories = self.histories.lock().unwrap();
+        let histories = histories.get_or_insert_default();
+        histories.insert(address.to_string(), transactions);
+    }
+
+    /// The next stream over `height` has a block there that does not link to the one before it.
+    pub(crate) fn fork_once_at(&self, height: u32) {
+        *self.fork.lock().unwrap() = Some(height);
+    }
+
+    /// What the server was asked about the wallet since the last call.
+    pub(crate) fn asked(&self) -> Vec<Asked> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+
+    fn ask(&self, asked: Asked) {
+        self.asked.lock().unwrap().push(asked);
     }
 
     /// Answers the broadcast after those already scripted with `reply`.
@@ -138,6 +181,15 @@ impl ScriptedServer {
     /// Serves the block at `height` with `time` from now on; any other block is a failure.
     pub(crate) fn answer_block(&self, height: u32, time: u32) {
         self.block_times.lock().unwrap().insert(height, time);
+    }
+
+    /// Serves `hash` as the block at `height` from now on; any other block is a failure.
+    pub(crate) fn answer_anchor(&self, height: u32, hash: Vec<u8>) {
+        self.anchors.lock().unwrap().insert(height, hash);
+    }
+
+    pub(crate) fn lose_anchor(&self, height: u32) {
+        self.anchors.lock().unwrap().remove(&height);
     }
 
     fn with_orchard_tree(self, orchard_tree: Vec<u8>) -> Self {
@@ -189,6 +241,7 @@ impl LwdServer for ScriptedServer {
     }
 
     async fn block(&mut self, _network: &Network, height: u32) -> Result<CompactBlock> {
+        self.ask(Asked::Block(height));
         let time = self.block_times.lock().unwrap().get(&height).copied();
         let time = time.ok_or_else(|| anyhow::anyhow!("block unavailable"))?;
         Ok(CompactBlock {
@@ -202,13 +255,34 @@ impl LwdServer for ScriptedServer {
     async fn block_range(
         &mut self,
         _network: &Network,
-        _start: u32,
-        _end: u32,
+        start: u32,
+        end: u32,
     ) -> Result<Self::CompactBlockStream> {
-        unimplemented!()
+        let (tx, rx) = mpsc::channel(10);
+        let fork = self.fork.clone();
+        tokio::spawn(async move {
+            for height in start..=end {
+                let forks = fork
+                    .lock()
+                    .unwrap()
+                    .take_if(|fork| *fork == height)
+                    .is_some();
+                let block = CompactBlock {
+                    height: height.into(),
+                    time: streamed_time(height),
+                    prev_hash: if forks { vec![1] } else { vec![] },
+                    ..CompactBlock::default()
+                };
+                if tx.send(Ok(block)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(ReceiverStream::new(rx))
     }
 
     async fn transaction(&mut self, _network: &Network, txid: &[u8]) -> Result<(u32, Transaction)> {
+        self.ask(Asked::Transaction(txid.to_vec()));
         let reply = self.lookups.lock().unwrap().get_mut(txid).and_then(next_in);
         match reply {
             Some(LookupReply::Found(height, raw)) => Ok((height, read_transaction(&raw)?)),
@@ -233,11 +307,22 @@ impl LwdServer for ScriptedServer {
     async fn taddress_txs(
         &mut self,
         _network: &Network,
-        _taddress: &str,
-        _start: u32,
-        _end: u32,
+        taddress: &str,
+        start: u32,
+        end: u32,
     ) -> Result<Self::TransactionStream> {
-        unimplemented!()
+        self.ask(Asked::Address(taddress.to_string()));
+        let histories = self.histories.lock().unwrap().clone();
+        let mut histories = histories.expect("no address lookup is expected");
+        let history = histories.remove(taddress).unwrap_or_default();
+        let (tx, rx) = mpsc::channel(history.len() + 1);
+        for (height, raw) in history {
+            if (start..=end).contains(&height) {
+                tx.send(Ok((height, read_transaction(&raw)?, raw.len())))
+                    .await?;
+            }
+        }
+        Ok(ReceiverStream::new(rx))
     }
 
     type MempoolStream = ReceiverStream<Result<(u32, Transaction, usize)>>;
@@ -253,8 +338,9 @@ impl LwdServer for ScriptedServer {
         ))
     }
 
-    async fn chain_anchor(&mut self, _height: u32) -> Result<Vec<u8>> {
-        unimplemented!()
+    async fn chain_anchor(&mut self, height: u32) -> Result<Vec<u8>> {
+        let hash = self.anchors.lock().unwrap().get(&height).cloned();
+        hash.ok_or_else(|| anyhow::anyhow!("no such block"))
     }
 }
 

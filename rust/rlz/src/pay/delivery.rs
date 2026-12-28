@@ -12,6 +12,7 @@ use crate::pay::reserve::{
     reserve_parsed_transaction, send_reserved, OwnInputs, ParsedTransaction,
 };
 use crate::pay::zip320::{reserve_payment, track_payments, FollowUp};
+use crate::sync::Lookups;
 use crate::Client;
 
 /// Who a send pays and the amount they receive as signed.
@@ -57,6 +58,7 @@ impl From<(u32, FailedSend)> for Tx {
             recipient: send.recipients.into_iter().next(),
             pool_values: vec![(send.source_pool, value)],
             failed: true,
+            missing_details: None,
         }
     }
 }
@@ -205,10 +207,11 @@ pub(crate) async fn deliver_kept_sends(
     client: &mut Client,
     account: u32,
     tip: u32,
+    lookups: &Lookups,
     now: i64,
 ) -> Result<()> {
     forget_failures_since_mined(connection, account).await?;
-    track_payments(network, connection, client, account, tip).await?;
+    track_payments(network, connection, client, account, tip, lookups).await?;
     let kept = unmined_kept_sends(connection, account).await?;
     let scanned = get_sync_height(&mut *connection, account)
         .await?
@@ -489,7 +492,7 @@ pub(crate) mod tests {
         },
     };
     use crate::pq::PQ_SCOPE;
-    use crate::sync::trim_sync_data;
+    use crate::sync::{tests::public, trim_sync_data};
     use std::sync::{Arc, Mutex};
 
     /// The account's scanned height: below the tip at which NU6.3, the branch of every test send,
@@ -540,7 +543,7 @@ pub(crate) mod tests {
         raw
     }
 
-    async fn reserve_kept(connection: &mut SqliteConnection, raw: &[u8]) -> String {
+    pub(crate) async fn reserve_kept(connection: &mut SqliteConnection, raw: &[u8]) -> String {
         reserve_package(
             &Network::Main,
             connection,
@@ -612,6 +615,7 @@ pub(crate) mod tests {
             &mut server.client(),
             ACCOUNT,
             tip,
+            &public(),
             NOW,
         )
         .await
@@ -830,6 +834,7 @@ pub(crate) mod tests {
                 &[ACCOUNT],
                 BRANCH_OVER_TIP,
                 false,
+                &mut public(),
                 NOW,
                 &mut rx_cancel,
             )

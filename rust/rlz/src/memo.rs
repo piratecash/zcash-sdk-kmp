@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt::Display};
 
 use anyhow::{anyhow, ensure, Context as _, Result};
 use orchard::{
@@ -8,7 +8,7 @@ use orchard::{
     zsa::OrchardZSADomain,
 };
 use sapling_crypto::{keys::PreparedIncomingViewingKey, note_encryption::SaplingDomain};
-use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
+use sqlx::{sqlite::SqliteRow, Connection as _, Row, SqliteConnection};
 use tracing::debug;
 use zcash_address::unified::{self, Encoding};
 use zcash_address::ZcashAddress;
@@ -29,40 +29,58 @@ use zcash_transparent::{address::TransparentAddress, bundle::OutPoint};
 use crate::{
     account::{get_orchard_vk, get_sapling_vk},
     api::coin::Network,
-    pay::fee::FeeManager,
+    net::pir::PublicTxQuery,
+    pay::{delivery::error_kind, fee::FeeManager},
     Client,
 };
 
 const TX_TYPE_MIGRATION: u8 = 16;
 
-pub async fn fetch_tx_details(
+/// Without `query` the summaries are still redone from what the wallet knows itself.
+pub(crate) async fn fetch_tx_details(
     network: &Network,
     connection: &mut SqliteConnection,
     client: &mut Client,
     account: u32,
+    query: Option<&PublicTxQuery>,
 ) -> Result<()> {
     debug!("fetch_tx_details");
-    let txids =
-        sqlx::query("SELECT id_tx, txid FROM transactions WHERE account = ? AND details = FALSE")
-            .bind(account)
-            .map(|row: SqliteRow| {
-                let id_tx: u32 = row.get(0);
-                let txid: Vec<u8> = row.get(1);
-                (id_tx, txid)
-            })
-            .fetch_all(&mut *connection)
-            .await?;
+    let txs: Vec<(u32, Vec<u8>)> = sqlx::query_as(
+        "SELECT id_tx, txid FROM transactions WHERE account = ? AND details = FALSE",
+    )
+    .bind(account)
+    .fetch_all(&mut *connection)
+    .await?;
 
+    if let Some(query) = query {
+        return fetch_each(network, connection, client, account, query, &txs).await;
+    }
+    for (id_tx, _) in txs {
+        store_summary(connection, id_tx, false).await?;
+    }
+    Ok(())
+}
+
+/// Stores the details of `txs`, row id and txid.
+pub(crate) async fn fetch_each(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    query: &PublicTxQuery,
+    txs: &[(u32, Vec<u8>)],
+) -> Result<()> {
     // A failed transaction stays pending for the next pass; only a pass where
     // nothing succeeded reports an error, so a dead server is still noticed.
     let mut succeeded = false;
     let mut failure = None;
-    for (id_tx, txid) in txids.iter() {
-        match store_tx_details(network, connection, client, account, *id_tx, txid).await {
+    for (id_tx, txid) in txs {
+        query.check()?;
+        match store_tx_details(network, connection, client, account, query, *id_tx, txid).await {
             Ok(()) => succeeded = true,
             Err(e) if server_stopped_answering(&e) => return Err(e),
             Err(e) => {
-                tracing::warn!("details of {} not fetched: {e:#}", hex::encode(txid));
+                tracing::warn!(account, kind = %error_kind(&e), "Details not fetched");
                 failure = Some(e);
             }
         }
@@ -88,16 +106,70 @@ async fn store_tx_details(
     connection: &mut SqliteConnection,
     client: &mut Client,
     account: u32,
+    query: &PublicTxQuery,
     id_tx: u32,
     txid: &[u8],
 ) -> Result<()> {
-    let fetched = decrypt_memo(network, connection, client, account, txid).await;
-    // Summarized from local notes and spends, so history stays right while details are pending.
+    let stored = async {
+        let fetched = fetch_transaction(network, client, query, txid).await?;
+        let mut db_tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+        store_transaction(network, &mut db_tx, account, id_tx, txid, fetched).await?;
+        db_tx.commit().await?;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(error) = &stored {
+        store_summary(connection, id_tx, false).await?;
+        record_failure(connection, id_tx, error).await?;
+    }
+    stored
+}
+
+/// Everything `fetched`, the transaction and its height, tells the account.
+pub(crate) async fn store_transaction(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+    id_tx: u32,
+    txid: &[u8],
+    fetched: (u32, Transaction),
+) -> Result<()> {
+    // The search server may have named them, and only by its word.
+    sqlx::query("DELETE FROM outputs WHERE tx = ? AND pool = 0")
+        .bind(id_tx)
+        .execute(&mut *connection)
+        .await?;
+    decrypt_memo(network, connection, account, txid, fetched).await?;
+    store_summary(connection, id_tx, true).await
+}
+
+pub(crate) async fn record_failure(
+    connection: &mut SqliteConnection,
+    id_tx: u32,
+    error: &impl Display,
+) -> Result<()> {
+    sqlx::query("UPDATE transactions SET details_error = ? WHERE id_tx = ?")
+        .bind(format!("{error:#}"))
+        .bind(id_tx)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// Summarized from local notes and spends, so history stays right while details are pending. With
+/// `details` nothing of the transaction waits for a lookup any more.
+pub(crate) async fn store_summary(
+    connection: &mut SqliteConnection,
+    id_tx: u32,
+    details: bool,
+) -> Result<()> {
     let (tpe, value, asset_id, zsa_value) = summarize_tx(connection, id_tx).await?;
     sqlx::query(
-        "UPDATE transactions SET details = ?, tpe = ?, value = ?, zsa_value = ?, asset_id = ? WHERE id_tx = ?",
+        "UPDATE transactions SET details = ?1, tpe = ?2, value = ?3, zsa_value = ?4, asset_id = ?5,
+            details_error = CASE WHEN ?1 THEN NULL ELSE details_error END
+        WHERE id_tx = ?6",
     )
-    .bind(fetched.is_ok())
+    .bind(details)
     .bind(tpe)
     .bind(value)
     .bind(zsa_value)
@@ -105,7 +177,13 @@ async fn store_tx_details(
     .bind(id_tx)
     .execute(&mut *connection)
     .await?;
-    fetched
+    if details {
+        sqlx::query("DELETE FROM pending_outputs WHERE tx = ?")
+            .bind(id_tx)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn summarize_tx(
@@ -288,8 +366,10 @@ fn try_zsa_decrypt(
 pub(crate) async fn fetch_transaction(
     network: &Network,
     client: &mut Client,
+    query: &PublicTxQuery,
     txid: &[u8],
 ) -> Result<(u32, Transaction)> {
+    query.check()?;
     let (height, transaction) = client.transaction(network, txid).await?;
     ensure!(
         transaction.txid().as_ref() == txid,
@@ -298,15 +378,14 @@ pub(crate) async fn fetch_transaction(
     Ok((height, transaction))
 }
 
-pub async fn decrypt_memo(
+async fn decrypt_memo(
     network: &Network,
     connection: &mut SqliteConnection,
-    client: &mut Client,
     account: u32,
     txid: &[u8],
+    (height, tx): (u32, Transaction),
 ) -> Result<()> {
     debug!("decrypt_memo {account} {}", hex::encode(txid));
-    let (height, tx) = fetch_transaction(network, client, txid).await?;
 
     // Extract raw ZSA enc_ciphertexts before consuming tx with into_data()
     let zsa_raw_ciphertexts = tx.zsa_action_enc_ciphertexts().to_vec();
@@ -627,7 +706,7 @@ fn fee_actually_paid(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn process_memo(
+pub(crate) async fn process_memo(
     connection: &mut SqliteConnection,
     account: u32,
     height: u32,
@@ -750,7 +829,7 @@ pub fn expand_address_to_receivers_with_pool(
     Ok(vec![(addr.to_string(), pool)])
 }
 
-async fn store_output(
+pub(crate) async fn store_output(
     connection: &mut SqliteConnection,
     account: u32,
     height: u32,
@@ -790,6 +869,11 @@ async fn store_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn off() -> Option<PublicTxQuery> {
+        crate::net::pir::PrivateLookup::default().tx_query()
+    }
+
     use crate::db::tests::memory_db;
     use crate::lwd::CompactBlock;
     use crate::net::{BroadcastOutcome, LwdServer};
@@ -969,7 +1053,14 @@ mod tests {
         let asked = server.asked.clone();
         let mut client = server.client();
 
-        let result = fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
+        let result = fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await;
 
         let error = format!("{:#}", result.expect_err("nothing succeeded"));
         assert!(
@@ -989,8 +1080,14 @@ mod tests {
             let asked = server.asked.clone();
             let mut client = server.client();
 
-            let result =
-                fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
+            let result = fetch_tx_details(
+                &Network::Main,
+                &mut connection,
+                &mut client,
+                ACCOUNT,
+                off().as_ref(),
+            )
+            .await;
 
             assert!(result.is_err(), "txid {unanswered}");
             assert!(details_done(&mut connection, &server, SERVED_TXID).await);
@@ -1006,16 +1103,29 @@ mod tests {
         let asked = server.asked.clone();
         let mut client = server.client();
 
-        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
-            .await
-            .expect("one transaction succeeded");
+        fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await
+        .expect("one transaction succeeded");
 
         assert!(!details_done(&mut connection, &server, FAILING_TXID).await);
         assert!(details_done(&mut connection, &server, SERVED_TXID).await);
         assert_eq!(*asked.lock().unwrap(), vec![FAILING_TXID, SERVED_TXID]);
 
         asked.lock().unwrap().clear();
-        let retry = fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
+        let retry = fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await;
 
         assert!(retry.is_err());
         assert_eq!(*asked.lock().unwrap(), vec![FAILING_TXID]);
@@ -1057,9 +1167,15 @@ mod tests {
         .expect("insert spend");
         let mut client = server.client();
 
-        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
-            .await
-            .expect("one transaction succeeded");
+        fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await
+        .expect("one transaction succeeded");
 
         let (value, tpe): (i64, Option<u8>) =
             sqlx::query_as("SELECT value, tpe FROM transactions WHERE id_tx = ?")
@@ -1162,9 +1278,15 @@ mod tests {
         .expect("received note");
         let mut client = server.client();
 
-        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
-            .await
-            .expect("details");
+        fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await
+        .expect("details");
 
         sqlx::query_as("SELECT fee, tpe FROM transactions WHERE id_tx = ?")
             .bind(id_tx)
@@ -1180,9 +1302,15 @@ mod tests {
         let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
         let mut client = server.client();
 
-        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
-            .await
-            .expect("details");
+        fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await
+        .expect("details");
 
         let expiry: Option<u32> =
             sqlx::query_scalar("SELECT expiry_height FROM transactions WHERE txid = ?")
@@ -1208,9 +1336,15 @@ mod tests {
         let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
         let mut client = server.client();
 
-        fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT)
-            .await
-            .expect("details");
+        fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await
+        .expect("details");
 
         let outputs: Vec<(u8, u32, i64, String)> =
             sqlx::query_as("SELECT pool, vout, value, address FROM outputs ORDER BY vout")
@@ -1227,7 +1361,14 @@ mod tests {
         let mut connection = db_with_pending(&server, &[SERVED_TXID]).await;
         let mut client = server.client();
 
-        let result = fetch_tx_details(&Network::Main, &mut connection, &mut client, ACCOUNT).await;
+        let result = fetch_tx_details(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            ACCOUNT,
+            off().as_ref(),
+        )
+        .await;
 
         assert!(result.is_err());
         assert!(!details_done(&mut connection, &server, SERVED_TXID).await);

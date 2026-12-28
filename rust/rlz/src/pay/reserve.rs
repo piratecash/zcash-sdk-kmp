@@ -271,7 +271,7 @@ async fn cannot_be_mined(
 }
 
 /// The longest lifetime our builder gives a transaction; bytes from elsewhere cannot claim more.
-const MAX_RESERVATION_BLOCKS: u32 = NU7_DEFAULT_TX_EXPIRY_DELTA;
+pub(crate) const MAX_RESERVATION_BLOCKS: u32 = NU7_DEFAULT_TX_EXPIRY_DELTA;
 
 /// A balanced server or a switch between planning and broadcast may report a slightly lower tip.
 const TIP_SKEW_MARGIN: u32 = DEFAULT_CONFIRMATIONS;

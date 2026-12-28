@@ -36,6 +36,8 @@ internal object ZcashJni {
         serverType: Byte,
         transport: Byte,
         proxy: String,
+        privateLookupMode: Byte,
+        privateLookupUrl: String,
     ): Long
 
     external fun close(handle: Long)
@@ -59,6 +61,15 @@ internal object ZcashJni {
     external fun setAccount(handle: Long, account: Int)
 
     external fun setServer(handle: Long, url: String, serverType: Byte, transport: Byte, proxy: String)
+
+    external fun setPrivateLookup(handle: Long, mode: Byte, url: String)
+
+    /** The setting a public lookup would be agreed to under; 0 when there is nothing to agree to. */
+    external fun publicLookupConsent(handle: Long): Long
+
+    external fun isPrivateLookupUrl(url: String): Boolean
+
+    external fun fetchDetailsPublicly(handle: Long, account: Int, txid: String)
 
     external fun postQuantumHistoryAvailable(handle: Long): Boolean
 
@@ -108,6 +119,7 @@ internal object ZcashJni {
         endHeight: Int,
         gapLimit: Int,
         concurrency: Int,
+        publicLookup: Long,
     ): Int
 
     /** Probes every index in `[fromIndex, toIndex)` of both scopes. Returns how many stored there have history. */
@@ -118,6 +130,7 @@ internal object ZcashJni {
         fromIndex: Int,
         toIndex: Int,
         concurrency: Int,
+        publicLookup: Long,
     ): Int
 
     /** Conservative lower bound on what is spendable using only the pools in [poolMask], in zatoshi. */
@@ -135,7 +148,8 @@ internal object ZcashJni {
         noskipDetails: Boolean,
         maxStreams: Int,
         bufferMegabytes: Int,
-    )
+        publicLookup: Long,
+    ): Int
 
     external fun cancelSync()
 

@@ -74,6 +74,8 @@ private class LoopbackZebra : AutoCloseable {
 
     val methods: List<String> get() = asked.toList()
 
+    val addressProbes: Int get() = methods.count { it == "getaddresstxids" }
+
     override fun close() {
         server.stop(0)
         executor.shutdownNow()
@@ -92,6 +94,7 @@ private class LoopbackZebra : AutoCloseable {
                 inFlight.decrementAndGet()
                 """{"result":[],"error":null,"id":$id}"""
             }
+            "z_gettreestate" -> """{"result":{"hash":"${"00".repeat(32)}"},"error":null,"id":$id}"""
             // Printed so a failing run names whatever else the path needs before it is answered.
             else -> {
                 println("LoopbackZebra: unanswered JSON-RPC method '$method'")
@@ -1853,6 +1856,130 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
+    fun publicLookupConsent_everyMode_isGivenOnlyWhenPossible() = withWallet { wallet ->
+        assertNull(wallet.publicLookupConsent())
+
+        val agreeable = PrivateLookupMode.entries.filter { mode ->
+            wallet.setPrivateLookup(PrivateLookupConfig(mode))
+            wallet.publicLookupConsent() != null
+        }
+
+        assertEquals(listOf(PrivateLookupMode.WHEN_POSSIBLE), agreeable)
+    }
+
+    @Test
+    fun open_withAPrivateLookup_isUsedFromTheStart() = withTempDir { directory ->
+        val wallet = openWallet(
+            directory.resolve("wallet.db").absolutePathString(),
+            privateLookup = PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE),
+        )
+
+        assertNotNull(wallet.publicLookupConsent())
+        wallet.close()
+    }
+
+    @Test
+    fun privateLookup_outsideMainnet_isRefused() = withTempDir { directory ->
+        val path = directory.resolve("wallet.db").absolutePathString()
+        val private = PrivateLookupConfig(PrivateLookupMode.ALWAYS)
+        assertFailsWith<IllegalArgumentException> {
+            openWallet(path, network = ZcashNetwork.TEST, privateLookup = private)
+        }
+        val wallet = openWallet(path, network = ZcashNetwork.TEST)
+
+        assertFailsWith<IllegalArgumentException> { wallet.setPrivateLookup(private) }
+
+        wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.OFF))
+        wallet.close()
+    }
+
+    @Test
+    fun setPrivateLookup_malformedUrl_throwsAndKeepsThePreviousSetting() = withWallet { wallet ->
+        wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE))
+
+        assertFailsWith<ZcashException> {
+            wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.ALWAYS, "not a url"))
+        }
+
+        assertNotNull(wallet.publicLookupConsent())
+    }
+
+    @Test
+    fun isPrivateLookupUrl_onlyHttpsOrThisMachine() {
+        val urls = listOf(DEFAULT_PRIVATE_LOOKUP_URL, "http://127.0.0.1:8080", "http://pir.example", "pir.example", "")
+
+        assertEquals(listOf(true, true, false, false, false), urls.map(ZcashSdk::isPrivateLookupUrl))
+    }
+
+    @Test
+    fun privateLookup_searchServerUnreachable_addressesGoPublicOnlyWithAConsent() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+                val lookups = listOf<suspend (PublicLookupConsent?) -> Unit>(
+                    { wallet.discoverTransparentAddresses(account, gapLimit = 1, publicLookup = it) },
+                    { wallet.discoverTransparentAddressRange(account, 0, 1, publicLookup = it) },
+                )
+                val unreachable = PrivateLookupFailure(PrivateLookupFailureReason.UNREACHABLE, canGoPublic = true)
+                for (lookup in lookups) {
+                    wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE, UNREACHABLE_URL))
+                    val askedBefore = zebra.addressProbes
+
+                    val failure = assertFailsWith<ZcashException> { lookup(null) }
+
+                    assertEquals(unreachable, failure.privateLookupFailure, failure.message)
+                    assertEquals(askedBefore, zebra.addressProbes)
+                    lookup(wallet.publicLookupConsent())
+                    assertTrue(zebra.addressProbes > askedBefore)
+                }
+            }
+        }
+
+    @Test
+    fun sync_searchServerUnreachable_goesPublicOnlyWithAConsent() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+                wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE, UNREACHABLE_URL))
+
+                val failed = assertIs<SyncState.Failed>(wallet.sync(listOf(account)).toList().last())
+
+                val failure = assertIs<ZcashException>(failed.error)
+                assertEquals(PrivateLookupFailureReason.UNREACHABLE, failure.privateLookupFailure?.reason)
+                assertEquals(0, zebra.addressProbes)
+                wallet.sync(listOf(account), publicLookup = wallet.publicLookupConsent()).toList()
+                assertTrue(zebra.addressProbes > 0)
+            }
+        }
+
+    @Test
+    fun fetchDetailsPublicly_transactionTheWalletDoesNotHave_throwsWithoutARequest() =
+        LoopbackZebra().use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(
+                    name = "vector",
+                    key = TEST_PHRASE,
+                    birthHeight = BIRTH_HEIGHT,
+                )
+
+                val failure = assertFailsWith<ZcashException> {
+                    wallet.fetchDetailsPublicly(account, "ab".repeat(32))
+                }
+
+                assertTrue("no longer has" in failure.message.orEmpty(), failure.message)
+                assertEquals(emptyList(), zebra.methods)
+            }
+        }
+
+    @Test
     fun postQuantumHistoryAvailable_noSyncAskedYet_isTrue() =
         LoopbackZebra().use { zebra ->
             withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
@@ -1999,10 +2126,12 @@ class ZcashWalletIntegrationTest {
         serverType: ServerType = ServerType.LIGHTWALLETD,
         network: ZcashNetwork = ZcashNetwork.MAIN,
         url: String = UNREACHABLE_URL,
+        privateLookup: PrivateLookupConfig = PrivateLookupConfig(),
     ) = ZcashWallet.open(
         dbPath = dbPath,
         network = network,
         server = ServerConfig(url = url, type = serverType),
         dbKey = dbKey,
+        privateLookup = privateLookup,
     )
 }

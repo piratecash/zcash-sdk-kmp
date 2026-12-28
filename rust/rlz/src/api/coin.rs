@@ -27,6 +27,7 @@ use crate::db::{
     scrub_spending_keys,
 };
 use crate::lwd::compact_tx_streamer_client::CompactTxStreamerClient;
+use crate::net::pir::{PirMode, PrivateLookup};
 use crate::net::zebra::ZebraClient;
 use crate::net::{bounded, CONNECT_TIMEOUT, TRANSPORT_2_UNSUPPORTED};
 use crate::Client;
@@ -195,6 +196,7 @@ pub struct Coin {
     /// Optional external proxy URL: socks5://, socks5h://, http://, https://.
     /// Empty string means a direct connection.
     pub proxy: String,
+    pub private_lookup: PrivateLookup,
 }
 
 pub(crate) fn network_from_coin(coin: u8) -> Network {
@@ -272,6 +274,8 @@ impl Coin {
             .await?
             .unwrap_or(default_coin.to_string());
         let coin = coin.parse::<u8>()?;
+        self.private_lookup
+            .check_network(&network_from_coin(coin))?;
         let account = crate::db::get_prop(&mut connection, "account")
             .await?
             .unwrap_or("0".to_string());
@@ -355,6 +359,17 @@ impl Coin {
     #[cfg_attr(feature = "flutter", frb(sync))]
     pub fn set_proxy(self, proxy: String) -> Result<Self> {
         Ok(Coin { proxy, ..self })
+    }
+
+    /// Ends every public lookup still running on another copy of this wallet.
+    pub fn set_private_lookup(self, mode: PirMode, server: String) -> Result<Self> {
+        let private_lookup = self
+            .private_lookup
+            .changed(&self.network(), mode, &server)?;
+        Ok(Coin {
+            private_lookup,
+            ..self
+        })
     }
 
     /// Rejects, without touching the network, every server configuration `connect` would reject.
@@ -795,6 +810,7 @@ impl Coin {
             url: String::new(),
             transport: 0,
             proxy: String::new(),
+            private_lookup: PrivateLookup::default(),
         }
     }
 }
@@ -978,7 +994,7 @@ mod tests {
             url: url.to_string(),
             server_type: 0,
             transport,
-            proxy: String::new(),
+            ..Coin::new(None)
         }
     }
 
@@ -1202,6 +1218,24 @@ mod tests {
             Some(sqlx::Error::Database(e)) => e.code().map(|code| code.into_owned()),
             _ => None,
         }
+    }
+
+    #[tokio::test]
+    async fn open_database_private_lookup_on_a_testnet_database_is_refused() {
+        let path = unique_db_path("private_lookup_testnet");
+        Coin::new(Some(1))
+            .open_database(path.clone(), None)
+            .await
+            .expect("create a testnet database");
+        // The caller believes it is Mainnet; the database knows better.
+        let mainnet = Coin::new(Some(0));
+        let private = mainnet
+            .clone()
+            .set_private_lookup(PirMode::Always, "https://pir.example".to_string())
+            .expect("valid on Mainnet");
+
+        assert!(private.open_database(path.clone(), None).await.is_err());
+        assert!(mainnet.open_database(path, None).await.is_ok());
     }
 
     #[tokio::test]

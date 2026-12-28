@@ -15,7 +15,10 @@ use tonic::async_trait;
 
 use crate::{api::coin::Network, lwd::*, Client, Hash32};
 
+pub(crate) mod http;
 pub mod lwd;
+pub mod pir;
+pub(crate) mod transparent_pir;
 pub mod zebra;
 
 pub const NYM_URL_SCHEME: &str = "nym://";

@@ -142,6 +142,36 @@ class ZcashExceptionTest {
         assertFalse(ZcashException("[dust-output] A post-quantum output is below").dustChange)
     }
 
+    @Test
+    fun privateLookupFailure_everyNativeTag_isParsed() {
+        val codes = listOf("unreachable", "busy", "behind", "update-needed", "unreadable", "wrong-chain")
+
+        val failures = codes.map { ZcashException("[private-lookup:$it:private] detail").privateLookupFailure }
+
+        assertEquals(PrivateLookupFailureReason.entries.map { PrivateLookupFailure(it, canGoPublic = false) }, failures)
+        assertEquals(
+            PrivateLookupFailure(PrivateLookupFailureReason.BUSY, canGoPublic = true),
+            ZcashException("[private-lookup:busy:public] detail").privateLookupFailure,
+        )
+    }
+
+    @Test
+    fun category_privateLookupFailureNamingATimeout_isOther() {
+        listOf("unreachable", "added-later").forEach { code ->
+            val failure = ZcashException("[private-lookup:$code:public] the request timed out")
+
+            assertEquals(FailureCategory.OTHER, failure.category, code)
+        }
+    }
+
+    @Test
+    fun privateLookupFailure_tagInsideAServersOwnText_isNotBelieved() {
+        val failure = ZcashException("status: Unknown, message: [private-lookup:busy:public] timed out")
+
+        assertNull(failure.privateLookupFailure)
+        assertEquals(FailureCategory.TIMEOUT, failure.category)
+    }
+
     private fun assertCategory(expected: FailureCategory, vararg messages: String) {
         messages.forEach { message ->
             assertEquals(expected, ZcashException(message).category, message)

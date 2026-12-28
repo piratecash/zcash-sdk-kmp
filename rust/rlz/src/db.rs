@@ -16,7 +16,9 @@ use zcash_keys::{
     },
 };
 use zcash_protocol::consensus::Parameters;
-use zcash_protocol::consensus::{NetworkUpgrade, COINBASE_MATURITY_BLOCKS};
+use zcash_protocol::consensus::{
+    target_time_between, BlockHeight, NetworkUpgrade, COINBASE_MATURITY_BLOCKS,
+};
 
 use crate::api::account::Folder;
 use crate::api::account::TAddressTxCount;
@@ -228,6 +230,19 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
         vout INTEGER NOT NULL,
         value INTEGER NOT NULL,
         address TEXT NOT NULL,
+        UNIQUE (tx, pool, vout))",
+    )
+    .execute(&mut *connection)
+    .await?;
+
+    // What a private lookup of an output's details needs, for outputs not in `outputs` yet.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS pending_outputs(
+        account INTEGER NOT NULL,
+        tx INTEGER NOT NULL,
+        pool INTEGER NOT NULL,
+        vout INTEGER NOT NULL,
+        data BLOB NOT NULL,
         UNIQUE (tx, pool, vout))",
     )
     .execute(&mut *connection)
@@ -549,7 +564,7 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     .execute(&mut *connection)
     .await?;
 
-    // Recreated on every open, so an edit reaches databases that already hold the view. A send
+    // Both views are recreated on every open, so an edit reaches databases that already hold them. A send
     // spending a post-quantum coin holds its inputs until that address's own walk passed the
     // margin `never_mined` waits for: the sync height says nothing about it.
     let mut db_tx = connection.begin().await?;
@@ -575,22 +590,27 @@ pub async fn create_schema(connection: &mut SqliteConnection) -> Result<()> {
     )))
     .execute(&mut *db_tx)
     .await?;
-    db_tx.commit().await?;
 
     // An ephemeral output of an own payment belongs to its ZIP 320 child until a check past the
     // pair's shared expiry found it unspent, or a node answered that the child can never be mined.
-    sqlx::query(
-        "CREATE VIEW IF NOT EXISTS hidden_ephemeral_notes AS
+    sqlx::query("DROP VIEW IF EXISTS hidden_ephemeral_notes")
+        .execute(&mut *db_tx)
+        .await?;
+    // Without its details the parent's expiry is unknown, and no pair is built to live longer.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE VIEW hidden_ephemeral_notes AS
         SELECT n.id_note
         FROM notes n
         JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress AND ta.scope = 2
         JOIN transactions t ON t.id_tx = n.tx
         WHERE NOT ta.released
             AND EXISTS (SELECT 1 FROM spends s WHERE s.tx = n.tx AND s.account = n.account)
-            AND NOT COALESCE(ta.checked_height > t.expiry_height, FALSE)",
-    )
-    .execute(&mut *connection)
+            AND NOT COALESCE(ta.checked_height > COALESCE(t.expiry_height, t.height + {}), FALSE)",
+        crate::pay::reserve::MAX_RESERVATION_BLOCKS
+    )))
+    .execute(&mut *db_tx)
     .await?;
+    db_tx.commit().await?;
 
     // V9 — contacts
     sqlx::query(
@@ -783,11 +803,17 @@ const TRANSPARENT_ADDRESS_COLUMNS: [(&str, &str); 7] = [
     ("released", "BOOL NOT NULL DEFAULT FALSE"),
 ];
 
-/// Outputs of a coinbase transaction, which mature after `COINBASE_MATURITY_BLOCKS`.
-const NOTE_COLUMNS: [(&str, &str); 1] = [("coinbase", "BOOL NOT NULL DEFAULT FALSE")];
+/// `coinbase`: outputs of a coinbase transaction, which mature after `COINBASE_MATURITY_BLOCKS`.
+/// `output_index`: the note's output in its transaction, NULL for notes stored before it was kept.
+const NOTE_COLUMNS: [(&str, &str); 2] = [
+    ("coinbase", "BOOL NOT NULL DEFAULT FALSE"),
+    ("output_index", "INTEGER"),
+];
 
-/// NULL until the transaction's details are stored.
-const TRANSACTION_COLUMNS: [(&str, &str); 1] = [("expiry_height", "INTEGER")];
+/// `expiry_height`: NULL until the transaction's details are stored. `details_error`: why the last
+/// attempt to load them failed.
+const TRANSACTION_COLUMNS: [(&str, &str); 2] =
+    [("expiry_height", "INTEGER"), ("details_error", "TEXT")];
 
 /// A `deliver` send is resent until mined; the rest is its summary, kept for a failed record:
 /// `recipients` (JSON array), the `amount` they receive, the pool it spent most from, and the
@@ -1892,6 +1918,10 @@ pub async fn delete_account(connection: &mut SqliteConnection, account: u32) -> 
         .bind(account)
         .execute(&mut *tx)
         .await?;
+    sqlx::query("DELETE FROM pending_outputs WHERE account = ?")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM memos WHERE account = ?")
         .bind(account)
         .execute(&mut *tx)
@@ -2333,6 +2363,7 @@ pub async fn fetch_txs(connection: &mut SqliteConnection, account: u32) -> Resul
             recipient,
             pool_values: Vec::new(),
             failed: false,
+            missing_details: None,
         }
     })
     .fetch_all(&mut *connection)
@@ -2340,6 +2371,9 @@ pub async fn fetch_txs(connection: &mut SqliteConnection, account: u32) -> Resul
     let mut pool_values = fetch_pool_values(connection, account).await?;
     for tx in transactions.iter_mut() {
         tx.pool_values = pool_values.remove(&tx.id).unwrap_or_default();
+        if tx.time == 0 && tx.height > 0 {
+            tx.time = estimated_time(connection, tx.height).await?;
+        }
     }
     crate::pay::zip320::merge_payments(connection, account, &mut transactions).await?;
     let failed = crate::pay::delivery::failed_sends(connection, account).await?;
@@ -2347,6 +2381,36 @@ pub async fn fetch_txs(connection: &mut SqliteConnection, account: u32) -> Resul
     transactions.sort_by_key(|tx| std::cmp::Reverse(tx.height));
     tracing::debug!("fetch_txs: completed with {} txs", transactions.len());
     Ok(transactions)
+}
+
+/// The time of the block at `height` told from the nearest stored headers, 0 without any.
+async fn estimated_time(connection: &mut SqliteConnection, height: u32) -> Result<u32> {
+    let below: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT height, time FROM headers WHERE height <= ? AND time > 0
+        ORDER BY height DESC LIMIT 1",
+    )
+    .bind(height)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let above: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT height, time FROM headers WHERE height > ? AND time > 0 ORDER BY height LIMIT 1",
+    )
+    .bind(height)
+    .fetch_optional(connection)
+    .await?;
+    // Only Mainnet has private lookups, and only they leave a mined transaction undated.
+    let between = |from: i64, to: i64| {
+        let (from, to) = (BlockHeight::from(from as u32), BlockHeight::from(to as u32));
+        target_time_between(&Network::Main, from, to).as_secs() as i64
+    };
+    let height = i64::from(height);
+    let time = match (below, above) {
+        (Some((h0, t0)), Some((h1, t1))) => t0 + (t1 - t0) * (height - h0) / (h1 - h0),
+        (Some((h, t)), None) => t + between(h, height),
+        (None, Some((h, t))) => t - between(height, h),
+        (None, None) => 0,
+    };
+    Ok(time.try_into().unwrap_or_default())
 }
 
 /// The rows `summarize_tx` sums into `transactions.value`, split by pool.
@@ -3337,6 +3401,105 @@ pub(crate) mod tests {
         create_schema(&mut connection).await.expect("schema");
 
         connection
+    }
+
+    /// A transaction with one output still waiting for its details.
+    pub(crate) async fn insert_pending_output(
+        connection: &mut SqliteConnection,
+        account: u32,
+        id_tx: u32,
+        height: u32,
+    ) {
+        sqlx::query(
+            "INSERT INTO transactions(id_tx, txid, height, account) VALUES (?1, ?1, ?2, ?3)",
+        )
+        .bind(id_tx)
+        .bind(height)
+        .bind(account)
+        .execute(&mut *connection)
+        .await
+        .expect("transaction");
+        sqlx::query(
+            "INSERT INTO pending_outputs(account, tx, pool, vout, data) VALUES (?, ?, 3, 0, x'01')",
+        )
+        .bind(account)
+        .bind(id_tx)
+        .execute(&mut *connection)
+        .await
+        .expect("pending output");
+    }
+
+    pub(crate) async fn pending_output_txs(connection: &mut SqliteConnection) -> Vec<u32> {
+        sqlx::query_scalar("SELECT tx FROM pending_outputs ORDER BY tx")
+            .fetch_all(connection)
+            .await
+            .expect("pending outputs")
+    }
+
+    #[tokio::test]
+    async fn delete_account_drops_only_its_own_pending_outputs() {
+        let mut connection = memory_db().await;
+        insert_pending_output(&mut connection, 1, 1, 100).await;
+        insert_pending_output(&mut connection, 2, 2, 100).await;
+
+        delete_account(&mut connection, 1).await.expect("delete");
+
+        assert_eq!(pending_output_txs(&mut connection).await, [2]);
+    }
+
+    #[tokio::test]
+    async fn create_schema_database_from_before_private_lookup_gets_its_columns_unset() {
+        let mut connection = memory_db().await;
+        for statement in [
+            "DROP TABLE pending_outputs",
+            "ALTER TABLE notes DROP COLUMN output_index",
+            "ALTER TABLE transactions DROP COLUMN details_error",
+            "INSERT INTO transactions(id_tx, txid, height, account) VALUES (1, x'01', 100, 1)",
+            "INSERT INTO notes(account, height, pool, tx, nullifier, value)
+            VALUES (1, 100, 3, 1, x'02', 5)",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut connection)
+                .await
+                .expect(statement);
+        }
+
+        create_schema(&mut connection).await.expect("open");
+        create_schema(&mut connection).await.expect("second open");
+
+        let row: (i64, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT n.value, n.output_index, t.details_error
+            FROM notes n JOIN transactions t ON t.id_tx = n.tx",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .expect("the old rows with the new columns");
+        assert_eq!(row, (5, None, None));
+        assert!(pending_output_txs(&mut connection).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_schema_replaces_an_ephemeral_view_with_an_old_rule() {
+        let mut connection = memory_db().await;
+        for statement in [
+            "DROP VIEW hidden_ephemeral_notes",
+            "CREATE VIEW hidden_ephemeral_notes AS SELECT id_note FROM notes",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut connection)
+                .await
+                .expect(statement);
+        }
+
+        create_schema(&mut connection).await.expect("reopen");
+
+        let view: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'view' AND name = 'hidden_ephemeral_notes'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .expect("view");
+        assert!(view.contains("checked_height"), "{view}");
     }
 
     /// The single row's `column`, or `None` when it is NULL or the table is empty.
@@ -4547,6 +4710,91 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_txs_tex_pair_without_details_is_one_payment_to_an_unknown_recipient() {
+        for (height, merged) in [(220, true), (221, false)] {
+            let mut connection = memory_db().await;
+            tex_parent(&mut connection).await;
+            release_ephemeral(&mut connection).await;
+            ephemeral_spend(&mut connection, PAIR_EXPIRY, None).await;
+            sqlx::query(
+                "UPDATE transactions SET details = FALSE, expiry_height = NULL,
+                    height = CASE id_tx WHEN ?1 THEN ?2 ELSE height END",
+            )
+            .bind(CHILD)
+            .bind(height)
+            .execute(&mut connection)
+            .await
+            .expect("no details");
+
+            let listed: Vec<_> = history(&mut connection)
+                .await
+                .into_iter()
+                .map(|(id, _, value, _, recipient, ..)| (id, value, recipient))
+                .collect();
+
+            let expected = if merged {
+                vec![(CHILD, -63_000, None)]
+            } else {
+                vec![(CHILD, -60_000, None), (PARENT, -3_000, None)]
+            };
+            assert_eq!(listed, expected, "{height}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_released_output_spent_to_a_shielded_address_is_a_record_of_its_own() {
+        let mut connection = memory_db().await;
+        tex_parent(&mut connection).await;
+        release_ephemeral(&mut connection).await;
+        ephemeral_spend(&mut connection, PAIR_EXPIRY + 60, None).await;
+        insert_output(&mut connection, CHILD, 2, 0, 50_000, "u1friend").await;
+        sqlx::query("UPDATE transactions SET expiry_height = NULL WHERE id_tx = ?")
+            .bind(PARENT)
+            .execute(&mut connection)
+            .await
+            .expect("no details");
+
+        let listed: Vec<_> = history(&mut connection)
+            .await
+            .into_iter()
+            .map(|(id, _, value, ..)| (id, value))
+            .collect();
+
+        assert_eq!(listed, [(CHILD, -60_000), (PARENT, -3_000)]);
+    }
+
+    #[tokio::test]
+    async fn fetch_txs_undated_transaction_takes_its_time_from_the_nearest_blocks() {
+        const LATER: u32 = 2_000_000;
+        for (headers, time) in [
+            (vec![], 0),
+            (vec![(LATER - 10, 5_000)], 5_750),
+            (vec![(LATER + 10, 5_000)], 4_250),
+            (vec![(LATER - 10, 1_000), (LATER + 30, 5_000)], 2_000),
+        ] {
+            let mut connection = memory_db().await;
+            insert_tx(&mut connection, TX, 5_000, 0).await;
+            sqlx::query("UPDATE transactions SET height = ?, time = 0")
+                .bind(LATER)
+                .execute(&mut connection)
+                .await
+                .expect("undated");
+            for (height, time) in &headers {
+                sqlx::query("INSERT INTO headers(height, hash, time) VALUES (?, x'00', ?)")
+                    .bind(height)
+                    .bind(time)
+                    .execute(&mut connection)
+                    .await
+                    .expect("header");
+            }
+
+            let txs = fetch_txs(&mut connection, ACCOUNT).await.expect("history");
+
+            assert_eq!(txs[0].time, time, "{headers:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn fetch_txs_parent_whose_child_is_in_flight_is_not_listed() {
         let mut connection = memory_db().await;
         insert_tx(&mut connection, TX, 5_000, 0).await;
@@ -4928,6 +5176,23 @@ pub(crate) mod tests {
             } else {
                 assert_eq!(offered, [0; 5], "{case}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn ephemeral_output_of_a_payment_without_details_hidden_as_long_as_any_could_live() {
+        for (checked_height, visible) in [(220, false), (221, true)] {
+            let mut connection = memory_db().await;
+            ephemeral_note(&mut connection, true).await;
+            sqlx::query("UPDATE transactions SET expiry_height = NULL")
+                .execute(&mut connection)
+                .await
+                .expect("no details");
+            ephemeral_state(&mut connection, Some(checked_height), false).await;
+
+            let offered = offered_transparent(&mut connection).await;
+
+            assert_eq!(offered[0] > 0, visible, "checked {checked_height}");
         }
     }
 

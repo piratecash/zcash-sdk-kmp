@@ -17,12 +17,11 @@ use futures::{Stream, StreamExt};
 use httparse::Status;
 use prost::Message as _;
 use reqwest::Url;
-use rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
+use rustls::{pki_types::ServerName, ClientConfig};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
-use webpki_roots::TLS_SERVER_ROOTS;
 use zcash_primitives::{block::BlockHeader, transaction::Transaction};
 
 use byteorder::{ReadBytesExt, LE};
@@ -35,7 +34,10 @@ const COMPACT_NOTE_SIZE: usize = 52;
 use crate::{
     api::coin::Network,
     lwd::*,
-    net::{forward_stream, BroadcastOutcome, LwdServer, TRANSPORT_2_UNSUPPORTED},
+    net::{
+        forward_stream, http::webpki_tls_config, BroadcastOutcome, LwdServer,
+        TRANSPORT_2_UNSUPPORTED,
+    },
     Client, IntoAnyhow,
 };
 
@@ -79,13 +81,6 @@ impl ZebraClient {
             "https" => true,
             _ => anyhow::bail!("Unsupported URL scheme"),
         };
-        // host: &str, port: u16, uri: &str
-        let root_cert_store = RootCertStore::from_iter(TLS_SERVER_ROOTS.iter().cloned());
-
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(root_cert_store)
-            .with_no_client_auth(); // We don't need client certificates for standard web browsing
-
         Ok(Self {
             url: url.to_string(),
             client,
@@ -94,7 +89,7 @@ impl ZebraClient {
             host: host.to_string(),
             port,
             path: path.to_string(),
-            tls_config: Arc::new(tls_config),
+            tls_config: Arc::new(webpki_tls_config()),
         })
     }
 }

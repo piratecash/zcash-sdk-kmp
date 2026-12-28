@@ -9,6 +9,8 @@ public class ZcashException(
     /** A best-effort guess from the native message. Order matters: "connect timed out" is a timeout. */
     public val category: FailureCategory
         get() {
+            // The search server is not the wallet's server: its failure says nothing about that one.
+            if (PRIVATE_LOOKUP_MARKER.containsMatchIn(message.orEmpty())) return FailureCategory.OTHER
             // SQLite's appended log is diagnostics, not the failure: its wording must not reclassify it.
             val detail = message.orEmpty().substringBefore(SQLITE_LOG_MARKER).lowercase()
             fun mentions(vararg markers: String) = markers.any { it in detail }
@@ -31,6 +33,13 @@ public class ZcashException(
     /** Set when the native side refused a payment to a TEX address. */
     public val texRefusal: TexRefusal?
         get() = refusalCode(TEX_MARKER)?.let { code -> TexRefusal.entries.firstOrNull { it.code == code } }
+
+    /** Set when a private lookup failed. */
+    public val privateLookupFailure: PrivateLookupFailure?
+        get() = PRIVATE_LOOKUP_MARKER.find(message.orEmpty())?.destructured?.let { (code, way) ->
+            PrivateLookupFailureReason.entries.firstOrNull { it.code == code }
+                ?.let { reason -> PrivateLookupFailure(reason, canGoPublic = way == "public") }
+        }
 
     /** Set when ZIP 219 rejected a Sapling deposit at or after NU8 activation. */
     public val saplingPoolClosed: Boolean
@@ -64,6 +73,9 @@ public class ZcashException(
 }
 
 private val EXTERNAL_SIGNING_MARKER = Regex("""\[external-signing:([a-z-]+)]""")
+
+/** Only at the start: elsewhere in the text it could be the word of a server that wants to be asked in public. */
+private val PRIVATE_LOOKUP_MARKER = Regex("""^\[private-lookup:([a-z-]+):(public|private)]""")
 private val TEX_MARKER = Regex("""\[tex:([a-z-]+)]""")
 
 /** Starts the tail the native side appends to a database error. */

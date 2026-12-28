@@ -15,7 +15,7 @@ use rand_core::UnwrapErr;
 use secp256k1::PublicKey;
 use sqlx::{Connection as _, SqliteConnection};
 use zcash_address::{ToAddress as _, ZcashAddress};
-use zcash_keys::address::Address;
+use zcash_keys::{address::Address, encoding::AddressCodec as _};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding},
     Transaction,
@@ -41,7 +41,8 @@ use crate::{
         ephemeral_gap_end, ephemeral_high_water, get_sync_height, store_sent_addresses,
         EPHEMERAL_SCOPE,
     },
-    memo::{fetch_transaction, fetch_tx_details},
+    memo::{fetch_transaction, fetch_tx_details, store_output, store_summary},
+    net::{pir::PublicTxQuery, transparent_pir::PrivateHistory},
     pay::{
         delivery::{error_kind, SendSummary},
         error::Error,
@@ -53,12 +54,16 @@ use crate::{
         pool::NUM_POOLS,
         reserve::{
             keep_for_delivery, parse_transaction, read_transaction, record_send_returns,
-            release_reservation, reserve_for_delivery,
+            release_reservation, reserve_for_delivery, MAX_RESERVATION_BLOCKS,
         },
         signing_key::SigningKey,
         Recipient, TxPlan,
     },
-    sync::{fill_missing_block_times, write_ephemeral_rows, BackfillError, WindowRows},
+    pq::stored_receiver,
+    sync::{
+        date_from_headers, fill_missing_block_times, write_ephemeral_rows, AddressSource,
+        BackfillError, Lookups, WindowRows,
+    },
     Client,
 };
 
@@ -355,8 +360,8 @@ async fn claim_ephemeral_address(
     account: u32,
     follow_up: &FollowUp,
 ) -> Result<()> {
-    ensure_ephemeral_ready(connection, account).await?;
     refresh_ephemeral_addresses(network, connection, account).await?;
+    ensure_ephemeral_ready(connection, account).await?;
     let row: Option<(String, bool)> = sqlx::query_as(
         "SELECT address, seen_used OR exposed_height IS NOT NULL FROM transparent_address_accounts
         WHERE account = ? AND scope = 2 AND dindex = ?",
@@ -433,7 +438,9 @@ pub(crate) async fn track_payments(
     client: &mut Client,
     account: u32,
     tip: u32,
+    lookups: &Lookups,
 ) -> Result<()> {
+    let query = lookups.transactions.as_ref();
     write_mined_parent_notes(connection, account).await?;
     let scanned = get_sync_height(&mut *connection, account)
         .await?
@@ -442,7 +449,13 @@ pub(crate) async fn track_payments(
     for payment in unmined_children(connection, account).await? {
         let status = match payment.stored_height {
             Some(height) => ChildStatus::Mined(height),
-            None => child_status(network, client, &payment).await,
+            None => match (query, &lookups.addresses) {
+                (Some(query), _) => child_status(network, client, query, &payment).await,
+                (None, AddressSource::Private(history)) => {
+                    private_child_status(network, history, &payment)?
+                }
+                (None, AddressSource::Public(_)) => ChildStatus::Unknown,
+            },
         };
         match status {
             ChildStatus::Mined(height) if height <= scanned => {
@@ -455,10 +468,13 @@ pub(crate) async fn track_payments(
             _ => {}
         }
     }
-    date_children(network, connection, client, account).await?;
+    match query {
+        Some(query) => date_children(network, connection, client, account, query).await?,
+        None => describe_children(network, connection, account).await?,
+    }
     if stored {
         // Pending details are fetched again by the next sync pass.
-        if let Err(error) = fetch_tx_details(network, connection, client, account).await {
+        if let Err(error) = fetch_tx_details(network, connection, client, account, query).await {
             tracing::debug!(
                 account,
                 kind = %error_kind(&error),
@@ -545,8 +561,13 @@ enum ChildStatus {
 }
 
 /// A mining height outside the parent's height and the shared expiry is impossible: no decision.
-async fn child_status(network: &Network, client: &mut Client, child: &UnminedChild) -> ChildStatus {
-    match fetch_transaction(network, client, &child.child_txid).await {
+async fn child_status(
+    network: &Network,
+    client: &mut Client,
+    query: &PublicTxQuery,
+    child: &UnminedChild,
+) -> ChildStatus {
+    match fetch_transaction(network, client, query, &child.child_txid).await {
         // lightwalletd: 0 in the mempool, u64::MAX (truncated) on a fork off the main chain.
         Ok((0 | u32::MAX, _)) => ChildStatus::NotInMainChain,
         Ok((height, _)) if (child.parent_height..=child.expiry).contains(&height) => {
@@ -563,6 +584,69 @@ async fn child_status(network: &Network, client: &mut Client, child: &UnminedChi
         // Zebra answers an unknown txid with an error, as it does a failure.
         Err(_) => ChildStatus::Unknown,
     }
+}
+
+/// The same from the history of the ephemeral address. Nothing is decided before it is known
+/// past the expiry.
+fn private_child_status(
+    network: &Network,
+    history: &PrivateHistory,
+    child: &UnminedChild,
+) -> Result<ChildStatus> {
+    let address = stored_receiver(network, &child.address_row.1)?;
+    let Some(through) = history.through(&address)? else {
+        return Ok(ChildStatus::Unknown);
+    };
+    let ephemeral = outpoint(&child.parent_txid, child.vout);
+    let spends = history.rows(&address, child.parent_height, through)?.vins;
+    let mined = spends
+        .iter()
+        .find(|(txid, _, spent)| *txid == child.child_txid && *spent == ephemeral);
+    Ok(match mined {
+        Some((_, height, _)) => ChildStatus::Mined(*height),
+        None if through >= child.expiry + DEFAULT_CONFIRMATIONS => ChildStatus::NotInMainChain,
+        None => ChildStatus::Unknown,
+    })
+}
+
+/// What a request for a mined child would tell, from the payment itself.
+pub(crate) async fn describe_children(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    type Row = (u32, u32, String, i64, i64, u32);
+    let children: Vec<Row> = sqlx::query_as(
+        "SELECT t.id_tx, t.height, z.recipient, z.amount, z.fee, z.expiry
+        FROM zip320_payments z
+        JOIN transactions t ON t.account = z.account AND t.txid = z.child_txid
+        WHERE z.account = ? AND NOT t.details",
+    )
+    .bind(account)
+    .fetch_all(&mut *connection)
+    .await?;
+    for (id_tx, height, tex, amount, fee, expiry) in children {
+        sqlx::query("UPDATE transactions SET fee = ?, expiry_height = ? WHERE id_tx = ?")
+            .bind(fee)
+            .bind(expiry)
+            .bind(id_tx)
+            .execute(&mut *connection)
+            .await?;
+        let paid = get_transparent_address(network, &tex)?.encode(network);
+        store_output(
+            connection,
+            account,
+            height,
+            id_tx,
+            0,
+            0,
+            amount as u64,
+            &paid,
+        )
+        .await?;
+        store_summary(connection, id_tx, true).await?;
+    }
+    Ok(())
 }
 
 /// The child as an own transaction spending the parent's ephemeral note, as the address's check
@@ -583,16 +667,7 @@ async fn store_mined_child(
         ..WindowRows::default()
     };
     write_ephemeral_rows(connection, account, &payment.address_row, &rows).await?;
-    sqlx::query(
-        "UPDATE transactions SET time = (SELECT time FROM headers WHERE height = ?2)
-        WHERE account = ?1 AND height = ?2 AND time = 0
-            AND EXISTS (SELECT 1 FROM headers WHERE height = ?2)",
-    )
-    .bind(account)
-    .bind(height)
-    .execute(connection)
-    .await?;
-    Ok(())
+    date_from_headers(connection, account).await
 }
 
 /// The pass dates its blocks before tracking stores a child, so an undated child is dated here,
@@ -602,6 +677,7 @@ async fn date_children(
     connection: &mut SqliteConnection,
     client: &mut Client,
     account: u32,
+    query: &PublicTxQuery,
 ) -> Result<()> {
     let heights: HashSet<u32> = sqlx::query_scalar(
         "SELECT DISTINCT t.height FROM transactions t
@@ -613,7 +689,7 @@ async fn date_children(
     .await?
     .into_iter()
     .collect();
-    match fill_missing_block_times(connection, client, network, heights).await {
+    match fill_missing_block_times(connection, client, network, query, heights).await {
         Err(BackfillError::Db(error)) => return Err(error),
         Err(_) => tracing::debug!(account, "TEX child block not fetched yet"),
         Ok(()) => {}
@@ -623,7 +699,19 @@ async fn date_children(
 
 /// Writes the ephemeral note of every mined parent from its payment, so the proof that its child
 /// failed and the release of its funds need no address check to find it first.
-async fn write_mined_parent_notes(connection: &mut SqliteConnection, account: u32) -> Result<()> {
+pub(crate) async fn write_mined_parent_notes(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    // The pair is told by the expiry it shares, which no details may ever supply.
+    sqlx::query(
+        "UPDATE transactions SET expiry_height = z.expiry FROM zip320_payments z
+        WHERE z.account = transactions.account AND z.parent_txid = transactions.txid
+            AND transactions.account = ? AND expiry_height IS NULL",
+    )
+    .bind(account)
+    .execute(&mut *connection)
+    .await?;
     let rows: Vec<(u32, String, Vec<u8>, u32, u32, i64)> = sqlx::query_as(
         "SELECT ta.id_taddress, ta.address, p.parent_txid, t.height, p.vout, p.amount + p.fee
         FROM zip320_payments p
@@ -685,13 +773,25 @@ pub async fn next_ephemeral_index(connection: &mut SqliteConnection, account: u3
     Ok(index)
 }
 
+/// Blocks a check of an ephemeral address may be behind the wallet, so that a quote does not
+/// fail while a pass is running.
+const CHECK_LAG: u32 = 10;
+
 /// The parents that expose ephemeral indices spend shielded notes and become known through their
-/// details, so an index is only chosen once no own transaction still waits for them.
+/// details. So an index is only chosen once no own transaction still waits for them, or once
+/// every address that could be chosen has been looked up itself, as private passes do.
 pub async fn ensure_ephemeral_ready(connection: &mut SqliteConnection, account: u32) -> Result<()> {
+    let (last_used, _) = ephemeral_high_water(connection, account).await?;
     let waiting: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM transactions WHERE account = ? AND NOT details)",
+        "SELECT EXISTS (SELECT 1 FROM transactions WHERE account = ?1 AND NOT details)
+            AND (SELECT COUNT(*) FROM transparent_address_accounts
+                WHERE account = ?1 AND scope = 2 AND dindex <= ?2
+                    AND (seen_used OR exposed_height IS NOT NULL OR checked_height + ?3 >=
+                        (SELECT MIN(height) FROM sync_heights WHERE account = ?1))) <= ?2",
     )
     .bind(account)
+    .bind(ephemeral_gap_end(last_used))
+    .bind(CHECK_LAG)
     .fetch_one(connection)
     .await?;
     if waiting {
@@ -743,8 +843,8 @@ pub(crate) async fn plan_two_steps(
     if !has_transparent_key(connection, account).await? {
         return Err(TexRefusal::RequiresTransparentKey.into());
     }
-    ensure_ephemeral_ready(connection, account).await?;
     refresh_ephemeral_addresses(network, connection, account).await?;
+    ensure_ephemeral_ready(connection, account).await?;
     let ephemeral_index = next_ephemeral_index(connection, account).await?;
     let mut child_fee = FeeManager::at(network, target_height);
     child_fee.add_input(0);
@@ -951,15 +1051,16 @@ pub(crate) async fn merge_payments(
     txs: &mut Vec<Tx>,
 ) -> Result<()> {
     for (child, parent, output) in paid_children(connection, account).await? {
-        let Some(tex) = tex_of(&output) else {
+        let tex = output.as_deref().map(tex_of);
+        if tex == Some(None) {
             continue;
-        };
+        }
         let Some(parent) = txs.iter().position(|tx| tx.id == parent) else {
             continue;
         };
         let parent = txs.remove(parent);
         if let Some(child) = txs.iter_mut().find(|tx| tx.id == child) {
-            carry_parent(child, parent, tex);
+            carry_parent(child, parent, tex.flatten());
         }
     }
     let in_flight: Vec<u32> = sqlx::query_scalar(
@@ -976,27 +1077,31 @@ pub(crate) async fn merge_payments(
 /// `(child, parent, child's output address)`: P spends only a scope-2 note of own transaction H
 /// and pays one transparent output, nothing shielded, with H's expiry (both steps share it; a later
 /// spend of released funds does not). Inputs the wallet does not own are not stored, so not counted.
-/// The output may be the account's own: a TEX address can encode one of its addresses.
+/// The output may be the account's own: a TEX address can encode one of its addresses. Without
+/// details neither the output nor the expiry is known, and P need only be mined in time.
 async fn paid_children(
     connection: &mut SqliteConnection,
     account: u32,
-) -> Result<Vec<(u32, u32, String)>> {
-    let pairs = sqlx::query_as(
+) -> Result<Vec<(u32, u32, Option<String>)>> {
+    let pairs = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT p.id_tx, h.id_tx, o.address
         FROM transactions p
         JOIN spends s ON s.account = p.account AND s.tx = p.id_tx
         JOIN notes n ON n.id_note = s.id_note
         JOIN transparent_address_accounts ta ON ta.id_taddress = n.taddress AND ta.scope = 2
         JOIN transactions h ON h.account = p.account AND h.id_tx = n.tx AND h.id_tx <> p.id_tx
-            AND h.expiry_height = p.expiry_height
-        JOIN outputs o ON o.account = p.account AND o.tx = p.id_tx AND o.pool = 0
+            AND COALESCE(h.expiry_height = p.expiry_height,
+                p.height <= h.height + {MAX_RESERVATION_BLOCKS})
+        LEFT JOIN outputs o ON o.account = p.account AND o.tx = p.id_tx AND o.pool = 0
         WHERE p.account = ?1
             AND (SELECT COUNT(*) FROM spends WHERE account = ?1 AND tx = p.id_tx) = 1
-            AND (SELECT COUNT(*) FROM outputs WHERE account = ?1 AND tx = p.id_tx) = 1
+            AND (SELECT COUNT(*) FROM outputs WHERE account = ?1 AND tx = p.id_tx)
+                = (o.tx IS NOT NULL)
+            AND (o.tx IS NOT NULL OR NOT p.details)
             AND NOT EXISTS (SELECT 1 FROM notes WHERE account = ?1 AND tx = p.id_tx AND pool <> 0)
             AND NOT EXISTS (SELECT 1 FROM zip320_payments z
-                WHERE z.account = ?1 AND z.parent_txid = h.txid AND z.child_txid <> p.txid)",
-    )
+                WHERE z.account = ?1 AND z.parent_txid = h.txid AND z.child_txid <> p.txid)"
+    )))
     .bind(account)
     .fetch_all(connection)
     .await?;
@@ -1017,7 +1122,7 @@ fn tex_of(output: &str) -> Option<String> {
     }
 }
 
-fn carry_parent(child: &mut Tx, parent: Tx, tex: String) {
+fn carry_parent(child: &mut Tx, parent: Tx, tex: Option<String>) {
     let mut pools: BTreeMap<u8, i64> = child.pool_values.drain(..).collect();
     for (pool, value) in parent.pool_values {
         *pools.entry(pool).or_default() += value;
@@ -1025,13 +1130,14 @@ fn carry_parent(child: &mut Tx, parent: Tx, tex: String) {
     child.pool_values = pools.into_iter().filter(|(_, value)| *value != 0).collect();
     child.value += parent.value;
     child.fee += parent.fee;
-    child.recipient = Some(tex);
+    child.recipient = tex;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::tests::{insert_scoped_taddress, memory_db, ACCOUNT};
+    use crate::pay::reserve::tests::set_sync_height;
 
     /// Ephemeral rows `0..=highest`, `used` and `exposed` marking the indices that are so.
     async fn ephemeral_rows(
@@ -1181,6 +1287,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensure_ephemeral_ready_without_details_needs_every_free_address_checked_lately() {
+        let taken = 3;
+        for (checked, missing, ready) in [
+            (200, None, true),
+            (190, None, true),
+            (189, None, false),
+            (200, Some(12), false),
+            (200, Some(taken), true),
+        ] {
+            let mut connection = memory_db().await;
+            transaction(&mut connection, 1, false).await;
+            set_sync_height(&mut connection, ACCOUNT, 200).await;
+            ephemeral_rows(&mut connection, 13, &[taken], &[taken]).await;
+            sqlx::query(
+                "UPDATE transparent_address_accounts SET checked_height = ? WHERE dindex IS NOT ?",
+            )
+            .bind(checked)
+            .bind(missing)
+            .execute(&mut connection)
+            .await
+            .expect("checked");
+
+            let result = ensure_ephemeral_ready(&mut connection, ACCOUNT).await;
+
+            assert_eq!(result.is_ok(), ready, "{checked}, {missing:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn ensure_ephemeral_ready_every_transaction_detailed_is_ready() {
         let mut connection = memory_db().await;
         transaction(&mut connection, 1, true).await;
@@ -1216,8 +1351,8 @@ pub(crate) mod payment_tests {
             BRANCH_OVER_TIP,
         },
     };
+    use crate::sync::tests::public;
     use crate::sync::trim_sync_data;
-    use zcash_keys::encoding::AddressCodec as _;
     use zcash_protocol::consensus::NetworkType;
     use zcash_protocol::value::{ZatBalance, Zatoshis};
     use zcash_transparent::{
@@ -2020,6 +2155,7 @@ pub(crate) mod payment_tests {
             &[ACCOUNT],
             synced,
             false,
+            &mut public(),
             NOW,
             &mut rx_cancel,
         )

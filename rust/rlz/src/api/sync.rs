@@ -1,8 +1,10 @@
 use anyhow::Result;
 use sqlx::pool::PoolConnection;
 use sqlx::Sqlite;
-use std::sync::LazyLock;
+use std::mem;
+use std::sync::{self, LazyLock, PoisonError};
 use tokio::sync::{broadcast, Mutex, MutexGuard};
+use tokio_util::sync::CancellationToken;
 
 use crate::api::coin::Coin;
 
@@ -84,11 +86,24 @@ pub async fn max_spendable_from_pools(confirmations: u32, pool_mask: u8, c: &Coi
 
 #[cfg_attr(feature = "flutter", frb)]
 pub async fn cancel_sync() -> Result<()> {
+    mem::take(&mut *lookups()).cancel();
     let tx = CANCEL_SYNC.lock().await;
     if let Some(tx) = tx.as_ref() {
         tx.send(())?;
     }
     Ok(())
+}
+
+/// Private lookups run with a sync and without one, so they are cancelled apart from it.
+static LOOKUPS: LazyLock<sync::Mutex<CancellationToken>> = LazyLock::new(Default::default);
+
+fn lookups() -> sync::MutexGuard<'static, CancellationToken> {
+    LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Ends with the next [`cancel_sync`].
+pub(crate) fn lookup_cancellation() -> CancellationToken {
+    lookups().clone()
 }
 
 /// Takes the SDK-wide sync guard before its pooled connection, always in that order, so a
@@ -117,7 +132,15 @@ pub async fn get_db_height(c: &Coin) -> Result<SyncHeight> {
 pub async fn fetch_tx_details(account: u32, c: &Coin) -> Result<()> {
     let mut connection = c.get_connection().await?;
     let mut client = c.client().await?;
-    crate::memo::fetch_tx_details(&c.network(), &mut *connection, &mut client, account).await?;
+    let query = c.private_lookup.tx_query();
+    crate::memo::fetch_tx_details(
+        &c.network(),
+        &mut *connection,
+        &mut client,
+        account,
+        query.as_ref(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -219,6 +242,17 @@ mod tests {
     use super::*;
     use crate::account::tests::{restore, TEST_PHRASE};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancel_sync_ends_lookups_running_without_a_sync_and_no_later_ones() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let running = lookup_cancellation();
+
+        cancel_sync().await.expect("cancel");
+
+        assert!(running.is_cancelled());
+        assert!(!lookup_cancellation().is_cancelled());
+    }
 
     #[tokio::test]
     async fn locked_connection_takes_the_guard_before_the_connection() {

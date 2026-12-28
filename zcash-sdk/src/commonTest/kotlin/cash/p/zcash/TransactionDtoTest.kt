@@ -99,4 +99,15 @@ class TransactionDtoTest {
     fun parseTransactions_emptyList_returnsEmpty() {
         assertEquals(emptyList(), parseTransactions("[]"))
     }
+
+    @Test
+    fun parseTransactions_missingDetails_mapEveryReasonAndIgnoreUnknownOnes() {
+        fun parsed(field: String) = parseTransactions(
+            """[{"id":1,"txid":"00","height":1,"time":2,"value":10$field}]"""
+        ).single().missingDetails
+
+        val codes = listOf("notFetchedYet", "failed", "publicOnly", "recipientPublicOnly")
+        assertEquals(MissingDetails.entries.toList(), codes.map { parsed(""","missingDetails":"$it"""") })
+        listOf("", ""","missingDetails":null""", ""","missingDetails":"later"""").forEach { assertNull(parsed(it)) }
+    }
 }

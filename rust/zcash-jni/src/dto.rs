@@ -10,6 +10,7 @@ use rlz::api::mempool::{MempoolAmount, MempoolMsg, MempoolNote};
 use rlz::api::migrate::{MigrationEvent, MigrationStatus};
 use rlz::api::network::ServerProbe;
 use rlz::api::pay::MaxSendable;
+use rlz::details::MissingReason;
 use rlz::net::{BroadcastOutcome, BroadcastStatus, NetworkStats};
 use rlz::pay::delivery::SendSummary;
 use rlz::pay::{Recipient, TxPlan, TxPlanIn, TxPlanOut};
@@ -194,6 +195,27 @@ pub struct TxDto {
     pub recipient: Option<String>,
     pub pool_values: Vec<PoolValueDto>,
     pub failed: bool,
+    pub missing_details: Option<MissingDetailsDto>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MissingDetailsDto {
+    NotFetchedYet,
+    Failed,
+    PublicOnly,
+    RecipientPublicOnly,
+}
+
+impl From<MissingReason> for MissingDetailsDto {
+    fn from(reason: MissingReason) -> Self {
+        match reason {
+            MissingReason::NotFetchedYet => Self::NotFetchedYet,
+            MissingReason::Failed => Self::Failed,
+            MissingReason::PublicOnly => Self::PublicOnly,
+            MissingReason::RecipientPublicOnly => Self::RecipientPublicOnly,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -206,14 +228,13 @@ impl From<&Tx> for TxDto {
     fn from(t: &Tx) -> Self {
         TxDto {
             id: t.id,
-            txid: t
-                .txid
-                .iter()
-                .rev()
-                .fold(String::with_capacity(t.txid.len() * 2), |mut acc, b| {
+            txid: t.txid.iter().rev().fold(
+                String::with_capacity(t.txid.len() * 2),
+                |mut acc, b| {
                     acc.push_str(&format!("{:02x}", b));
                     acc
-                }),
+                },
+            ),
             height: t.height,
             time: t.time,
             value: t.value,
@@ -228,6 +249,7 @@ impl From<&Tx> for TxDto {
                 .map(|&(pool, value)| PoolValueDto { pool, value })
                 .collect(),
             failed: t.failed,
+            missing_details: t.missing_details.map(MissingDetailsDto::from),
         }
     }
 }
@@ -482,7 +504,10 @@ mod tests {
             icon: Some(vec![1, 2, 3]),
             use_internal: false,
             birth: 419_200,
-            folder: Folder { id: 0, name: String::new() },
+            folder: Folder {
+                id: 0,
+                name: String::new(),
+            },
             position: 3,
             hidden: false,
             saved: true,
@@ -620,7 +645,10 @@ mod tests {
 
         let json = serde_json::to_string(&dto).unwrap();
         assert!(json.contains(r#""txid":"9f3c""#), "{json}");
-        assert_eq!(dto, serde_json::from_str::<MigrationStepDto>(&json).unwrap());
+        assert_eq!(
+            dto,
+            serde_json::from_str::<MigrationStepDto>(&json).unwrap()
+        );
     }
 
     #[test]
@@ -851,6 +879,7 @@ mod tests {
             recipient: Some("u1recipient".to_string()),
             pool_values: Vec::new(),
             failed: false,
+            missing_details: None,
         };
 
         let dto = TxDto::from(&tx);
@@ -887,6 +916,7 @@ mod tests {
             recipient: None,
             pool_values: vec![(0, -1_534), (2, 2_534)],
             failed: true,
+            missing_details: Some(MissingReason::RecipientPublicOnly),
         };
 
         let json = serde_json::to_string(&TxDto::from(&tx)).unwrap();
@@ -897,6 +927,28 @@ mod tests {
         assert!(json.contains("\"isChange\":true"));
         assert!(json.contains("\"recipient\":null"));
         assert!(json.contains("\"failed\":true"));
+        assert!(json.contains("\"missingDetails\":\"recipientPublicOnly\""));
+    }
+
+    #[test]
+    fn missing_details_dto_every_reason_has_its_own_code() {
+        let codes = [
+            MissingReason::NotFetchedYet,
+            MissingReason::Failed,
+            MissingReason::PublicOnly,
+            MissingReason::RecipientPublicOnly,
+        ]
+        .map(|reason| serde_json::to_value(MissingDetailsDto::from(reason)).unwrap());
+
+        assert_eq!(
+            codes,
+            [
+                "notFetchedYet",
+                "failed",
+                "publicOnly",
+                "recipientPublicOnly"
+            ]
+        );
     }
 
     fn mempool_note(value: i64) -> MempoolNote {

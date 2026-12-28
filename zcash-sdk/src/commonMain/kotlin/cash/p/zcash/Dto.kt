@@ -123,6 +123,7 @@ internal data class TransactionDto(
     val recipient: String? = null,
     val poolValues: List<PoolValueDto> = emptyList(),
     val failed: Boolean = false,
+    val missingDetails: String? = null,
 ) {
     fun toTransaction(): Transaction = Transaction(
         id = id,
@@ -138,6 +139,7 @@ internal data class TransactionDto(
         // A pool this SDK version does not know must not hide the rest of the history.
         poolValues = poolValues.mapNotNull { dto -> dto.pool.toPoolOrNull()?.to(dto.value) }.toMap(),
         failed = failed,
+        missingDetails = MissingDetails.entries.firstOrNull { it.code == missingDetails },
     )
 }
 

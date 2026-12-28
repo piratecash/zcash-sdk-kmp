@@ -218,7 +218,7 @@ pub async fn stored_address(
 /// post-quantum support answers one with `InvalidArgument`.
 static REFUSING_SERVERS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
-fn refusing_servers() -> MutexGuard<'static, HashSet<String>> {
+pub(crate) fn refusing_servers() -> MutexGuard<'static, HashSet<String>> {
     REFUSING_SERVERS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

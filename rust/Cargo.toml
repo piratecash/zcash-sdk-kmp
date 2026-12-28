@@ -24,6 +24,13 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
+# One private lookup against the test server takes seconds unoptimised.
+[profile.dev.package.reinspiring]
+opt-level = 3
+
+[profile.dev.package.valar-spiral-rs]
+opt-level = 3
+
 [patch.crates-io]
 # -- ZSA support branches --
 orchard = { git = "https://github.com/zcash-shielded-assets/orchard.git", rev = "be62b6ecae2a239bdb18be88e76143ff79e9d79e" }
@@ -46,6 +53,10 @@ zcash_spec = { git = "https://github.com/zcash-shielded-assets/zcash_spec", rev 
 halo2_gadgets = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev = "0e3f1ea9dcba44fa4cd213b3f06b2aee3fc6e90e" }
 halo2_proofs = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev = "0e3f1ea9dcba44fa4cd213b3f06b2aee3fc6e90e" }
 halo2_poseidon = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev = "0e3f1ea9dcba44fa4cd213b3f06b2aee3fc6e90e" }
+
+# -- private lookup, built with our rusqlite --
+zakura-pir-client = { git = "https://github.com/piratecash/wallet-libraries", rev = "bcf451d88093f9c7c72a1d65cfab2d551b442596" }
+zakura-pir-protocol = { git = "https://github.com/piratecash/wallet-libraries", rev = "bcf451d88093f9c7c72a1d65cfab2d551b442596" }
 
 [patch."https://github.com/zcash-shielded-assets/librustzcash"]
 zcash_encoding = { git = "https://github.com/piratecash/librustzcash", rev = "3ea69531f4b6361ba078517c8b09cc3a6d6607b7" }

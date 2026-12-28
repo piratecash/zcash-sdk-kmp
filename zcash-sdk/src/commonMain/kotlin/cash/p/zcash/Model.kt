@@ -105,6 +105,36 @@ public data class ServerConfig(
     val proxy: String = "",
 )
 
+public const val DEFAULT_PRIVATE_LOOKUP_URL: String = "https://rpc.fastz.cash"
+
+/** How the wallet looks up its transparent and post-quantum addresses and the details of its transactions. */
+public enum class PrivateLookupMode(internal val id: Byte) {
+    /** The wallet's server is asked by address and txid, so it learns which ones are the wallet's. */
+    OFF(0),
+
+    /** Privately. The wallet's server is asked in public only for details no private lookup covers. */
+    WHEN_POSSIBLE(1),
+
+    /** Privately or not at all: some transactions stay without a recipient, a memo and a fee. */
+    ALWAYS(2),
+}
+
+/**
+ * The search server at [url] answers private lookups without learning what was asked. It is reached
+ * over the [Transport] of the wallet's [ServerConfig]. A mode other than [PrivateLookupMode.OFF] is
+ * for [ZcashNetwork.MAIN] only.
+ */
+public data class PrivateLookupConfig(
+    val mode: PrivateLookupMode = PrivateLookupMode.OFF,
+    val url: String = DEFAULT_PRIVATE_LOOKUP_URL,
+)
+
+/**
+ * The user's agreement to show the wallet's server the wallet's addresses during one sync, see
+ * [ZcashWallet.publicLookupConsent]. Void once [ZcashWallet.setPrivateLookup] changes the setting.
+ */
+public class PublicLookupConsent internal constructor(internal val setting: Long)
+
 /** One account as the wallet database holds it. [height] is how far that account has synced. */
 public data class AccountInfo(
     val id: Int,
@@ -194,7 +224,24 @@ public data class Transaction(
     public val poolValues: Map<Pool, Long> = emptyMap(),
     /** A kept send proven never mined: nothing left the wallet. */
     val failed: Boolean = false,
+    /** Why [recipient], [memo] and [fee] may be missing; null when they are not, or lookups are public. */
+    val missingDetails: MissingDetails? = null,
 )
+
+/** Why a transaction has no details although lookups are private. */
+public enum class MissingDetails(internal val code: String) {
+    /** The next sync looks them up. */
+    NOT_FETCHED_YET("notFetchedYet"),
+
+    /** The private lookup failed; the next sync tries again. */
+    FAILED("failed"),
+
+    /** Only [ZcashWallet.fetchDetailsPublicly] gets them. */
+    PUBLIC_ONLY("publicOnly"),
+
+    /** As [PUBLIC_ONLY], and only the recipient is missing. */
+    RECIPIENT_PUBLIC_ONLY("recipientPublicOnly"),
+}
 
 /** What [ZcashWallet.plan] reports before a transaction is signed or broadcast. */
 public data class TransactionPlan(
@@ -343,6 +390,27 @@ public enum class ExternalSigningRefusal(internal val code: String) {
     TRANSPARENT_OUTPUTS("transparent-outputs"),
     ORCHARD_ACTIONS("orchard-actions"),
     IRONWOOD_ACTIONS("ironwood-actions"),
+}
+
+/**
+ * A private lookup that failed; see [ZcashException.privateLookupFailure]. Nothing was asked in
+ * public instead: with [canGoPublic] the user may agree to that for one sync.
+ */
+public data class PrivateLookupFailure(val reason: PrivateLookupFailureReason, val canGoPublic: Boolean)
+
+public enum class PrivateLookupFailureReason(internal val code: String) {
+    UNREACHABLE("unreachable"),
+    BUSY("busy"),
+
+    /** The search server has not caught up with the recent blocks. */
+    BEHIND("behind"),
+
+    /** The search server speaks a protocol this SDK does not know. */
+    UPDATE_NEEDED("update-needed"),
+    UNREADABLE("unreadable"),
+
+    /** The search server follows another chain than the wallet's server. */
+    WRONG_CHAIN("wrong-chain"),
 }
 
 /** Why a payment to a TEX address cannot be made now; see [ZcashException.texRefusal]. */

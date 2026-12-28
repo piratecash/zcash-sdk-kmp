@@ -48,7 +48,11 @@ use rlz::api::sapling::set_legacy_params_dir;
 use rlz::api::sqlite_log::{describe, record};
 use rlz::api::sweep::{discover_transparent_address_range, discover_transparent_addresses};
 use rlz::api::sync::{cancel_sync, max_spendable_from_pools};
-use rlz::net::network_stats;
+use rlz::details::fetch_publicly;
+use rlz::net::{
+    network_stats,
+    pir::{check_server_url, PirMode, PublicLookupConsent},
+};
 use rlz::pay::delivery::SendSummary;
 use rlz::pay::fee::MAX_RELAY_TX_SIZE;
 use rlz::pay::pool::{ALL_POOLS, PQ_SOURCE};
@@ -154,8 +158,27 @@ fn with_server(
         .set_proxy(proxy)
 }
 
+/// The ids of Kotlin's `PrivateLookupMode`.
+fn pir_mode(id: jbyte) -> anyhow::Result<PirMode> {
+    Ok(match id {
+        0 => PirMode::Off,
+        1 => PirMode::WhenPossible,
+        2 => PirMode::Always,
+        _ => anyhow::bail!("unknown private lookup mode {id}"),
+    })
+}
+
+/// 0, which no setting has, stands for no consent.
+fn consent_arg(setting: jlong) -> Option<PublicLookupConsent> {
+    (setting != 0).then_some(PublicLookupConsent(setting as u64))
+}
+
+fn closed_wallet() -> BridgeError {
+    BridgeError("wallet is closed".to_string())
+}
+
 fn wallet(handle: jlong) -> Result<Coin, BridgeError> {
-    registry::get(handle).ok_or_else(|| BridgeError("wallet is closed".to_string()))
+    registry::get(handle).ok_or_else(closed_wallet)
 }
 
 /// A wallet's own account is per call, so the registry entry is never mutated to read a balance.
@@ -354,6 +377,8 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_open<'local>(
     server_type: jbyte,
     transport: jbyte,
     proxy: JString<'local>,
+    private_lookup_mode: jbyte,
+    private_lookup_url: JString<'local>,
 ) -> jlong {
     unowned_env
         .with_env(|env| -> Result<jlong, BridgeError> {
@@ -361,12 +386,14 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_open<'local>(
             let db_key = optional_bytes(&db_key, env)?;
             let url = url.try_to_string(env)?;
             let proxy = proxy.try_to_string(env)?;
+            let private_lookup_url = private_lookup_url.try_to_string(env)?;
 
             let opened = runtime().block_on(async {
                 let coin = Coin::new(Some(coin as u8))
                     .open_database_with_key(db_path, db_key)
                     .await?;
-                with_server(coin, url, server_type, transport, proxy)
+                with_server(coin, url, server_type, transport, proxy)?
+                    .set_private_lookup(pir_mode(private_lookup_mode)?, private_lookup_url)
             })?;
             Ok(registry::insert(opened))
         })
@@ -595,7 +622,79 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_setServer<'local>(
         .resolve::<ThrowNativeError>()
 }
 
+/// Validated before anything is stored. Lookups running under the old setting end.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_setPrivateLookup<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    mode: jbyte,
+    url: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> Result<(), BridgeError> {
+            let mode = pir_mode(mode)?;
+            let url = url.try_to_string(env)?;
+            // Under the lock: of two changes at once, the last must also be the one left stored.
+            registry::update(handle, |coin| -> anyhow::Result<()> {
+                *coin = coin.clone().set_private_lookup(mode, url)?;
+                Ok(())
+            })
+            .ok_or_else(closed_wallet)??;
+            Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// 0 when there is nothing for the user to agree to.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_publicLookupConsent<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> Result<jlong, BridgeError> {
+            let consent = wallet(handle)?.private_lookup.consent();
+            Ok(consent.map_or(0, |PublicLookupConsent(setting)| setting as jlong))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_isPrivateLookupUrl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    url: JString<'local>,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> Result<jboolean, BridgeError> {
+            Ok(check_server_url(&url.try_to_string(env)?).is_ok())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Asks the wallet's server for that one transaction, whatever the private lookup setting.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_fetchDetailsPublicly<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    txid: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> Result<(), BridgeError> {
+            let coin = wallet(handle)?;
+            let txid = txid.try_to_string(env)?;
+            runtime().block_on(fetch_publicly(&coin, account as u32, &txid))?;
+            Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
 /// False once a sync found the wallet's server refusing post-quantum lookups; `setServer` clears it.
+/// A private lookup finds such payments whatever that server supports.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_postQuantumHistoryAvailable<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -604,7 +703,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_postQuantumHistoryAvailable<'l
 ) -> jboolean {
     unowned_env
         .with_env(|_env| -> Result<jboolean, BridgeError> {
-            Ok(rlz::pq::history_available(&wallet(handle)?.url))
+            let coin = wallet(handle)?;
+            let private = coin.private_lookup.mode() != PirMode::Off;
+            Ok(private || rlz::pq::history_available(&coin.url))
         })
         .resolve::<ThrowNativeError>()
 }
@@ -866,6 +967,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddresses<'
     end_height: jint,
     gap_limit: jint,
     concurrency: jint,
+    public_lookup: jlong,
 ) -> jint {
     unowned_env
         .with_env(|_env| -> Result<jint, BridgeError> {
@@ -875,6 +977,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddresses<'
                 gap_limit as u32,
                 concurrency_arg(concurrency),
                 &coin,
+                consent_arg(public_lookup),
             ))?;
             Ok(added as jint)
         })
@@ -893,6 +996,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddressRang
     from_index: jint,
     to_index: jint,
     concurrency: jint,
+    public_lookup: jlong,
 ) -> jint {
     unowned_env
         .with_env(|_env| -> Result<jint, BridgeError> {
@@ -903,6 +1007,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddressRang
                 to_index as u32,
                 concurrency_arg(concurrency),
                 &coin,
+                consent_arg(public_lookup),
             ))?;
             Ok(found as jint)
         })
@@ -1224,8 +1329,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_listTransactions<'local>(
         .resolve::<ThrowNativeError>()
 }
 
-/// Blocks until the sync finishes. Failures — cancellation included — arrive through the sink, so
-/// the error slot, not the return value, decides whether this throws.
+/// Blocks until the sync finishes and returns the height it went to. Failures — cancellation
+/// included — arrive through the sink, so the error slot, not that height, decides whether this
+/// throws.
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_synchronize<'local>(
@@ -1240,15 +1346,16 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_synchronize<'local>(
     noskip_details: jboolean,
     max_streams: jint,
     buffer_megabytes: jint,
-) {
+    public_lookup: jlong,
+) -> jint {
     unowned_env
-        .with_env(|env| -> Result<(), BridgeError> {
+        .with_env(|env| -> Result<jint, BridgeError> {
             let coin = wallet(handle)?;
             let accounts = account_ids(&accounts, env)?;
             let sink = progress::sink();
             sink.reset();
 
-            runtime().block_on(synchronize_with(
+            let reached = runtime().block_on(synchronize_with(
                 sink.clone(),
                 accounts,
                 current_height as u32,
@@ -1258,9 +1365,11 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_synchronize<'local>(
                 noskip_details,
                 &coin,
                 block_download(max_streams, buffer_megabytes),
+                consent_arg(public_lookup),
             ))?;
 
-            sink.outcome().map_err(BridgeError)
+            sink.outcome().map_err(BridgeError)?;
+            Ok(reached as jint)
         })
         .resolve::<ThrowNativeError>()
 }
@@ -1946,6 +2055,18 @@ mod tests {
 
         assert!(message.contains(" [sqlite: "), "{message}");
         assert!(message.contains("bridge-error-marker"), "{message}");
+    }
+
+    #[test]
+    fn private_lookup_args_map_every_mode_and_a_missing_consent() {
+        let modes = [0, 1, 2].map(|id| pir_mode(id).unwrap());
+        assert_eq!(
+            modes,
+            [PirMode::Off, PirMode::WhenPossible, PirMode::Always]
+        );
+        assert!(pir_mode(3).is_err());
+        assert_eq!(consent_arg(0), None);
+        assert_eq!(consent_arg(7), Some(PublicLookupConsent(7)));
     }
 
     #[test]

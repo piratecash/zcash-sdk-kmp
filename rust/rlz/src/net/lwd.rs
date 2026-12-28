@@ -1005,7 +1005,7 @@ mod tests {
                 url,
                 server_type: 0,
                 transport: 0,
-                proxy: String::new(),
+                ..Coin::new(None)
             }
             .open_database(db_path, Some(password))
             .await
@@ -1051,6 +1051,7 @@ mod tests {
                 false,
                 coin,
                 BlockDownload::default(),
+                None,
             )
             .await
             .expect("sync testnet account");

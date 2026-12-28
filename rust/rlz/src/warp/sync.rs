@@ -5,7 +5,7 @@ use std::time::Instant;
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context as _, Result};
-use shielded::Synchronizer;
+use shielded::{Spenders, Synchronizer};
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use tokio::sync::{broadcast, mpsc::Sender};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
@@ -20,7 +20,10 @@ use orchard::note::AssetId;
 
 use crate::{
     lwd::CompactBlock,
-    net::{BreakCounted, StreamStats, STREAM_STATS},
+    net::{
+        pir::{PendingAction, PirData},
+        BreakCounted, StreamStats, STREAM_STATS,
+    },
     sync::fetch::{block_stream, FetchPlan},
     warp::hasher::{OrchardHasher, SaplingHasher},
     Client,
@@ -131,6 +134,30 @@ pub type SaplingSync = Synchronizer<shielded::sapling::SaplingProtocol>;
 pub type OrchardSync = Synchronizer<shielded::orchard::OrchardProtocol>;
 pub type IronwoodSync = Synchronizer<shielded::ironwood::IronwoodProtocol>;
 
+/// What the scan sends the writer.
+#[derive(Debug)]
+pub enum ScanMessage {
+    Warp(WarpSyncMessage),
+    /// Follows the message of its transaction.
+    Pending(PendingOutput),
+}
+
+impl From<WarpSyncMessage> for ScanMessage {
+    fn from(message: WarpSyncMessage) -> Self {
+        Self::Warp(message)
+    }
+}
+
+/// An output of a transaction `account` spent in, to be looked up later.
+#[derive(Debug, PartialEq)]
+pub struct PendingOutput {
+    pub account: u32,
+    pub txid: Vec<u8>,
+    pub pool: u8,
+    pub vout: u32,
+    pub data: PirData,
+}
+
 pub enum BlockMessage {
     Chunk(Vec<CompactBlock>),
     SaveHeader(BlockHeader),
@@ -138,21 +165,60 @@ pub enum BlockMessage {
 }
 
 pub(crate) async fn send_reorg(
-    tx_decrypted: &Sender<WarpSyncMessage>,
+    tx_decrypted: &Sender<ScanMessage>,
     accounts: Vec<u32>,
     height: u32,
 ) -> Result<(), SyncError> {
     tx_decrypted
-        .send(WarpSyncMessage::Rewind(accounts, height))
+        .send(WarpSyncMessage::Rewind(accounts, height).into())
         .await
         .context("sending reorg rewind")?;
     tx_decrypted
-        .send(WarpSyncMessage::Commit)
+        .send(WarpSyncMessage::Commit.into())
         .await
         .context("committing reorg rewind")?;
     Ok(())
 }
 
+/// Every Ironwood action of the transactions an account spent in, from any pool. Each is a
+/// payment, change or a dummy; only the account's keys tell, with bytes a compact block lacks. A
+/// Sapling output has no private lookup. `position` is that of the first Ironwood action.
+fn pending_outputs(
+    blocks: &[CompactBlock],
+    mut position: u32,
+    spenders: &Spenders,
+) -> Vec<PendingOutput> {
+    let mut pending = vec![];
+    for block in blocks {
+        let height = block.height as u32;
+        for (ivtx, tx) in block.vtx.iter().enumerate() {
+            let ivtx = ivtx as u32;
+            for &(_, _, account) in spenders.range((height, ivtx, 0)..=(height, ivtx, u32::MAX)) {
+                let output = |pool, vout, data| PendingOutput {
+                    account,
+                    txid: tx.hash.clone(),
+                    pool,
+                    vout,
+                    data,
+                };
+                pending.extend(
+                    (0..tx.outputs.len() as u32).map(|vout| output(1, vout, PirData::PublicOnly)),
+                );
+                pending.extend((0..).zip(&tx.ironwood_actions).map(|(vout, action)| {
+                    let action = PendingAction {
+                        position: position + vout,
+                        compact: action.clone(),
+                    };
+                    output(3, vout, PirData::Action(action))
+                }));
+            }
+            position += tx.ironwood_actions.len() as u32;
+        }
+    }
+    pending
+}
+
+/// `keep_pending`: the outputs of the accounts' own payments are sent too, for a private lookup.
 #[allow(clippy::too_many_arguments)]
 pub async fn warp_sync(
     network: &Network,
@@ -168,7 +234,8 @@ pub async fn warp_sync(
     orchard_state: &CommitmentTreeFrontier,
     ironwood_state: &CommitmentTreeFrontier,
     subtree_roots: [SubtreeRoots; 3],
-    tx_decrypted: Sender<WarpSyncMessage>,
+    keep_pending: bool,
+    tx_decrypted: Sender<ScanMessage>,
     rx_cancel: broadcast::Receiver<()>,
     fetch: Option<FetchPlan>,
     scan_wait: Arc<ScanWait>,
@@ -284,23 +351,35 @@ pub async fn warp_sync(
                                 let asset_id = AssetId::new_v0(&ik, &desc_hash);
                                 let asset_base = AssetBase::custom(&asset_id);
                                 tx_decrypted
-                                    .send(WarpSyncMessage::Issuance(Issuance {
-                                        asset_desc_hash: iss.asset_desc_hash.clone(),
-                                        ik: iss.ik.clone(),
-                                        asset_base: asset_base.to_bytes().to_vec(),
-                                        finalized: iss.finalize,
-                                        height: cb.height as u32,
-                                    }))
+                                    .send(
+                                        WarpSyncMessage::Issuance(Issuance {
+                                            asset_desc_hash: iss.asset_desc_hash.clone(),
+                                            ik: iss.ik.clone(),
+                                            asset_base: asset_base.to_bytes().to_vec(),
+                                            finalized: iss.finalize,
+                                            height: cb.height as u32,
+                                        })
+                                        .into(),
+                                    )
                                     .await
                                     .context("sending issuance")?;
                             }
                         }
                     }
 
-                    sap_dec.add(&bs).await?;
-                    orch_dec.add(&bs).await?;
+                    let mut spenders = sap_dec.add(&bs).await?;
+                    spenders.extend(orch_dec.add(&bs).await?);
                     if let Some(ref mut ironwood_dec) = ironwood_dec {
-                        ironwood_dec.add(&bs).await?;
+                        let position = ironwood_dec.next_position();
+                        spenders.extend(ironwood_dec.add(&bs).await?);
+                        if keep_pending {
+                            for output in pending_outputs(&bs, position, &spenders) {
+                                tx_decrypted
+                                    .send(ScanMessage::Pending(output))
+                                    .await
+                                    .context("sending pending output")?;
+                            }
+                        }
                     }
 
                     let lcb = bs.last().unwrap();
@@ -310,11 +389,11 @@ pub async fn warp_sync(
                         time: lcb.time,
                     };
                     tx_decrypted
-                        .send(WarpSyncMessage::BlockHeader(bh))
+                        .send(WarpSyncMessage::BlockHeader(bh).into())
                         .await
                         .context("sending block header")?;
                     tx_decrypted
-                        .send(WarpSyncMessage::Commit)
+                        .send(WarpSyncMessage::Commit.into())
                         .await
                         .context("committing block chunk")?;
                 }
@@ -324,7 +403,7 @@ pub async fn warp_sync(
                 }
                 BlockMessage::SaveHeader(bh) => {
                     tx_decrypted
-                        .send(WarpSyncMessage::BlockHeader(bh))
+                        .send(WarpSyncMessage::BlockHeader(bh).into())
                         .await
                         .context("sending saved block header")?;
                 }
@@ -540,6 +619,8 @@ mod tests {
     use super::*;
     use crate::account::tests::{restore, TEST_PHRASE};
     use crate::api::sync::file_backed_coin;
+    use crate::lwd::{CompactOrchardAction, CompactTx};
+    use crate::net::pir::tests::recorded_compact;
     use crate::net::{BroadcastOutcome, CompletedSubtree, LwdServer, NetworkStats};
     use crate::sync::fetch::tests::{cfg, eventually, factory, new_breaks, Fake};
     use crate::sync::fetch::FetchConfig;
@@ -1143,6 +1224,8 @@ mod tests {
             2_000_001,
             2_000_004,
             u32::MAX,
+            HashSet::new(),
+            false,
             progress,
             cancellation,
             None,
@@ -1342,6 +1425,7 @@ mod tests {
             &orchard,
             &ironwood,
             Default::default(),
+            false,
             decrypted,
             cancellation,
             None,
@@ -1392,6 +1476,7 @@ mod tests {
             &orchard,
             &ironwood,
             Default::default(),
+            false,
             decrypted,
             cancellation,
             None,
@@ -1466,6 +1551,8 @@ mod tests {
             2_000_001,
             2_000_200,
             u32::MAX,
+            HashSet::new(),
+            false,
             progress,
             cancellation,
             None,
@@ -1506,6 +1593,8 @@ mod tests {
             2_000_001,
             2_003_000,
             u32::MAX,
+            HashSet::new(),
+            false,
             progress,
             cancellation,
             Some(plan),
@@ -1529,6 +1618,129 @@ mod tests {
             eventually(|| open.load(Ordering::SeqCst) == 0, Duration::from_secs(1)).await,
             "{} streams still open",
             open.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn shielded_sync_keeps_the_outputs_of_own_payments_only_for_a_private_lookup() {
+        for (keep_pending, expected) in [(true, vec![(3, 0), (3, 1)]), (false, vec![])] {
+            let coin = file_backed_coin().await;
+            let mut connection = coin.get_connection().await.expect("connection");
+            let account = restore(&mut connection, TEST_PHRASE, 0, None)
+                .await
+                .expect("restore");
+            let nullifier = vec![5; 32];
+            let witness = zcash_trees::warp::Witness::default();
+            let witness = bincode::encode_to_vec(&witness, bincode::config::legacy());
+            sqlx::query(
+                "INSERT INTO notes(account, height, pool, scope, nullifier, tx, value, cmx, position)
+                VALUES (?1, 2000000, 2, 0, ?2, 0, 90000, x'01', 0);
+                INSERT INTO witnesses(account, note, height, witness)
+                SELECT account, id_note, height, ?3 FROM notes",
+            )
+            .bind(account)
+            .bind(&nullifier)
+            .bind(witness.expect("witness"))
+            .execute(&mut *connection)
+            .await
+            .expect("note");
+            let spend = CompactOrchardAction {
+                nullifier,
+                ..recorded_compact()
+            };
+            let payment = CompactTx {
+                hash: vec![7; 32],
+                actions: vec![spend],
+                ironwood_actions: vec![recorded_compact(), recorded_compact()],
+                ..Default::default()
+            };
+            let foreign = CompactTx {
+                hash: vec![8; 32],
+                ironwood_actions: vec![recorded_compact()],
+                ..Default::default()
+            };
+            let block = CompactBlock {
+                vtx: vec![foreign, payment],
+                ..chained(2_000_001)
+            };
+            let mut client: Client =
+                Box::new(ScriptedRanges::new(vec![Reply::Ends(vec![Ok(block)])]));
+            let (progress, _progress) = tokio::sync::mpsc::channel(100);
+            let (_cancel, cancellation) = broadcast::channel(1);
+
+            shielded_sync(
+                &Network::Main,
+                &coin.get_pool().expect("pool"),
+                &mut client,
+                &[(account, false)],
+                2_000_001,
+                2_000_001,
+                u32::MAX,
+                HashSet::new(),
+                keep_pending,
+                progress,
+                cancellation,
+                None,
+            )
+            .await
+            .expect("synced");
+
+            let kept: Vec<(u8, u32)> =
+                sqlx::query_as("SELECT pool, vout FROM pending_outputs ORDER BY pool, vout")
+                    .fetch_all(&mut *connection)
+                    .await
+                    .expect("pending outputs");
+            assert_eq!(kept, expected);
+        }
+    }
+
+    #[test]
+    fn pending_outputs_are_those_of_the_transactions_an_account_spent_in() {
+        let action = |id: u8| CompactOrchardAction {
+            cmx: vec![id; 32],
+            ..Default::default()
+        };
+        let tx = |id: u8, sapling: usize, actions: &[u8]| CompactTx {
+            hash: vec![id],
+            outputs: vec![Default::default(); sapling],
+            ironwood_actions: actions.iter().map(|id| action(*id)).collect(),
+            ..Default::default()
+        };
+        let at = |height, vtx| CompactBlock {
+            height,
+            vtx,
+            ..Default::default()
+        };
+        let blocks = [
+            at(10, vec![tx(1, 1, &[1, 2]), tx(2, 0, &[3])]),
+            at(11, vec![tx(3, 1, &[4])]),
+        ];
+        let spenders = Spenders::from([(10, 1, 7), (11, 0, 7), (11, 0, 8)]);
+
+        let pending = pending_outputs(&blocks, 100, &spenders);
+
+        let row = |account, txid: u8, pool, data| PendingOutput {
+            account,
+            txid: vec![txid],
+            pool,
+            vout: 0,
+            data,
+        };
+        let look_up = |position, id| {
+            PirData::Action(PendingAction {
+                position,
+                compact: action(id),
+            })
+        };
+        assert_eq!(
+            pending,
+            [
+                row(7, 2, 3, look_up(102, 3)),
+                row(7, 3, 1, PirData::PublicOnly),
+                row(7, 3, 3, look_up(103, 4)),
+                row(8, 3, 1, PirData::PublicOnly),
+                row(8, 3, 3, look_up(103, 4)),
+            ]
         );
     }
 }

@@ -26,13 +26,24 @@ private const val PROGRESS_SAMPLE_MS = 250L
 private const val STALE_TIP_TOLERANCE = 10
 private const val MEMPOOL_POLL_MS = 500L
 private const val SPEND_AUTH_SIGNATURE_SIZE = 64
+
+/** What the native side takes and returns instead of a [PublicLookupConsent] nobody gave. */
+private const val NO_CONSENT = 0L
 private val logger = Logger.withTag("ZEC")
+
+private fun PublicLookupConsent?.toNative(): Long = this?.setting ?: NO_CONSENT
+
+private fun PrivateLookupConfig.requireFor(network: ZcashNetwork) =
+    require(mode == PrivateLookupMode.OFF || network == ZcashNetwork.MAIN) {
+        "Private lookup is available on Mainnet only"
+    }
 
 internal interface SyncBackend {
     val cancelRequested: Boolean
 
     suspend fun latestHeight(): Int
 
+    /** The height the sync went to: below [target] when the private lookup server is behind it. */
     suspend fun synchronize(
         accountIds: List<Int>,
         target: Int,
@@ -40,7 +51,8 @@ internal interface SyncBackend {
         transparentLimit: Int,
         checkpointAge: Int,
         blockDownload: BlockDownload,
-    )
+        publicLookup: PublicLookupConsent?,
+    ): Int
 
     suspend fun progress(): SyncProgress?
 
@@ -59,36 +71,43 @@ internal fun syncFlow(
     blockDownload: BlockDownload,
     mutex: Mutex,
     backend: SyncBackend,
-): Flow<SyncState> = flow {
-    emit(SyncState.Connecting)
-    val target = try {
-        backend.latestHeight().also { target -> checkTargetNotStale(target, accountIds, backend) }
-    } catch (error: CancellationException) {
-        throw error
-    } catch (error: Throwable) {
-        val failure = error.withStage(SyncStage.TARGET)
-        logSyncFailure(failure)
-        throw failure
-    }
-    mutex.withLock {
-        backend.onStart()
-        val result = try {
-            runNativeSync(
-                accountIds,
-                target,
-                actionsPerSync,
-                transparentLimit,
-                checkpointAge,
-                blockDownload,
-                backend,
-            )
-        } finally {
-            backend.onFinish()
+    publicLookup: PublicLookupConsent? = null,
+): Flow<SyncState> {
+    var consent = publicLookup
+    return flow {
+        // The user agreed to one sync, and this flow may be collected again.
+        val agreed = consent.also { consent = null }
+        emit(SyncState.Connecting)
+        val target = try {
+            backend.latestHeight().also { target -> checkTargetNotStale(target, accountIds, backend) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            val failure = error.withStage(SyncStage.TARGET)
+            logSyncFailure(failure)
+            throw failure
         }
-        val terminal = emitTerminalState(accountIds, target, result.error, backend)
-        logSyncTerminal(terminal, target, result.madeProgress)
-    }
-}.distinctUntilChanged()
+        mutex.withLock {
+            backend.onStart()
+            val result = try {
+                runNativeSync(
+                    accountIds,
+                    target,
+                    actionsPerSync,
+                    transparentLimit,
+                    checkpointAge,
+                    blockDownload,
+                    agreed,
+                    backend,
+                )
+            } finally {
+                backend.onFinish()
+            }
+            val terminal = emitTerminalState(accountIds, target, result, backend)
+            logSyncTerminal(terminal, target, result.madeProgress)
+        }
+    }.distinctUntilChanged()
+}
 
 /** A backend re-syncing from scratch answers a tip far below what this wallet has already scanned. */
 private suspend fun checkTargetNotStale(target: Int, accountIds: List<Int>, backend: SyncBackend) {
@@ -100,6 +119,7 @@ private suspend fun checkTargetNotStale(target: Int, accountIds: List<Int>, back
 }
 
 private data class NativeSyncResult(
+    val reached: Int,
     val error: ZcashException?,
     val madeProgress: Boolean,
 )
@@ -111,6 +131,7 @@ private suspend fun FlowCollector<SyncState>.runNativeSync(
     transparentLimit: Int,
     checkpointAge: Int,
     blockDownload: BlockDownload,
+    publicLookup: PublicLookupConsent?,
     backend: SyncBackend,
 ): NativeSyncResult = supervisorScope {
     val native = async {
@@ -121,6 +142,7 @@ private suspend fun FlowCollector<SyncState>.runNativeSync(
             transparentLimit,
             checkpointAge,
             blockDownload,
+            publicLookup,
         )
     }
     var madeProgress = false
@@ -138,22 +160,20 @@ private suspend fun FlowCollector<SyncState>.runNativeSync(
             emit(SyncState.Syncing(current, target))
         }
     }
-    val error = try {
-        native.await()
-        null
+    try {
+        NativeSyncResult(native.await(), error = null, madeProgress)
     } catch (error: ZcashException) {
-        error.withStage(SyncStage.SCAN)
+        NativeSyncResult(target, error.withStage(SyncStage.SCAN), madeProgress)
     }
-    NativeSyncResult(error, madeProgress)
 }
 
 private suspend fun FlowCollector<SyncState>.emitTerminalState(
     accountIds: List<Int>,
     target: Int,
-    error: ZcashException?,
+    result: NativeSyncResult,
     backend: SyncBackend,
 ): SyncState {
-    val state = terminalSyncState(error, backend.cancelRequested)
+    val state = terminalSyncState(result.error, backend.cancelRequested)
     if (state != SyncState.Synced) {
         emit(state)
         return state
@@ -168,8 +188,9 @@ private suspend fun FlowCollector<SyncState>.emitTerminalState(
     } catch (error: ZcashException) {
         return SyncState.Failed(error.withStage(SyncStage.ACCOUNT_HEIGHT)).also { emit(it) }
     }
-    height?.let { emit(SyncState.Syncing(boundedSyncHeight(it, target), target)) }
-    return completedSyncState(height, target).also { emit(it) }
+    val reached = result.reached
+    height?.let { emit(SyncState.Syncing(boundedSyncHeight(it, reached), reached)) }
+    return completedSyncState(height, reached).also { emit(it) }
 }
 
 private fun boundedSyncHeight(height: Int, target: Int): Int = height.coerceAtMost(target)
@@ -281,7 +302,8 @@ public class ZcashWallet private constructor(
             transparentLimit: Int,
             checkpointAge: Int,
             blockDownload: BlockDownload,
-        ) {
+            publicLookup: PublicLookupConsent?,
+        ): Int =
             withNative {
                 ZcashJni.synchronize(
                     handle,
@@ -293,9 +315,9 @@ public class ZcashWallet private constructor(
                     false,
                     blockDownload.maxStreams,
                     blockDownload.bufferMegabytes,
+                    publicLookup.toNative(),
                 )
             }
-        }
 
         override suspend fun progress(): SyncProgress? =
             withNative { syncProgressOf(ZcashJni.syncProgress()) }
@@ -357,8 +379,38 @@ public class ZcashWallet private constructor(
     }
 
     /**
+     * Later calls look things up as [config] says. Lookups already running under the old setting end,
+     * and a sync that needed them fails: start it again. An invalid URL throws [ZcashException] and the
+     * wallet keeps its previous setting.
+     *
+     * @throws IllegalArgumentException for a private mode outside [ZcashNetwork.MAIN].
+     */
+    public suspend fun setPrivateLookup(config: PrivateLookupConfig) {
+        config.requireFor(network)
+        withNative { ZcashJni.setPrivateLookup(handle, config.mode.id, config.url) }
+    }
+
+    /**
+     * The user's agreement to look addresses up in public, to pass to one [sync] and the address
+     * discovery around it. Get it when the user agrees and drop it afterwards. `null` when there is
+     * nothing to agree to: lookups are public already ([PrivateLookupMode.OFF]) or never may be
+     * ([PrivateLookupMode.ALWAYS]).
+     */
+    public suspend fun publicLookupConsent(): PublicLookupConsent? =
+        withNative { ZcashJni.publicLookupConsent(handle) }.takeIf { it != NO_CONSENT }?.let(::PublicLookupConsent)
+
+    /**
+     * Asks the wallet's server for the details of [id]'s transaction [txid] in any
+     * [PrivateLookupMode], which tells that server that the transaction is the wallet's. Throws
+     * [ZcashException], without a request, when the wallet has no such transaction.
+     */
+    public suspend fun fetchDetailsPublicly(id: Int, txid: String): Unit =
+        withNative { ZcashJni.fetchDetailsPublicly(handle, id, txid) }
+
+    /**
      * False once a sync found the server refusing post-quantum lookups: payments to the
-     * post-quantum address are then not seen. [setServer] lets the next sync ask again.
+     * post-quantum address are then not seen. [setServer] lets the next sync ask again. Always true
+     * with a private lookup, which does not need that server for them.
      */
     public suspend fun postQuantumHistoryAvailable(): Boolean =
         withNative { ZcashJni.postQuantumHistoryAvailable(handle) }
@@ -471,16 +523,19 @@ public class ZcashWallet private constructor(
      * addresses were added; it stops once it passes [gapLimit] unused addresses in a row.
      *
      * [concurrency] is how many candidates are probed at once over the one server connection;
-     * values outside `1..32` are brought into range by the SDK.
+     * values outside `1..32` are brought into range by the SDK. [publicLookup] is that of [sync].
      */
     public suspend fun discoverTransparentAddresses(
         id: Int,
         gapLimit: Int = DEFAULT_GAP_LIMIT,
         concurrency: Int = DEFAULT_DISCOVERY_CONCURRENCY,
+        publicLookup: PublicLookupConsent? = null,
     ): Int {
         val endHeight = latestHeight()
         return withNative {
-            ZcashJni.discoverTransparentAddresses(handle, id, endHeight, gapLimit, concurrency)
+            ZcashJni.discoverTransparentAddresses(
+                handle, id, endHeight, gapLimit, concurrency, publicLookup.toNative(),
+            )
         }
     }
 
@@ -488,20 +543,24 @@ public class ZcashWallet private constructor(
      * Probes every index in `[fromIndex, toIndex)` of both of [id]'s transparent scopes, with no gap
      * limit, and stores those the server knows a transaction for, as [discoverTransparentAddresses]
      * does. Returns how many stored addresses in that range have history — read back after the
-     * walk, so retrying a range that failed half-way reports its full count.
+     * walk, so retrying a range that failed half-way reports its full count. [publicLookup] is that of
+     * [sync].
      */
     public suspend fun discoverTransparentAddressRange(
         id: Int,
         fromIndex: Int,
         toIndex: Int,
         concurrency: Int = DEFAULT_DISCOVERY_CONCURRENCY,
+        publicLookup: PublicLookupConsent? = null,
     ): Int {
         require(fromIndex in 0 until toIndex) {
             "Range [$fromIndex, $toIndex) must be non-empty and non-negative"
         }
         val endHeight = latestHeight()
         return withNative {
-            ZcashJni.discoverTransparentAddressRange(handle, id, endHeight, fromIndex, toIndex, concurrency)
+            ZcashJni.discoverTransparentAddressRange(
+                handle, id, endHeight, fromIndex, toIndex, concurrency, publicLookup.toNative(),
+            )
         }
     }
 
@@ -837,6 +896,10 @@ public class ZcashWallet private constructor(
      * The native sync is one blocking call, so cancelling collection of this flow does not
      * stop it — only [cancelSync] does, and it stops whichever sync is running process-wide.
      * An empty [accountIds] is nothing to do and completes as [SyncState.Synced].
+     *
+     * With [publicLookup] this sync asks the wallet's server about addresses in public, once: collected
+     * again, or after the setting has changed, the lookup is private. A failed private lookup
+     * ends the sync before shielded blocks are scanned, see [ZcashException.privateLookupFailure].
      */
     public fun sync(
         accountIds: List<Int>,
@@ -844,6 +907,7 @@ public class ZcashWallet private constructor(
         transparentLimit: Int = DEFAULT_TRANSPARENT_LIMIT,
         checkpointAge: Int = DEFAULT_CHECKPOINT_AGE,
         blockDownload: BlockDownload = BlockDownload(),
+        publicLookup: PublicLookupConsent? = null,
     ): Flow<SyncState> = syncFlow(
         accountIds = accountIds,
         actionsPerSync = actionsPerSync,
@@ -852,6 +916,7 @@ public class ZcashWallet private constructor(
         blockDownload = blockDownload,
         mutex = ZcashSdk.syncMutex,
         backend = syncBackend,
+        publicLookup = publicLookup,
     )
 
     /**
@@ -938,13 +1003,17 @@ public class ZcashWallet private constructor(
          * [dbKey] is the SQLCipher raw key: exactly 32 bytes, or `null` to leave the database
          * unencrypted. The SDK neither generates, derives, nor stores it — supplying and keeping
          * it is the caller's job. A lost key means rescanning from the account birthday height.
+         *
+         * @throws IllegalArgumentException for a private [privateLookup] outside [ZcashNetwork.MAIN].
          */
         public suspend fun open(
             dbPath: String,
             network: ZcashNetwork,
             server: ServerConfig,
             dbKey: ByteArray? = null,
+            privateLookup: PrivateLookupConfig = PrivateLookupConfig(),
         ): ZcashWallet = withContext(Dispatchers.IO) {
+            privateLookup.requireFor(network)
             val handle = mapNativeError {
                 ZcashJni.open(
                     dbPath,
@@ -954,6 +1023,8 @@ public class ZcashWallet private constructor(
                     server.type.id,
                     server.transport.id,
                     server.proxy,
+                    privateLookup.mode.id,
+                    privateLookup.url,
                 )
             }
             ZcashWallet(handle, network)

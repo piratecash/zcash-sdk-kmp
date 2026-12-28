@@ -26,11 +26,9 @@ pub fn get(handle: i64) -> Option<Coin> {
     handles().get(&handle).cloned()
 }
 
-/// Changes an open wallet in place, under the registry lock. A closed handle is left closed.
-pub fn update(handle: i64, change: impl FnOnce(&mut Coin)) {
-    if let Some(slot) = handles().get_mut(&handle) {
-        change(slot);
-    }
+/// Changes an open wallet in place, under the registry lock. A closed handle is left closed: `None`.
+pub fn update<T>(handle: i64, change: impl FnOnce(&mut Coin) -> T) -> Option<T> {
+    handles().get_mut(&handle).map(change)
 }
 
 pub fn remove(handle: i64) {
