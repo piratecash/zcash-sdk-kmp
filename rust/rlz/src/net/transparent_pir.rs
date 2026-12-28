@@ -39,7 +39,7 @@ use crate::api::coin::Coin;
 use crate::db::{get_prop, put_prop};
 use crate::keys::outpoint_bytes;
 use crate::net::http::{self, RouteError};
-use crate::net::pir::{DetailsFailure, Line, LookupFailure, PrivateLookup};
+use crate::net::pir::{DetailsFailure, Line, LookupFailure, PrivateLookup, PrivateLookupFailed};
 use crate::net::{bounded, UNARY_DEADLINE};
 use crate::sync::WindowRows;
 use crate::Client;
@@ -226,12 +226,12 @@ impl PrivateHistory {
                 Ok(height)
             }
             Err(Stop::Other(error)) => Err(error),
-            Err(Stop::Failed(kind, detail)) => Err(self.setting.failed(kind, detail).into()),
+            Err(Stop::Failed(kind, detail)) => Err(PrivateLookupFailed { kind, detail }.into()),
             Err(Stop::StoreUseless) => {
                 self.empty_store(connection, guard, now).await?;
+                let kind = LookupFailure::Unreadable;
                 let detail = "the stored history was not usable".to_string();
-                let failure = self.setting.failed(LookupFailure::Unreadable, detail);
-                Err(failure.into())
+                Err(PrivateLookupFailed { kind, detail }.into())
             }
         }
     }
@@ -911,7 +911,7 @@ pub(crate) mod testing {
             let dir = PathBuf::from(format!("{}.published", coin.db_filepath));
             let world = Self {
                 coin: coin
-                    .set_private_lookup(PirMode::WhenPossible, url.clone())
+                    .set_private_lookup(PirMode::On, url.clone())
                     .expect("setting"),
                 lwd: ScriptedServer::new(&[end], BroadcastReply::TransportFailure),
                 url,
@@ -1095,7 +1095,7 @@ mod tests {
 
     use super::testing::*;
     use super::*;
-    use crate::net::pir::{PirMode, PrivateLookupFailed};
+    use crate::net::pir::PirMode;
 
     const END: u32 = START + 99;
 
@@ -1377,7 +1377,7 @@ mod tests {
         let other = world.url.replace("127.0.0.1", "localhost");
         world.coin = world
             .coin
-            .set_private_lookup(PirMode::WhenPossible, other)
+            .set_private_lookup(PirMode::On, other)
             .expect("setting");
 
         let (history, _) = world.look_up(&[address(1)], END).await.expect("second");
@@ -1484,19 +1484,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_failure_offers_a_public_lookup_only_when_possible() {
-        let mut world = World::new(END, history_of_one()).await;
-        world.fail(status(503));
-        assert!(failure(world.look_up(&[address(1)], END).await).can_go_public);
-
-        world.coin = world
-            .coin
-            .set_private_lookup(PirMode::Always, world.url.clone())
-            .expect("setting");
-        assert!(!failure(world.look_up(&[address(1)], END).await).can_go_public);
-    }
-
-    #[tokio::test]
     async fn refresh_failure_of_the_wallets_own_server_is_reported_as_its_own() {
         let world = World::new(END, history_of_one()).await;
         world.lwd.lose_anchor(START - 1);
@@ -1531,7 +1518,7 @@ mod tests {
         let url = format!("http://{}", silent.local_addr().expect("address"));
         world.coin = world
             .coin
-            .set_private_lookup(PirMode::Always, url)
+            .set_private_lookup(PirMode::On, url)
             .expect("setting");
         let mut connection = world.coin.get_connection().await.expect("connection");
         let hash = hex::decode(synthetic(END.into()).to_display_hex()).expect("hash");

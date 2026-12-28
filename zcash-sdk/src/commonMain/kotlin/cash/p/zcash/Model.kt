@@ -112,11 +112,12 @@ public enum class PrivateLookupMode(internal val id: Byte) {
     /** The wallet's server is asked by address and txid, so it learns which ones are the wallet's. */
     OFF(0),
 
-    /** Privately. The wallet's server is asked in public only for details no private lookup covers. */
-    WHEN_POSSIBLE(1),
-
-    /** Privately or not at all: some transactions stay without a recipient, a memo and a fee. */
-    ALWAYS(2),
+    /**
+     * The search server is asked, privately. The wallet's server is asked in public only what the user
+     * agrees to: the addresses for one sync ([ZcashWallet.publicLookupConsent]), the details of one
+     * transaction ([ZcashWallet.fetchDetailsPublicly]).
+     */
+    ON(1),
 }
 
 /**
@@ -393,12 +394,10 @@ public enum class ExternalSigningRefusal(internal val code: String) {
 }
 
 /**
- * A private lookup that failed; see [ZcashException.privateLookupFailure]. Nothing was asked in
- * public instead: with [canGoPublic] the user may agree to that for one sync.
+ * Why a private lookup failed; see [ZcashException.privateLookupFailure]. Nothing was asked in public
+ * instead: the user may agree to that for one sync, see [ZcashWallet.publicLookupConsent].
  */
-public data class PrivateLookupFailure(val reason: PrivateLookupFailureReason, val canGoPublic: Boolean)
-
-public enum class PrivateLookupFailureReason(internal val code: String) {
+public enum class PrivateLookupFailure(internal val code: String) {
     UNREACHABLE("unreachable"),
     BUSY("busy"),
 

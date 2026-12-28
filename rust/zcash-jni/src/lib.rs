@@ -162,8 +162,7 @@ fn with_server(
 fn pir_mode(id: jbyte) -> anyhow::Result<PirMode> {
     Ok(match id {
         0 => PirMode::Off,
-        1 => PirMode::WhenPossible,
-        2 => PirMode::Always,
+        1 => PirMode::On,
         _ => anyhow::bail!("unknown private lookup mode {id}"),
     })
 }
@@ -2059,12 +2058,9 @@ mod tests {
 
     #[test]
     fn private_lookup_args_map_every_mode_and_a_missing_consent() {
-        let modes = [0, 1, 2].map(|id| pir_mode(id).unwrap());
-        assert_eq!(
-            modes,
-            [PirMode::Off, PirMode::WhenPossible, PirMode::Always]
-        );
-        assert!(pir_mode(3).is_err());
+        let modes = [0, 1].map(|id| pir_mode(id).unwrap());
+        assert_eq!(modes, [PirMode::Off, PirMode::On]);
+        assert!(pir_mode(2).is_err());
         assert_eq!(consent_arg(0), None);
         assert_eq!(consent_arg(7), Some(PublicLookupConsent(7)));
     }

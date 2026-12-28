@@ -1856,7 +1856,7 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
-    fun publicLookupConsent_everyMode_isGivenOnlyWhenPossible() = withWallet { wallet ->
+    fun publicLookupConsent_everyMode_isGivenOnlyWhenOn() = withWallet { wallet ->
         assertNull(wallet.publicLookupConsent())
 
         val agreeable = PrivateLookupMode.entries.filter { mode ->
@@ -1864,14 +1864,14 @@ class ZcashWalletIntegrationTest {
             wallet.publicLookupConsent() != null
         }
 
-        assertEquals(listOf(PrivateLookupMode.WHEN_POSSIBLE), agreeable)
+        assertEquals(listOf(PrivateLookupMode.ON), agreeable)
     }
 
     @Test
     fun open_withAPrivateLookup_isUsedFromTheStart() = withTempDir { directory ->
         val wallet = openWallet(
             directory.resolve("wallet.db").absolutePathString(),
-            privateLookup = PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE),
+            privateLookup = PrivateLookupConfig(PrivateLookupMode.ON),
         )
 
         assertNotNull(wallet.publicLookupConsent())
@@ -1881,7 +1881,7 @@ class ZcashWalletIntegrationTest {
     @Test
     fun privateLookup_outsideMainnet_isRefused() = withTempDir { directory ->
         val path = directory.resolve("wallet.db").absolutePathString()
-        val private = PrivateLookupConfig(PrivateLookupMode.ALWAYS)
+        val private = PrivateLookupConfig(PrivateLookupMode.ON)
         assertFailsWith<IllegalArgumentException> {
             openWallet(path, network = ZcashNetwork.TEST, privateLookup = private)
         }
@@ -1895,13 +1895,14 @@ class ZcashWalletIntegrationTest {
 
     @Test
     fun setPrivateLookup_malformedUrl_throwsAndKeepsThePreviousSetting() = withWallet { wallet ->
-        wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE))
+        wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.ON))
+        val consent = assertNotNull(wallet.publicLookupConsent())
 
         assertFailsWith<ZcashException> {
-            wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.ALWAYS, "not a url"))
+            wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.ON, "not a url"))
         }
 
-        assertNotNull(wallet.publicLookupConsent())
+        assertEquals(consent.setting, wallet.publicLookupConsent()?.setting)
     }
 
     @Test
@@ -1924,9 +1925,9 @@ class ZcashWalletIntegrationTest {
                     { wallet.discoverTransparentAddresses(account, gapLimit = 1, publicLookup = it) },
                     { wallet.discoverTransparentAddressRange(account, 0, 1, publicLookup = it) },
                 )
-                val unreachable = PrivateLookupFailure(PrivateLookupFailureReason.UNREACHABLE, canGoPublic = true)
+                val unreachable = PrivateLookupFailure.UNREACHABLE
                 for (lookup in lookups) {
-                    wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE, UNREACHABLE_URL))
+                    wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.ON, UNREACHABLE_URL))
                     val askedBefore = zebra.addressProbes
 
                     val failure = assertFailsWith<ZcashException> { lookup(null) }
@@ -1948,12 +1949,12 @@ class ZcashWalletIntegrationTest {
                     key = TEST_PHRASE,
                     birthHeight = BIRTH_HEIGHT,
                 )
-                wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.WHEN_POSSIBLE, UNREACHABLE_URL))
+                wallet.setPrivateLookup(PrivateLookupConfig(PrivateLookupMode.ON, UNREACHABLE_URL))
 
                 val failed = assertIs<SyncState.Failed>(wallet.sync(listOf(account)).toList().last())
 
                 val failure = assertIs<ZcashException>(failed.error)
-                assertEquals(PrivateLookupFailureReason.UNREACHABLE, failure.privateLookupFailure?.reason)
+                assertEquals(PrivateLookupFailure.UNREACHABLE, failure.privateLookupFailure)
                 assertEquals(0, zebra.addressProbes)
                 wallet.sync(listOf(account), publicLookup = wallet.publicLookupConsent()).toList()
                 assertTrue(zebra.addressProbes > 0)

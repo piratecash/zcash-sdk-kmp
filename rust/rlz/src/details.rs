@@ -1,7 +1,7 @@
 //! The memos, recipients and fees of the wallet's transactions while the private lookup is on.
 //!
-//! [`MissingTx::plan`] decides how each is found, from the setting and from what the wallet knows
-//! itself. A private lookup that fails is never followed by a public one.
+//! [`MissingTx::plan`] decides how each is found, from what the wallet knows itself. Nothing is asked
+//! for in public unless the user agrees to show one transaction, see [`fetch_publicly`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -20,11 +20,11 @@ use zcash_keys::{address::UnifiedAddress, encoding::AddressCodec as _};
 use zcash_transparent::address::TransparentAddress;
 
 use crate::{
-    account::{get_orchard_vk, has_pool},
+    account::get_orchard_vk,
     api::coin::{Coin, Network},
-    db::{get_prop, put_prop, read_transparent_coverage},
+    db::{get_prop, put_prop},
     memo::{
-        fetch_each, fetch_transaction, process_memo, record_failure, store_output, store_summary,
+        fetch_transaction, process_memo, record_failure, store_output, store_summary,
         store_transaction,
     },
     net::pir::{
@@ -62,7 +62,6 @@ pub enum MissingReason {
 
 #[derive(Debug, PartialEq)]
 enum Plan {
-    Public,
     /// The Ironwood actions to look up, by index in the transaction.
     Private(BTreeMap<u32, PendingAction>),
     /// A transparent payment, looked up by its display entry.
@@ -211,12 +210,7 @@ impl MissingTx {
         }))
     }
 
-    fn plan(&self, mode: PirMode, keys: &Keys) -> Plan {
-        // The server was asked about the addresses, so it knows these transactions already.
-        if mode == PirMode::Off {
-            return Plan::Public;
-        }
-        // The addresses were looked up privately: a request by id would undo that.
+    fn plan(&self, keys: &Keys) -> Plan {
         if self.touches_transparent() {
             return if self.transparent_spend() && self.pending.is_empty() {
                 Plan::Display
@@ -224,25 +218,14 @@ impl MissingTx {
                 Plan::AskUser
             };
         }
-        // In every mode: otherwise the search server could cause a public request.
-        if self.marked(&PirData::Unexplained) {
+        let marked = |(_, _, data): &(_, _, _)| !matches!(data, PirData::Action(_));
+        if self.pending.iter().any(marked) || self.notes.iter().any(|note| note.pool != 3) {
             return Plan::AskUser;
-        }
-        let public = match mode {
-            PirMode::Always => Plan::AskUser,
-            _ => Plan::Public,
-        };
-        if self.marked(&PirData::PublicOnly) || self.notes.iter().any(|note| note.pool != 3) {
-            return public;
         }
         match self.actions(keys) {
             Some(actions) if !actions.is_empty() => Plan::Private(actions),
-            _ => public,
+            _ => Plan::AskUser,
         }
-    }
-
-    fn marked(&self, wanted: &PirData) -> bool {
-        self.pending.iter().any(|(_, _, data)| data == wanted)
     }
 
     fn touches_transparent(&self) -> bool {
@@ -299,8 +282,8 @@ impl MissingTx {
         Some(actions.collect())
     }
 
-    fn reason(&self, mode: PirMode, keys: &Keys, failed: bool) -> MissingReason {
-        match self.plan(mode, keys) {
+    fn reason(&self, keys: &Keys, failed: bool) -> MissingReason {
+        match self.plan(keys) {
             Plan::AskUser if self.transparent_spend() => MissingReason::RecipientPublicOnly,
             Plan::AskUser => MissingReason::PublicOnly,
             _ if failed => MissingReason::Failed,
@@ -344,7 +327,7 @@ impl MissingTx {
                 let entry = answers.display(self.txid, self.height).await;
                 Some(entry.map(|entry| self.read_display(network, &entry)))
             }
-            Plan::Public | Plan::AskUser => None,
+            Plan::AskUser => None,
         }
     }
 
@@ -724,37 +707,22 @@ impl PrivateDetails {
         Self { setting, line }
     }
 
-    /// The half without private lookups: transactions the wallet can explain itself, and those
-    /// the setting lets it ask its own server for. `scanned` is the height up to which it knows
-    /// its shielded part of them.
+    /// The half without lookups: transactions the wallet can explain itself. `scanned` is the
+    /// height up to which it knows its shielded part of them.
     pub(crate) async fn settle(
         &self,
-        network: &Network,
         connection: &mut SqliteConnection,
-        client: &mut Client,
         account: u32,
         scanned: u32,
     ) -> Result<()> {
         self.retry_unexplained(connection).await?;
-        let keys = Keys::load(connection, account).await?;
-        let known_to = own_addresses_known_to(connection, account).await?;
-        let mut public = vec![];
         for id in missing(connection, account, scanned).await? {
             let Some(tx) = MissingTx::load(connection, id).await? else {
                 continue;
             };
-            let done = tx.explains_itself();
-            store_summary(connection, id, done).await?;
-            // Until then an address of the wallet's own may turn up in it.
-            let settled = tx.height <= known_to;
-            if !done && settled && tx.plan(self.setting.mode(), &keys) == Plan::Public {
-                public.push((id, tx.txid.to_vec()));
-            }
+            store_summary(connection, id, tx.explains_itself()).await?;
         }
-        match self.setting.uncovered_tx_query() {
-            Some(query) => fetch_each(network, connection, client, account, &query, &public).await,
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// The private half. A lookup that fails is left for the next pass and does not fail this one.
@@ -786,7 +754,6 @@ impl PrivateDetails {
         let deadline = Instant::now() + PASS_TIME;
         for &account in accounts {
             let keys = Keys::load(connection, account).await?;
-            let mut uncovered = false;
             for id in missing(connection, account, scanned).await? {
                 if Instant::now() >= deadline {
                     return Ok(());
@@ -794,7 +761,7 @@ impl PrivateDetails {
                 let Some(tx) = MissingTx::load(connection, id).await? else {
                     continue;
                 };
-                let plan = tx.plan(self.setting.mode(), &keys);
+                let plan = tx.plan(&keys);
                 let found = tokio::select! {
                     biased;
                     _ = self.line.cancel.cancelled() => return Ok(()),
@@ -803,16 +770,9 @@ impl PrivateDetails {
                 };
                 match found {
                     None => {}
-                    Some(Ok(found)) => {
-                        tx.store(connection, account, &found).await?;
-                        uncovered |= found.incomplete == Some(PirData::PublicOnly);
-                    }
+                    Some(Ok(found)) => tx.store(connection, account, &found).await?,
                     Some(Err(failure)) => record_failure(connection, id, &failure).await?,
                 }
-            }
-            if uncovered {
-                self.settle(network, connection, client, account, scanned)
-                    .await?;
             }
         }
         Ok(())
@@ -860,27 +820,6 @@ async fn missing(
     Ok(ids)
 }
 
-/// The height up to which every transparent address of the account is known and read.
-async fn own_addresses_known_to(connection: &mut SqliteConnection, account: u32) -> Result<u32> {
-    if !has_pool(&mut *connection, account, 0).await? {
-        return Ok(u32::MAX);
-    }
-    if !read_transparent_coverage(connection, account)
-        .await?
-        .certified
-    {
-        return Ok(0);
-    }
-    let checked: Option<u32> = sqlx::query_scalar(
-        "SELECT MIN(COALESCE(checked_height, 0)) FROM transparent_address_accounts
-        WHERE account = ? AND scope = 2",
-    )
-    .bind(account)
-    .fetch_one(connection)
-    .await?;
-    Ok(checked.unwrap_or(u32::MAX))
-}
-
 /// The account's transactions without details, and why. Empty in public mode, where the next pass
 /// asks for them itself.
 pub(crate) async fn missing_reasons(
@@ -911,7 +850,7 @@ pub(crate) async fn missing_reasons(
         let reason = if tx.height > scanned {
             MissingReason::NotFetchedYet
         } else {
-            tx.reason(mode, &keys, failed)
+            tx.reason(&keys, failed)
         };
         reasons.insert(id, reason);
     }
@@ -1006,6 +945,7 @@ mod tests {
     use crate::db::tests::memory_db;
     use crate::db::write_transparent_coverage;
     use crate::lwd::CompactOrchardAction;
+    use crate::memo::fetch_each;
     use crate::net::pir::tests::recorded_compact;
     use crate::pay::plan_tests::{Asked, BroadcastReply, LookupReply, ScriptedServer};
     use crate::sync::tests::transaction_paying;
@@ -1013,7 +953,6 @@ mod tests {
     const HEIGHT: u32 = 3_700_000;
     const FIRST_POSITION: u32 = 100;
     const TX: [u8; 32] = [1; 32];
-    const PRIVATE: [PirMode; 2] = [PirMode::WhenPossible, PirMode::Always];
 
     fn stranger() -> FullViewingKey {
         FullViewingKey::from(&SpendingKey::from_bytes([7; 32]).unwrap())
@@ -1171,36 +1110,29 @@ mod tests {
                 .unwrap();
         }
 
-        fn details(&self, mode: PirMode) -> PrivateDetails {
+        fn details(&self) -> PrivateDetails {
             let coin = Coin::new(None)
-                .set_private_lookup(mode, self.server.clone())
+                .set_private_lookup(PirMode::On, self.server.clone())
                 .unwrap();
             let line = Line::new(&coin, self.cancel.clone());
             PrivateDetails::new(coin.private_lookup, line)
         }
 
         /// Both halves of a pass, as the sync runs them.
-        async fn pass(&mut self, mode: PirMode) {
-            self.settle(mode).await.unwrap();
-            self.search_pass(mode).await;
+        async fn pass(&mut self) {
+            self.settle().await;
+            self.search_pass().await;
         }
 
-        async fn settle(&mut self, mode: PirMode) -> Result<()> {
-            let mut client = self.lwd.client();
-            self.details(mode)
-                .settle(
-                    &Network::Main,
-                    &mut self.db,
-                    &mut client,
-                    self.account,
-                    HEIGHT,
-                )
-                .await
+        async fn settle(&mut self) {
+            let details = self.details();
+            let settled = details.settle(&mut self.db, self.account, HEIGHT).await;
+            settled.unwrap();
         }
 
-        async fn search_pass(&mut self, mode: PirMode) {
+        async fn search_pass(&mut self) {
             let mut client = self.lwd.client();
-            self.details(mode)
+            self.details()
                 .fetch_from(
                     &mut self.search,
                     &Network::Main,
@@ -1334,10 +1266,10 @@ mod tests {
             id_tx
         }
 
-        async fn plan(&mut self, mode: PirMode, id_tx: u32) -> Plan {
+        async fn plan(&mut self, id_tx: u32) -> Plan {
             let keys = Keys::load(&mut self.db, self.account).await.unwrap();
             let tx = MissingTx::load(&mut self.db, id_tx).await.unwrap();
-            tx.expect("without details").plan(mode, &keys)
+            tx.expect("without details").plan(&keys)
         }
 
         async fn reasons(&mut self, mode: PirMode) -> HashMap<u32, MissingReason> {
@@ -1430,35 +1362,19 @@ mod tests {
         let only = |data| vec![(0, 0, data)];
         let cases = [
             // An Ironwood note scanned before its place was kept.
-            (
-                "old note",
-                tx(&[3], &[], vec![]),
-                [Plan::Public, Plan::AskUser],
-            ),
-            (
-                "Sapling note",
-                tx(&[1], &[], vec![]),
-                [Plan::Public, Plan::AskUser],
-            ),
-            (
-                "Orchard note",
-                tx(&[2], &[], vec![]),
-                [Plan::Public, Plan::AskUser],
-            ),
-            (
-                "not kept",
-                tx(&[], &[3], vec![]),
-                [Plan::Public, Plan::AskUser],
-            ),
+            ("old note", tx(&[3], &[], vec![]), Plan::AskUser),
+            ("Sapling note", tx(&[1], &[], vec![]), Plan::AskUser),
+            ("Orchard note", tx(&[2], &[], vec![]), Plan::AskUser),
+            ("not kept", tx(&[], &[3], vec![]), Plan::AskUser),
             (
                 "Ironwood",
                 tx(&[3], &[3], vec![(3, 0, action())]),
-                [private(), private()],
+                private(),
             ),
             (
                 "migration",
                 tx(&[3], &[2], vec![(3, 0, action())]),
-                [private(), private()],
+                private(),
             ),
             (
                 "Sapling output",
@@ -1467,7 +1383,7 @@ mod tests {
                     &[3],
                     vec![(1, 0, PirData::PublicOnly), (3, 0, action())],
                 ),
-                [Plan::Public, Plan::AskUser],
+                Plan::AskUser,
             ),
             (
                 "pays transparent",
@@ -1476,7 +1392,7 @@ mod tests {
                     &[3],
                     vec![(0, 0, PirData::PublicOnly), (3, 0, action())],
                 ),
-                [Plan::Public, Plan::AskUser],
+                Plan::AskUser,
             ),
             (
                 "unexplained",
@@ -1485,38 +1401,29 @@ mod tests {
                     &[3],
                     vec![(0, 0, PirData::Unexplained), (3, 0, action())],
                 ),
-                [Plan::AskUser, Plan::AskUser],
+                Plan::AskUser,
             ),
-            (
-                "transparent",
-                tx(&[], &[0], vec![]),
-                [Plan::Display, Plan::Display],
-            ),
-            (
-                "with change",
-                tx(&[0], &[0], vec![]),
-                [Plan::Display, Plan::Display],
-            ),
+            ("transparent", tx(&[], &[0], vec![]), Plan::Display),
+            ("with change", tx(&[0], &[0], vec![]), Plan::Display),
             (
                 "looked up",
                 tx(&[], &[0], only(PirData::PublicOnly)),
-                [Plan::AskUser, Plan::AskUser],
+                Plan::AskUser,
             ),
             (
                 "shielding",
                 tx(&[3], &[0], vec![(3, 0, action())]),
-                [Plan::AskUser, Plan::AskUser],
+                Plan::AskUser,
             ),
             (
                 "unshielding",
                 tx(&[0], &[3], vec![(3, 0, action())]),
-                [Plan::AskUser, Plan::AskUser],
+                Plan::AskUser,
             ),
         ];
         for (name, tx, expected) in cases {
             let keys = Keys::default();
-            assert_eq!(tx.plan(PirMode::Off, &keys), Plan::Public, "{name}");
-            assert_eq!(PRIVATE.map(|mode| tx.plan(mode, &keys)), expected, "{name}");
+            assert_eq!(tx.plan(&keys), expected, "{name}");
         }
     }
 
@@ -1555,8 +1462,8 @@ mod tests {
         let received = seal(1, &wallet.ours, 70_000, None, "thanks", shape);
         let id_tx = wallet.scanned(TX, &[], &[(&received, true)]).await;
 
-        wallet.pass(PirMode::Always).await;
-        wallet.pass(PirMode::Always).await;
+        wallet.pass().await;
+        wallet.pass().await;
 
         let expected = (10_000, Some(1), 70_000, Some(HEIGHT + 40), true);
         assert_eq!(wallet.summary(id_tx).await, expected);
@@ -1570,7 +1477,7 @@ mod tests {
         let mut wallet = Wallet::new().await;
         let received = seal(1, &wallet.ours, 70_000, None, "", Shape::default());
         let id_tx = wallet.scanned(TX, &[], &[(&received, true)]).await;
-        let plan = wallet.plan(PirMode::Always, id_tx).await;
+        let plan = wallet.plan(id_tx).await;
         assert!(matches!(plan, Plan::Private(_)), "{plan:?}");
 
         sqlx::query("UPDATE notes SET value = value + 1")
@@ -1578,7 +1485,7 @@ mod tests {
             .await
             .unwrap();
 
-        let plan = wallet.plan(PirMode::Always, id_tx).await;
+        let plan = wallet.plan(id_tx).await;
         assert_eq!(plan, Plan::AskUser);
     }
 
@@ -1619,11 +1526,11 @@ mod tests {
         let position = u64::from(FIRST_POSITION * id_tx);
         wallet.search.records.insert(position, forged.record);
 
-        wallet.pass(PirMode::WhenPossible).await;
+        wallet.pass().await;
 
         assert!(!wallet.summary(id_tx).await.4);
         assert_eq!(wallet.memos().await, []);
-        let reasons = wallet.reasons(PirMode::WhenPossible).await;
+        let reasons = wallet.reasons(PirMode::On).await;
         assert_eq!(reasons, HashMap::from([(id_tx, MissingReason::Failed)]));
         assert_eq!(
             wallet.lwd.asked(),
@@ -1632,9 +1539,9 @@ mod tests {
         );
 
         wallet.search.records.insert(position, received.record);
-        wallet.pass(PirMode::WhenPossible).await;
+        wallet.pass().await;
         assert!(wallet.summary(id_tx).await.4);
-        assert_eq!(wallet.reasons(PirMode::WhenPossible).await, HashMap::new());
+        assert_eq!(wallet.reasons(PirMode::On).await, HashMap::new());
     }
 
     #[tokio::test]
@@ -1653,7 +1560,7 @@ mod tests {
         let spends = [(3, 60_000), (2, 40_000)];
         let id_tx = wallet.scanned(TX, &spends, &actions).await;
 
-        wallet.pass(PirMode::WhenPossible).await;
+        wallet.pass().await;
 
         let expected = (3_000, Some(2), -38_000, Some(HEIGHT + 40), true);
         assert_eq!(wallet.summary(id_tx).await, expected);
@@ -1684,7 +1591,7 @@ mod tests {
             let actions = [(&paid, false), (&change, true)];
             let id_tx = wallet.scanned(TX, &[(3, 1_000_000)], &actions).await;
 
-            wallet.pass(PirMode::Always).await;
+            wallet.pass().await;
 
             let done = wallet.summary(id_tx).await.4;
             assert_eq!(done, believed, "{fee}, {pays_transparent}");
@@ -1706,8 +1613,8 @@ mod tests {
         let actions = [(&read, false), (&hidden, false), (&change, true)];
         let id_tx = wallet.scanned(TX, &[(3, 100_000)], &actions).await;
 
-        wallet.pass(PirMode::WhenPossible).await;
-        wallet.pass(PirMode::WhenPossible).await;
+        wallet.pass().await;
+        wallet.pass().await;
 
         assert_eq!(
             wallet.summary(id_tx).await,
@@ -1720,54 +1627,37 @@ mod tests {
         );
         assert_eq!(wallet.search.record_lookups, 1);
         assert_eq!(wallet.lwd.asked(), []);
-        let reasons = wallet.reasons(PirMode::WhenPossible).await;
+        let reasons = wallet.reasons(PirMode::On).await;
         assert_eq!(reasons, HashMap::from([(id_tx, MissingReason::PublicOnly)]));
 
         let better = seal(2, &stranger(), 35_000, Some(&ours), "", shape);
         let position = u64::from(FIRST_POSITION * id_tx + 1);
         wallet.search.records.insert(position, better.record);
         wallet.server = "https://other.example".to_string();
-        wallet.pass(PirMode::WhenPossible).await;
+        wallet.pass().await;
         let expected = (5_000, Some(2), -60_000, Some(HEIGHT + 40), true);
         assert_eq!(wallet.summary(id_tx).await, expected);
         assert_eq!(wallet.outputs(id_tx).await.len(), 2);
     }
 
     #[tokio::test]
-    async fn fetch_payment_that_also_pays_transparent_goes_public_only_when_allowed() {
-        for (mode, asked) in [
-            (PirMode::WhenPossible, vec![Asked::Transaction(TX.to_vec())]),
-            (PirMode::Always, vec![]),
-        ] {
-            let mut wallet = Wallet::new().await;
-            let shape = Shape {
-                fee: Some(5_000),
-                pays_transparent: true,
-            };
-            let change = seal(1, &wallet.ours, 40_000, None, "", shape);
-            let id_tx = wallet
-                .scanned(TX, &[(3, 100_000)], &[(&change, true)])
-                .await;
-            wallet.lwd.answer_lookup(&TX, LookupReply::NotFound);
-            wallet.settle(mode).await.unwrap();
+    async fn fetch_payment_that_also_pays_transparent_is_left_to_the_user() {
+        let mut wallet = Wallet::new().await;
+        let shape = Shape {
+            fee: Some(5_000),
+            pays_transparent: true,
+        };
+        let change = seal(1, &wallet.ours, 40_000, None, "", shape);
+        let id_tx = wallet
+            .scanned(TX, &[(3, 100_000)], &[(&change, true)])
+            .await;
 
-            let mut client = wallet.lwd.client();
-            let result = wallet
-                .details(mode)
-                .fetch_from(
-                    &mut wallet.search,
-                    &Network::Main,
-                    &mut wallet.db,
-                    &mut client,
-                    &[wallet.account],
-                    HEIGHT,
-                )
-                .await;
+        wallet.pass().await;
 
-            assert_eq!(result.is_err(), mode == PirMode::WhenPossible, "{mode:?}");
-            assert_eq!(wallet.lwd.asked(), asked, "{mode:?}");
-            assert_eq!(wallet.pending(id_tx).await, [(0, 0), (3, 0)], "{mode:?}");
-        }
+        assert_eq!(wallet.lwd.asked(), []);
+        assert_eq!(wallet.pending(id_tx).await, [(0, 0), (3, 0)]);
+        let reasons = wallet.reasons(PirMode::On).await;
+        assert_eq!(reasons, HashMap::from([(id_tx, MissingReason::PublicOnly)]));
     }
 
     fn entry(inputs: u32, outputs: &[(u64, AddressKind, u8)], count: u32) -> DisplayEntry {
@@ -1812,7 +1702,7 @@ mod tests {
         ];
         wallet.search.entries.insert(TX, entry(1, &paid, 2));
 
-        wallet.pass(PirMode::Always).await;
+        wallet.pass().await;
 
         let p2sh = TransparentAddress::ScriptHash([2; 20]).encode(&Network::Main);
         let expected = [(0, 0, 50_000, p2pkh(1)), (0, 1, 20_000, p2sh)];
@@ -1853,13 +1743,13 @@ mod tests {
             let id_tx = wallet.transparent_payment().await;
             wallet.search.entries.insert(TX, entry);
 
-            wallet.pass(PirMode::WhenPossible).await;
-            wallet.pass(PirMode::WhenPossible).await;
+            wallet.pass().await;
+            wallet.pass().await;
 
             assert_eq!(wallet.outputs(id_tx).await.len(), kept, "{name}");
             assert_eq!(wallet.search.display_lookups, [TX], "{name}");
             assert_eq!(wallet.lwd.asked(), [], "{name}");
-            let reasons = wallet.reasons(PirMode::WhenPossible).await;
+            let reasons = wallet.reasons(PirMode::On).await;
             let expected = MissingReason::RecipientPublicOnly;
             assert_eq!(reasons, HashMap::from([(id_tx, expected)]), "{name}");
         }
@@ -1881,70 +1771,48 @@ mod tests {
             let id_tx = wallet.transparent_payment().await;
             wallet.search.entries.insert(TX, entry);
 
-            wallet.pass(PirMode::Always).await;
+            wallet.pass().await;
 
             assert_eq!(wallet.outputs(id_tx).await, [], "{name}");
             let expected = (10_000, Some(2), -80_000, None, false);
             assert_eq!(wallet.summary(id_tx).await, expected, "{name}");
-            assert_eq!(wallet.plan(PirMode::Always, id_tx).await, Plan::AskUser);
+            assert_eq!(wallet.plan(id_tx).await, Plan::AskUser);
 
             wallet.server = "https://other.example".to_string();
-            wallet.settle(PirMode::Always).await.unwrap();
-            let plan = wallet.plan(PirMode::Always, id_tx).await;
+            wallet.settle().await;
+            let plan = wallet.plan(id_tx).await;
             assert_eq!(plan, Plan::Display, "{name}");
         }
     }
 
     #[tokio::test]
-    async fn settle_transparent_receive_and_self_transfer_miss_nothing_in_every_mode() {
-        for mode in PRIVATE {
-            let mut wallet = Wallet::new().await;
-            let received = wallet.insert_tx([2; 32], 0).await;
-            wallet.receive(received, 0, 50_000).await;
-            let to_itself = wallet.insert_tx([3; 32], 10_000).await;
-            wallet.spend(to_itself, 0, 80_000).await;
-            wallet.receive(to_itself, 0, 70_000).await;
-            assert_eq!(wallet.reasons(mode).await, HashMap::new(), "{mode:?}");
+    async fn settle_transparent_receive_and_self_transfer_miss_nothing() {
+        let mut wallet = Wallet::new().await;
+        let received = wallet.insert_tx([2; 32], 0).await;
+        wallet.receive(received, 0, 50_000).await;
+        let to_itself = wallet.insert_tx([3; 32], 10_000).await;
+        wallet.spend(to_itself, 0, 80_000).await;
+        wallet.receive(to_itself, 0, 70_000).await;
+        assert_eq!(wallet.reasons(PirMode::On).await, HashMap::new());
 
-            wallet.settle(mode).await.unwrap();
+        wallet.settle().await;
 
-            assert_eq!(wallet.reasons(mode).await, HashMap::new(), "{mode:?}");
-            assert_eq!(wallet.summary(received).await.2, 50_000);
-            assert_eq!(wallet.summary(to_itself).await.2, -10_000);
-            assert_eq!(wallet.lwd.asked(), []);
-        }
+        assert_eq!(wallet.reasons(PirMode::On).await, HashMap::new());
+        assert_eq!(wallet.summary(received).await.2, 50_000);
+        assert_eq!(wallet.summary(to_itself).await.2, -10_000);
+        assert_eq!(wallet.lwd.asked(), []);
     }
 
     #[tokio::test]
-    async fn settle_uncovered_transaction_is_asked_for_only_when_own_addresses_are_known() {
-        let asked = vec![Asked::Transaction(TX.to_vec())];
-        let unread = "UPDATE transparent_address_accounts SET checked_height = checked_height - 1
-            WHERE scope = 2 AND dindex = 0";
-        let uncertain = "DELETE FROM props WHERE key LIKE 'tcov_certified%'";
-        for (name, mode, change, expected) in [
-            ("known", PirMode::WhenPossible, None, asked),
-            ("always", PirMode::Always, None, vec![]),
-            ("not read yet", PirMode::WhenPossible, Some(unread), vec![]),
-            (
-                "no certificate",
-                PirMode::WhenPossible,
-                Some(uncertain),
-                vec![],
-            ),
-        ] {
-            let mut wallet = Wallet::new().await;
-            if let Some(change) = change {
-                let changed = sqlx::query(change).execute(&mut wallet.db).await.unwrap();
-                assert_eq!(changed.rows_affected(), 1, "{name}");
-            }
-            wallet.scanned(TX, &[(3, 80_000)], &[]).await;
+    async fn pass_uncovered_transaction_is_left_to_the_user() {
+        let mut wallet = Wallet::new().await;
+        let id_tx = wallet.scanned(TX, &[(3, 80_000)], &[]).await;
 
-            // The scripted server does not have it, which is the pass's failure.
-            let result = wallet.settle(mode).await;
+        wallet.pass().await;
 
-            assert_eq!(result.is_err(), !expected.is_empty(), "{name}");
-            assert_eq!(wallet.lwd.asked(), expected, "{name}");
-        }
+        assert_eq!(wallet.lwd.asked(), []);
+        let reasons = wallet.reasons(PirMode::On).await;
+        assert_eq!(reasons, HashMap::from([(id_tx, MissingReason::PublicOnly)]));
     }
 
     #[tokio::test]
@@ -1957,7 +1825,7 @@ mod tests {
             .await
             .unwrap();
 
-        wallet.pass(PirMode::Always).await;
+        wallet.pass().await;
 
         assert!(!wallet.summary(id_tx).await.4);
     }
@@ -1972,7 +1840,7 @@ mod tests {
         let mut client = wallet.lwd.client();
 
         wallet
-            .details(PirMode::WhenPossible)
+            .details()
             .fetch(
                 &Network::Main,
                 &mut wallet.db,
@@ -1983,7 +1851,7 @@ mod tests {
             .await
             .expect("the pass goes on");
 
-        let reasons = wallet.reasons(PirMode::WhenPossible).await;
+        let reasons = wallet.reasons(PirMode::On).await;
         let failed = [ironwood, transparent].map(|id| (id, MissingReason::Failed));
         assert_eq!(reasons, HashMap::from(failed));
         assert_eq!(wallet.lwd.asked(), []);
@@ -2019,7 +1887,7 @@ mod tests {
         wallet.search.records.remove(&broken);
 
         for lookups in 1..=3 {
-            wallet.pass(PirMode::Always).await;
+            wallet.pass().await;
             assert_eq!(wallet.search.record_lookups, lookups);
         }
 
@@ -2037,7 +1905,7 @@ mod tests {
 
         assert_eq!(wallet.reasons(PirMode::Off).await, HashMap::new());
         assert_eq!(
-            wallet.reasons(PirMode::Always).await,
+            wallet.reasons(PirMode::On).await,
             HashMap::from([(id_tx, MissingReason::NotFetchedYet)])
         );
     }
@@ -2054,7 +1922,7 @@ mod tests {
             (HEIGHT, MissingReason::PublicOnly),
         ] {
             wallet.scanned_to(scanned).await;
-            let reasons = wallet.reasons(PirMode::Always).await;
+            let reasons = wallet.reasons(PirMode::On).await;
             assert_eq!(reasons, HashMap::from([(id_tx, reason)]), "{scanned}");
         }
     }
@@ -2068,10 +1936,8 @@ mod tests {
             wallet.receive(id_tx, to, 70_000).await;
             wallet.scanned_to(HEIGHT).await;
 
-            for mode in PRIVATE {
-                let reasons = wallet.reasons(mode).await;
-                assert_eq!(reasons, HashMap::new(), "{from} to {to}, {mode:?}");
-            }
+            let reasons = wallet.reasons(PirMode::On).await;
+            assert_eq!(reasons, HashMap::new(), "{from} to {to}");
         }
     }
 
@@ -2089,10 +1955,10 @@ mod tests {
         let id_tx = wallet.transparent_payment().await;
         wallet.cancel.cancel();
 
-        wallet.search_pass(PirMode::Always).await;
+        wallet.search_pass().await;
 
         assert_eq!(wallet.search.display_lookups, [] as [[u8; 32]; 0]);
-        let reasons = wallet.reasons(PirMode::Always).await;
+        let reasons = wallet.reasons(PirMode::On).await;
         assert_eq!(
             reasons,
             HashMap::from([(id_tx, MissingReason::NotFetchedYet)])
@@ -2128,7 +1994,7 @@ mod tests {
     async fn fetch_ends_when_the_setting_changes() {
         let mut wallet = Wallet::new().await;
         wallet.transparent_payment().await;
-        let details = wallet.details(PirMode::Always);
+        let details = wallet.details();
         let mut client = wallet.lwd.client();
         let accounts = [wallet.account];
         let mut silent = Silent(details.setting.clone());
@@ -2147,16 +2013,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settle_after_the_setting_changed_touches_no_transaction() {
+    async fn fetch_each_after_the_setting_changed_touches_no_transaction() {
         let mut wallet = Wallet::new().await;
         for txid in [TX, [2; 32]] {
             wallet.scanned(txid, &[(3, 80_000)], &[]).await;
         }
-        let details = wallet.details(PirMode::WhenPossible);
-        let query = details.setting.uncovered_tx_query().unwrap();
-        details
-            .setting
-            .changed(&Network::Main, PirMode::Always, &wallet.server)
+        let off = PrivateLookup::default();
+        let query = off.tx_query().unwrap();
+        off.changed(&Network::Main, PirMode::On, &wallet.server)
             .unwrap();
         let mut client = wallet.lwd.client();
         let txs = [(1, TX.to_vec()), (2, vec![2; 32])];

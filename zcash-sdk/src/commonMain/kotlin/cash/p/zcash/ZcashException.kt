@@ -36,9 +36,8 @@ public class ZcashException(
 
     /** Set when a private lookup failed. */
     public val privateLookupFailure: PrivateLookupFailure?
-        get() = PRIVATE_LOOKUP_MARKER.find(message.orEmpty())?.destructured?.let { (code, way) ->
-            PrivateLookupFailureReason.entries.firstOrNull { it.code == code }
-                ?.let { reason -> PrivateLookupFailure(reason, canGoPublic = way == "public") }
+        get() = refusalCode(PRIVATE_LOOKUP_MARKER)?.let { code ->
+            PrivateLookupFailure.entries.firstOrNull { it.code == code }
         }
 
     /** Set when ZIP 219 rejected a Sapling deposit at or after NU8 activation. */
@@ -75,7 +74,7 @@ public class ZcashException(
 private val EXTERNAL_SIGNING_MARKER = Regex("""\[external-signing:([a-z-]+)]""")
 
 /** Only at the start: elsewhere in the text it could be the word of a server that wants to be asked in public. */
-private val PRIVATE_LOOKUP_MARKER = Regex("""^\[private-lookup:([a-z-]+):(public|private)]""")
+private val PRIVATE_LOOKUP_MARKER = Regex("""^\[private-lookup:([a-z-]+)]""")
 private val TEX_MARKER = Regex("""\[tex:([a-z-]+)]""")
 
 /** Starts the tail the native side appends to a database error. */

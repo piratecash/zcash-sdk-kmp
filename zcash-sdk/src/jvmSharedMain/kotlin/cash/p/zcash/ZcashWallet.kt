@@ -393,8 +393,7 @@ public class ZcashWallet private constructor(
     /**
      * The user's agreement to look addresses up in public, to pass to one [sync] and the address
      * discovery around it. Get it when the user agrees and drop it afterwards. `null` when there is
-     * nothing to agree to: lookups are public already ([PrivateLookupMode.OFF]) or never may be
-     * ([PrivateLookupMode.ALWAYS]).
+     * nothing to agree to: lookups are public already ([PrivateLookupMode.OFF]).
      */
     public suspend fun publicLookupConsent(): PublicLookupConsent? =
         withNative { ZcashJni.publicLookupConsent(handle) }.takeIf { it != NO_CONSENT }?.let(::PublicLookupConsent)
@@ -898,8 +897,9 @@ public class ZcashWallet private constructor(
      * An empty [accountIds] is nothing to do and completes as [SyncState.Synced].
      *
      * With [publicLookup] this sync asks the wallet's server about addresses in public, once: collected
-     * again, or after the setting has changed, the lookup is private. A failed private lookup
-     * ends the sync before shielded blocks are scanned, see [ZcashException.privateLookupFailure].
+     * again, or after the setting has changed, the lookup is private. A failed private
+     * lookup of addresses ends the sync before shielded blocks are scanned, see
+     * [ZcashException.privateLookupFailure].
      */
     public fun sync(
         accountIds: List<Int>,

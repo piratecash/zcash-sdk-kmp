@@ -1231,7 +1231,7 @@ mod tests {
         let mainnet = Coin::new(Some(0));
         let private = mainnet
             .clone()
-            .set_private_lookup(PirMode::Always, "https://pir.example".to_string())
+            .set_private_lookup(PirMode::On, "https://pir.example".to_string())
             .expect("valid on Mainnet");
 
         assert!(private.open_database(path.clone(), None).await.is_err());

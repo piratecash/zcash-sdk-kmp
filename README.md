@@ -61,8 +61,7 @@ the recipient, memo and fee of its transactions, so a server is asked. `PrivateL
 | Mode | Addresses | Transaction details |
 |---|---|---|
 | `OFF` (default) | the wallet's server, by address | the wallet's server, by txid |
-| `WHEN_POSSIBLE` | the search server, privately | privately; by txid when only that can get them |
-| `ALWAYS` | the search server, privately | privately or not at all |
+| `ON` | the search server, privately | privately or not at all |
 
 The search server (`PrivateLookupConfig.url`) answers through private information retrieval (PIR):
 
@@ -73,12 +72,13 @@ The search server (`PrivateLookupConfig.url`) answers through private informatio
   recipients of transparent transactions right. Shielded details are checked against the wallet's
   keys, and the blocks against the chain of the wallet's own server.
 
-A failed private lookup is never replaced by a public one. The sync ends with
-`ZcashException.privateLookupFailure`; in `WHEN_POSSIBLE` the user can agree to public lookups for
-one sync, see `ZcashWallet.publicLookupConsent`. `Transaction.missingDetails` says why a transaction
-has no details, and `fetchDetailsPublicly` asks for those of one transaction in public.
+A failed private lookup is never replaced by a public one. When the addresses cannot be looked up,
+the sync ends with `ZcashException.privateLookupFailure`; the user can agree to public address
+lookups for one sync, see `ZcashWallet.publicLookupConsent`. A failed lookup of details does not end
+it: `Transaction.missingDetails` says why a transaction has none, and `fetchDetailsPublicly` asks
+for those of one transaction in public.
 
-Private modes are for Mainnet only. What was looked up is kept, encrypted, in the directory
+The private lookup is for Mainnet only. What was looked up is kept, encrypted, in the directory
 `<database>.pir`: delete it together with the database.
 
 ## Demo app

@@ -46,10 +46,8 @@ pub enum PirMode {
     /// The wallet's own server is asked by address and transaction id.
     #[default]
     Off,
-    /// Privately; publicly only what no private lookup covers.
-    WhenPossible,
-    /// Privately or not at all.
-    Always,
+    /// Privately; publicly only what the user agrees to.
+    On,
 }
 
 /// Every change of any wallet's setting gets its own number, so leave given under one setting
@@ -127,9 +125,9 @@ impl PrivateLookup {
         &self.replaced
     }
 
-    /// `None` where the user has nothing to agree to: lookups are public already, or never may be.
+    /// `None` where the user has nothing to agree to: lookups are public already.
     pub fn consent(&self) -> Option<PublicLookupConsent> {
-        (self.mode == PirMode::WhenPossible).then_some(PublicLookupConsent(self.generation))
+        (self.mode == PirMode::On).then_some(PublicLookupConsent(self.generation))
     }
 
     pub(crate) fn address_query(
@@ -144,22 +142,9 @@ impl PrivateLookup {
         (self.mode == PirMode::Off).then(|| PublicTxQuery(self.leave()))
     }
 
-    /// For the transactions no private lookup covers.
-    pub(crate) fn uncovered_tx_query(&self) -> Option<PublicTxQuery> {
-        (self.mode != PirMode::Always).then(|| PublicTxQuery(self.leave()))
-    }
-
     /// For the one transaction the user agreed to show the wallet's server.
     pub(crate) fn agreed_tx_query(&self) -> PublicTxQuery {
         PublicTxQuery(self.leave())
-    }
-
-    pub(crate) fn failed(&self, kind: LookupFailure, detail: String) -> PrivateLookupFailed {
-        PrivateLookupFailed {
-            kind,
-            can_go_public: self.mode == PirMode::WhenPossible,
-            detail,
-        }
     }
 
     fn leave(&self) -> Leave {
@@ -284,11 +269,9 @@ impl LookupFailure {
 /// The search server failed and nothing was asked in public instead. The bridge reads the tag at
 /// the start of the text.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("[private-lookup:{}:{}] {detail}", .kind.as_str(), if *.can_go_public { "public" } else { "private" })]
+#[error("[private-lookup:{}] {detail}", .kind.as_str())]
 pub struct PrivateLookupFailed {
     pub kind: LookupFailure,
-    /// The user may agree to a public lookup instead.
-    pub can_go_public: bool,
     pub detail: String,
 }
 
@@ -692,10 +675,8 @@ pub(crate) mod tests {
     #[test]
     fn changed_private_mode_outside_mainnet_is_refused() {
         for network in [Network::Test, local_network_with_nu8(300)] {
-            for mode in [PirMode::WhenPossible, PirMode::Always] {
-                let changed = PrivateLookup::default().changed(&network, mode, DEFAULT_SERVER);
-                assert!(changed.is_err(), "{mode:?}");
-            }
+            let changed = PrivateLookup::default().changed(&network, PirMode::On, DEFAULT_SERVER);
+            assert!(changed.is_err());
             assert!(PrivateLookup::default()
                 .changed(&network, PirMode::Off, DEFAULT_SERVER)
                 .is_ok());
@@ -707,7 +688,7 @@ pub(crate) mod tests {
         let off = PrivateLookup::default();
 
         assert!(off
-            .changed(&Network::Main, PirMode::Always, "http://pir.example")
+            .changed(&Network::Main, PirMode::On, "http://pir.example")
             .is_err());
         assert!(off
             .changed(&Network::Main, PirMode::Off, "http://pir.example")
@@ -717,49 +698,40 @@ pub(crate) mod tests {
     #[test]
     fn address_query_needs_no_consent_only_when_off() {
         assert!(lookup(PirMode::Off).address_query(None).is_some());
-        assert!(lookup(PirMode::WhenPossible).address_query(None).is_none());
-        assert!(lookup(PirMode::Always).address_query(None).is_none());
+        assert!(lookup(PirMode::On).address_query(None).is_none());
     }
 
     #[test]
-    fn consent_is_offered_only_when_possible() {
+    fn consent_is_offered_only_when_on() {
         assert_eq!(lookup(PirMode::Off).consent(), None);
-        assert_eq!(lookup(PirMode::Always).consent(), None);
-        assert!(lookup(PirMode::WhenPossible).consent().is_some());
+        assert!(lookup(PirMode::On).consent().is_some());
     }
 
     #[test]
-    fn address_query_with_consent_is_given_when_possible_and_never_with_always() {
-        let when_possible = lookup(PirMode::WhenPossible);
-        assert!(when_possible
-            .address_query(when_possible.consent())
-            .is_some());
+    fn consent_gives_addresses_and_no_transaction() {
+        let on = lookup(PirMode::On);
 
-        let always = lookup(PirMode::Always);
-        let own_number = Some(PublicLookupConsent(always.generation));
-        assert!(always.address_query(own_number).is_none());
+        assert!(on.address_query(on.consent()).is_some());
+        assert!(on.tx_query().is_none());
     }
 
     #[test]
     fn address_query_consent_of_an_earlier_or_another_setting_does_not_count() {
-        let first = lookup(PirMode::WhenPossible);
+        let first = lookup(PirMode::On);
         let consent = first.consent();
         let back_again = first
-            .changed(&Network::Main, PirMode::Always, DEFAULT_SERVER)
-            .and_then(|s| s.changed(&Network::Main, PirMode::WhenPossible, DEFAULT_SERVER))
+            .changed(&Network::Main, PirMode::Off, DEFAULT_SERVER)
+            .and_then(|s| s.changed(&Network::Main, PirMode::On, DEFAULT_SERVER))
             .expect("valid setting");
 
         assert!(back_again.address_query(consent).is_none());
-        assert!(lookup(PirMode::WhenPossible)
-            .address_query(consent)
-            .is_none());
+        assert!(lookup(PirMode::On).address_query(consent).is_none());
     }
 
     #[test]
     fn tx_query_is_given_only_when_off() {
         assert!(lookup(PirMode::Off).tx_query().is_some());
-        assert!(lookup(PirMode::WhenPossible).tx_query().is_none());
-        assert!(lookup(PirMode::Always).tx_query().is_none());
+        assert!(lookup(PirMode::On).tx_query().is_none());
     }
 
     #[test]
@@ -771,10 +743,10 @@ pub(crate) mod tests {
         assert!(addresses.check().is_ok() && transactions.check().is_ok());
 
         let coin = coin
-            .set_private_lookup(PirMode::Always, DEFAULT_SERVER.to_string())
+            .set_private_lookup(PirMode::On, DEFAULT_SERVER.to_string())
             .expect("valid setting");
 
-        assert_eq!(coin.private_lookup.mode(), PirMode::Always);
+        assert_eq!(coin.private_lookup.mode(), PirMode::On);
         assert!(addresses.check().is_err());
         assert!(transactions.check().is_err());
         // The old copy still says Off, and what it gives is void from the start.
@@ -789,7 +761,7 @@ pub(crate) mod tests {
 
         assert!(coin
             .clone()
-            .set_private_lookup(PirMode::Always, "http://pir.example".to_string())
+            .set_private_lookup(PirMode::On, "http://pir.example".to_string())
             .is_err());
 
         assert!(query.check().is_ok());
@@ -802,29 +774,21 @@ pub(crate) mod tests {
             .address_query(None)
             .expect("off");
 
-        lookup(PirMode::Always);
+        lookup(PirMode::On);
 
         assert!(query.check().is_ok());
     }
 
     #[test]
     fn private_lookup_failed_text_starts_with_the_tag() {
-        let failed = |kind, can_go_public| {
-            PrivateLookupFailed {
-                kind,
-                can_go_public,
-                detail: "timed out".to_string(),
-            }
-            .to_string()
+        let failed = PrivateLookupFailed {
+            kind: LookupFailure::UpdateNeeded,
+            detail: "timed out".to_string(),
         };
 
         assert_eq!(
-            failed(LookupFailure::Unreachable, true),
-            "[private-lookup:unreachable:public] timed out"
-        );
-        assert_eq!(
-            failed(LookupFailure::UpdateNeeded, false),
-            "[private-lookup:update-needed:private] timed out"
+            failed.to_string(),
+            "[private-lookup:update-needed] timed out"
         );
     }
 
@@ -1011,7 +975,7 @@ pub(crate) mod tests {
         let coin = Coin::new(None)
             .set_lwd(0, "https://zec.rocks".to_string())
             .expect("server")
-            .set_private_lookup(PirMode::Always, DEFAULT_SERVER.to_string())
+            .set_private_lookup(PirMode::On, DEFAULT_SERVER.to_string())
             .expect("setting");
         let network = coin.network();
         let mut lwd = coin.client().await.expect("client");

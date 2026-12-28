@@ -1736,11 +1736,7 @@ async fn fetch_details(
 ) -> Result<()> {
     for &account in accounts {
         match &lookups.details {
-            Some(private) => {
-                private
-                    .settle(network, connection, client, account, scanned)
-                    .await?
-            }
+            Some(private) => private.settle(connection, account, scanned).await?,
             None => {
                 let query = lookups.transactions.as_ref();
                 crate::memo::fetch_tx_details(network, connection, client, account, query).await?
@@ -14547,7 +14543,6 @@ mod private_pass_tests {
     const PARENT: [u8; 32] = [5; 32];
     const CHILD: [u8; 32] = [6; 32];
     const TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
-    const BOTH: [PirMode; 2] = [PirMode::WhenPossible, PirMode::Always];
 
     /// A wallet born at `START` and what its server and the search server know.
     struct Wallet {
@@ -14843,39 +14838,37 @@ mod private_pass_tests {
     }
 
     #[tokio::test]
-    async fn run_pass_private_modes_find_the_history_and_ask_the_wallets_server_nothing() {
+    async fn run_pass_private_mode_finds_the_history_and_asks_the_wallets_server_nothing() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        for mode in BOTH {
-            let wallet = Wallet::with_history(mode).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
 
-            let reached = wallet.pass(END).await.expect("pass");
+        let reached = wallet.pass(END).await.expect("pass");
 
-            assert_eq!(reached, END);
-            assert_eq!(
-                wallet.history().await,
-                [
-                    (
-                        RECEIVED.to_vec(),
-                        START + 10,
-                        streamed_time(START + 10),
-                        1_000,
-                        50_000,
-                        0
-                    ),
-                    (
-                        SPENT.to_vec(),
-                        START + 20,
-                        streamed_time(START + 20),
-                        2_000,
-                        0,
-                        -50_000
-                    ),
-                ]
-            );
-            assert_eq!(wallet.heights().await, [END]);
-            assert_eq!(wallet.marker(wallet.row.0).await, Some(END));
-            assert_eq!(wallet.world.lwd.asked(), [], "{mode:?}");
-        }
+        assert_eq!(reached, END);
+        assert_eq!(
+            wallet.history().await,
+            [
+                (
+                    RECEIVED.to_vec(),
+                    START + 10,
+                    streamed_time(START + 10),
+                    1_000,
+                    50_000,
+                    0
+                ),
+                (
+                    SPENT.to_vec(),
+                    START + 20,
+                    streamed_time(START + 20),
+                    2_000,
+                    0,
+                    -50_000
+                ),
+            ]
+        );
+        assert_eq!(wallet.heights().await, [END]);
+        assert_eq!(wallet.marker(wallet.row.0).await, Some(END));
+        assert_eq!(wallet.world.lwd.asked(), []);
     }
 
     #[tokio::test]
@@ -14900,23 +14893,21 @@ mod private_pass_tests {
                 }
             }),
         ];
-        for mode in BOTH {
-            let wallet = Wallet::with_history(mode).await;
-            for (kind, fault) in faults {
-                wallet.world.fail(fault);
-                for _ in 0..2 {
-                    assert_eq!(failure(wallet.pass(END).await), kind);
-                }
-                assert_eq!(wallet.world.lwd.asked(), [], "{mode:?} {kind:?}");
-                assert_eq!(wallet.heights().await, [START - 1]);
+        let wallet = Wallet::with_history(PirMode::On).await;
+        for (kind, fault) in faults {
+            wallet.world.fail(fault);
+            for _ in 0..2 {
+                assert_eq!(failure(wallet.pass(END).await), kind);
             }
+            assert_eq!(wallet.world.lwd.asked(), [], "{kind:?}");
+            assert_eq!(wallet.heights().await, [START - 1]);
         }
     }
 
     #[tokio::test]
     async fn run_pass_search_server_a_few_blocks_behind_stops_there_and_the_next_pass_goes_on() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         wallet.world.follow(END + 2, synthetic);
 
         let reached = wallet.pass(END + 2).await.expect("first");
@@ -14933,7 +14924,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_search_server_far_behind_fails_and_moves_nothing() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         wallet.world.follow(END + 50, synthetic);
 
         assert_eq!(failure(wallet.pass(END + 50).await), LookupFailure::Behind);
@@ -14944,7 +14935,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_failed_private_lookup_still_repairs_a_broken_off_pass_and_resends() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         let raw = wallet.kept_send().await;
         sqlx::query("UPDATE sync_heights SET height = ? WHERE pool = 0")
             .bind(START + 50)
@@ -14964,7 +14955,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_at_a_still_tip_still_resends() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.publish(END, vec![receive(START + 10, RECEIVED, 50_000)]);
         wallet.pass(END).await.expect("first");
         wallet.world.requests();
@@ -14979,33 +14970,31 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_private_details_that_failed_are_reported_and_asked_for_again() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        for mode in BOTH {
-            let wallet = Wallet::with_history(mode).await;
-            wallet.pass(END).await.expect("the pass is whole");
-            wallet.world.requests();
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.pass(END).await.expect("the pass is whole");
+        wallet.world.requests();
 
-            wallet.pass(END).await.expect("the pass is whole");
+        wallet.pass(END).await.expect("the pass is whole");
 
-            assert!(wallet.world.requests() > 0, "{mode:?}");
-            assert_eq!(wallet.world.lwd.asked(), [], "{mode:?}");
-            let reasons: Vec<_> = wallet
-                .listed()
-                .await
-                .into_iter()
-                .map(|tx| (tx.txid, tx.missing_details))
-                .collect();
-            let expected = [
-                (SPENT.to_vec(), Some(MissingReason::Failed)),
-                (RECEIVED.to_vec(), None),
-            ];
-            assert_eq!(reasons, expected, "{mode:?}");
-        }
+        assert!(wallet.world.requests() > 0);
+        assert_eq!(wallet.world.lwd.asked(), []);
+        let reasons: Vec<_> = wallet
+            .listed()
+            .await
+            .into_iter()
+            .map(|tx| (tx.txid, tx.missing_details))
+            .collect();
+        let expected = [
+            (SPENT.to_vec(), Some(MissingReason::Failed)),
+            (RECEIVED.to_vec(), None),
+        ];
+        assert_eq!(reasons, expected);
     }
 
     #[tokio::test]
     async fn run_pass_with_consent_asks_in_public_and_the_search_server_nothing() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::WhenPossible).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
         let consent = wallet.world.coin.private_lookup.consent();
         wallet.world.requests();
@@ -15022,7 +15011,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_cancelled_before_a_step_listens_asks_for_no_address() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        for mode in [PirMode::Off, PirMode::WhenPossible] {
+        for mode in [PirMode::Off, PirMode::On] {
             let wallet = Wallet::with_history(mode).await;
             let coin = &wallet.world.coin;
             wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
@@ -15040,7 +15029,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_with_consent_leaves_missing_details_to_a_private_pass() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::WhenPossible).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         wallet.pass(END).await.expect("first");
         sqlx::query("UPDATE transactions SET details = FALSE")
             .execute(&mut *wallet.connection().await)
@@ -15052,6 +15041,8 @@ mod private_pass_tests {
         let mut lookups = Lookups::new(coin, coin.private_lookup.consent());
         wallet.pass_with(END, &mut lookups).await.expect("pass");
         assert_eq!(wallet.world.requests(), 0);
+        let asked = wallet.world.lwd.asked();
+        assert!(!asked.iter().any(|a| matches!(a, Asked::Transaction(_))));
 
         wallet.pass(END).await.expect("a private pass");
         assert!(wallet.world.requests() > 0);
@@ -15060,7 +15051,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_with_consent_tex_payment_mined_unseen_is_listed_whole() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::WhenPossible).await;
+        let wallet = Wallet::new(PirMode::On).await;
         let TransparentReceiver::Legacy(ephemeral) = wallet.derived(2, 0).await else {
             panic!("a legacy address");
         };
@@ -15105,11 +15096,11 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_consent_from_before_a_setting_change_asks_nothing_in_public() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::WhenPossible).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         let coin = &wallet.world.coin;
         let mut lookups = Lookups::new(coin, coin.private_lookup.consent());
         coin.clone()
-            .set_private_lookup(PirMode::Always, wallet.world.url.clone())
+            .set_private_lookup(PirMode::On, wallet.world.url.clone())
             .expect("setting");
 
         let result = wallet.pass_with(END, &mut lookups).await;
@@ -15121,7 +15112,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_wallets_server_without_the_tip_fails_as_itself() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         wallet.world.lwd.lose_anchor(END);
 
         let error = wallet.pass(END).await.expect_err("no block");
@@ -15132,7 +15123,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn transparent_sync_chain_that_left_the_private_answer_is_not_written_down() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         let mut lookups = Lookups::new(&wallet.world.coin, None);
         let mut connection = wallet.connection().await;
         let mut client = wallet.world.lwd.client();
@@ -15174,7 +15165,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_reorg_in_the_scan_writes_the_private_history_again() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         wallet.world.lwd.fork_once_at(START + 60);
 
         let reached = wallet.pass(END).await.expect("pass");
@@ -15187,7 +15178,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_later_account_is_looked_up_from_its_own_height() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         sqlx::query("UPDATE accounts SET birth = ?")
             .bind(START + 15)
             .execute(&mut *wallet.connection().await)
@@ -15204,7 +15195,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_off_again_dates_what_private_passes_left_undated() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let mut wallet = Wallet::with_history(PirMode::Always).await;
+        let mut wallet = Wallet::with_history(PirMode::On).await;
         wallet.pass(END).await.expect("private");
         sqlx::query(
             "UPDATE transactions SET details = TRUE,
@@ -15243,7 +15234,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_account_of_a_transparent_key_knows_the_height_it_stopped_at() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::of(&transparent_only_tprv(), PirMode::Always).await;
+        let wallet = Wallet::of(&transparent_only_tprv(), PirMode::On).await;
         wallet.publish(END, history());
 
         wallet.pass(END).await.expect("pass");
@@ -15257,7 +15248,7 @@ mod private_pass_tests {
 
     #[tokio::test]
     async fn write_transparent_window_fee_known_already_is_kept() {
-        let wallet = Wallet::with_history(PirMode::Always).await;
+        let wallet = Wallet::with_history(PirMode::On).await;
         let mut connection = wallet.connection().await;
         let rows = |fee| WindowRows {
             transactions: vec![(vec![1; 32], START)],
@@ -15285,7 +15276,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_private_tex_payment_is_found_and_described_without_a_public_request() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.pays_tex(START + 50).await;
         let ephemeral = wallet.derived(2, 0).await;
         let events = vec![
@@ -15320,7 +15311,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_private_tex_payment_never_mined_fails_only_once_its_expiry_is_covered() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.pays_tex(END + 1 - DEFAULT_CONFIRMATIONS).await;
         let ephemeral = wallet.derived(2, 0).await;
         let parent = vec![(ephemeral, receive(START + 10, PARENT, 60_000))];
@@ -15345,7 +15336,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_private_tex_payment_is_not_failed_while_the_search_server_is_behind() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         let tip = END + 2;
         wallet.pays_tex(tip - DEFAULT_CONFIRMATIONS).await;
         let ephemeral = wallet.derived(2, 0).await;
@@ -15364,7 +15355,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_private_tex_output_spent_by_another_transaction_is_not_its_second_step() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.pays_tex(START + 50).await;
         let ephemeral = wallet.derived(2, 0).await;
         let events = vec![
@@ -15381,7 +15372,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn run_pass_private_restored_wallet_finds_ephemeral_addresses_past_its_first_gap() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         let used = 25;
         let mut events = vec![];
         for n in 0..used {
@@ -15426,7 +15417,7 @@ mod private_pass_tests {
             nu6_3_transaction(END, bundle, false)
         };
         let mut tables = vec![];
-        for mode in [PirMode::Off, PirMode::Always] {
+        for mode in [PirMode::Off, PirMode::On] {
             let wallet = Wallet::new(mode).await;
             let TransparentReceiver::Legacy(address) = wallet.receiver else {
                 panic!("a legacy address");
@@ -15453,7 +15444,7 @@ mod private_pass_tests {
 
             wallet.pass(END).await.expect("pass");
 
-            assert_eq!(server.asked().is_empty(), mode == PirMode::Always);
+            assert_eq!(server.asked().is_empty(), mode == PirMode::On);
             tables.push(wallet.tables().await);
         }
         assert!(tables[0].len() > 6, "{:?}", tables[0]);
@@ -15478,7 +15469,7 @@ mod private_pass_tests {
             .await
             .expect("one-time addresses checked");
 
-        wallet.world.set_mode(PirMode::Always);
+        wallet.world.set_mode(PirMode::On);
         assert_eq!(wallet.pass(END + 5).await.expect("behind"), END);
         assert_eq!(wallet.heights().await, [END + 5]);
         let checked: Vec<u32> = sqlx::query_scalar(
@@ -15505,7 +15496,7 @@ mod private_pass_tests {
                 .expect("nu8"),
         );
         let tip = nu8 + 99;
-        let mut wallet = Wallet::new(PirMode::Always).await;
+        let mut wallet = Wallet::new(PirMode::On).await;
         wallet.world.coin.url = "pq-refused-before-the-setting-was-on".to_string();
         crate::pq::refusing_servers().insert(wallet.world.coin.url.clone());
         let row =
@@ -15573,7 +15564,7 @@ mod private_pass_tests {
         let _serial = LOCK_TEST_SERIAL.lock().await;
         let uses = [(0, 3, 5), (0, 23, 7), (0, 45, 9), (1, 20, 11)];
         let mut found = vec![];
-        for mode in [PirMode::Off, PirMode::Always] {
+        for mode in [PirMode::Off, PirMode::On] {
             let wallet = Wallet::new(mode).await;
             wallet.synced_to(END).await;
             let server = &wallet.world.lwd;
@@ -15600,7 +15591,7 @@ mod private_pass_tests {
 
             assert_eq!(added.expect("walk"), 3);
             assert!(wallet.certified().await);
-            assert_eq!(server.asked().is_empty(), mode == PirMode::Always);
+            assert_eq!(server.asked().is_empty(), mode == PirMode::On);
             let history: Vec<_> = wallet
                 .history()
                 .await
@@ -15620,7 +15611,7 @@ mod private_pass_tests {
         let _serial = LOCK_TEST_SERIAL.lock().await;
         let mut requests = vec![];
         for concurrency in [1, 20] {
-            let wallet = Wallet::new(PirMode::Always).await;
+            let wallet = Wallet::new(PirMode::On).await;
             wallet.synced_to(END).await;
             wallet
                 .discover_with(GAP, END, concurrency)
@@ -15635,7 +15626,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn walk_private_at_a_still_tip_asks_the_search_server_nothing_again() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.synced_to(END).await;
         wallet.discover(GAP, END).await.expect("first");
         assert!(wallet.world.requests() > 0);
@@ -15648,7 +15639,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn walk_private_range_finds_an_address_past_every_gap() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.synced_to(END).await;
         let events = paid(&wallet, &[(0, 150, START + 5), (0, 200, START + 6)]).await;
         wallet.publish_for(END, events);
@@ -15663,7 +15654,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn walk_private_payment_above_the_wallets_height_marks_the_address_and_is_not_written() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.synced_to(END - 10).await;
         wallet.publish_for(END, paid(&wallet, &[(0, 4, END - 3)]).await);
 
@@ -15680,7 +15671,7 @@ mod private_pass_tests {
     async fn walk_private_failure_at_any_point_certifies_nothing_and_asks_nothing_in_public() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
         for answered in [0, 1] {
-            let wallet = Wallet::new(PirMode::WhenPossible).await;
+            let wallet = Wallet::new(PirMode::On).await;
             wallet.synced_to(END).await;
             wallet.publish_for(END, paid(&wallet, &[(0, 15, START + 5)]).await);
             if answered == 1 {
@@ -15704,7 +15695,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn walk_private_search_server_behind_the_wallet_certifies_once_it_caught_up() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.synced_to(END + 2).await;
         wallet.world.follow(END + 2, synthetic);
 
@@ -15725,7 +15716,7 @@ mod private_pass_tests {
         let _serial = LOCK_TEST_SERIAL.lock().await;
         let mut last = usize::MAX;
         for replaced in [false, true] {
-            let wallet = Wallet::new(PirMode::Always).await;
+            let wallet = Wallet::new(PirMode::On).await;
             wallet.synced_to(END).await;
             let node = wallet.world.lwd.clone();
             let asked = AtomicUsize::new(0);
@@ -15746,7 +15737,7 @@ mod private_pass_tests {
     #[tokio::test]
     async fn walk_private_new_address_not_read_to_the_wallets_height_certifies_nothing() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        let wallet = Wallet::new(PirMode::Always).await;
+        let wallet = Wallet::new(PirMode::On).await;
         wallet.synced_to(END + 1).await;
         wallet.world.follow(END + 1, synthetic);
         sqlx::query("UPDATE transparent_address_accounts SET backfilled_height = ?")
@@ -15770,8 +15761,8 @@ mod private_pass_tests {
     async fn walk_candidate_private_history_of_a_chain_that_is_gone_is_not_written() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
         for wallet in [
-            Wallet::with_history(PirMode::Always).await,
-            Wallet::new(PirMode::Always).await,
+            Wallet::with_history(PirMode::On).await,
+            Wallet::new(PirMode::On).await,
         ] {
             wallet.synced_to(END).await;
             let mut lookups = Lookups::new(&wallet.world.coin, None);

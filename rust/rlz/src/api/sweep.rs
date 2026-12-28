@@ -337,15 +337,15 @@ mod tests {
     #[tokio::test]
     async fn synchronize_cancelled_while_connecting_asks_nothing() {
         let _serial = LOCK_TEST_SERIAL.lock().await;
-        for mode in [PirMode::Always, PirMode::WhenPossible] {
+        for agreed in [false, true] {
             let last = LastError::default();
             let sink = last.clone();
 
             let synced = cancelled_while_connecting(move |coin| async move {
                 let account = coin.account;
                 let url = "https://127.0.0.1:1".to_string();
-                let coin = coin.set_private_lookup(mode, url)?;
-                let consent = coin.private_lookup.consent();
+                let coin = coin.set_private_lookup(PirMode::On, url)?;
+                let consent = coin.private_lookup.consent().filter(|_| agreed);
                 let download = BlockDownload::default();
                 let (tip, accounts) = (2_000_100, vec![account]);
                 synchronize_with(
