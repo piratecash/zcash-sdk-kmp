@@ -37,6 +37,7 @@ use crate::api::pay::{MaxSendable, PaymentOptions, PcztPackage};
 use crate::api::sync::Balance;
 use crate::db::tests::{memory_db, set_pool_sync_height_for_account};
 use crate::lwd::CompactBlock;
+use crate::mempool::{received_notes, viewing_keys};
 use crate::net::{BroadcastOutcome, LwdServer};
 use crate::pay::delivery::reserve_package;
 use crate::pay::error::Error;
@@ -2922,13 +2923,15 @@ async fn nu8_transparent_and_sapling_only_account_uses_transparent_change() {
     );
 }
 
-/// A Sapling-only account synced to `tip` with one Sapling note of 100 000, paying 50 000 of it to
-/// `foreign_transparent()`.
-async fn sapling_only_payment(connection: &mut SqliteConnection, tip: u32) -> (u32, PcztPackage) {
-    // Software account with ONLY Sapling (pool mask 2): NO transparent address, NO Orchard key.
-    let account = restore(connection, TEST_PHRASE, 0, Some(2))
+/// A wallet with the keys of `pools` synced to `tip`, holding one Sapling note of 100 000.
+async fn sapling_funded(
+    connection: &mut SqliteConnection,
+    pools: Option<u8>,
+    tip: u32,
+) -> (u32, ScriptedServer) {
+    let account = restore(connection, TEST_PHRASE, 0, pools)
         .await
-        .expect("restore Sapling-only account");
+        .expect("restore");
     for pool in 0..NUM_POOLS as u8 {
         set_pool_sync_height_for_account(connection, account, pool, tip).await;
     }
@@ -2939,7 +2942,16 @@ async fn sapling_only_payment(connection: &mut SqliteConnection, tip: u32) -> (u
         .await
         .expect("header");
     let s_tree = insert_sapling_note(connection, account, tip, 100_000).await;
-    let srv = silent_server(&[tip]).with_sapling_tree(s_tree);
+    (account, silent_server(&[tip]).with_sapling_tree(s_tree))
+}
+
+/// Only the Sapling key: no transparent address, no Orchard key.
+const SAPLING_KEY_ONLY: Option<u8> = Some(2);
+
+/// A Sapling-only account synced to `tip` with one Sapling note of 100 000, paying 50 000 of it to
+/// `foreign_transparent()`.
+async fn sapling_only_payment(connection: &mut SqliteConnection, tip: u32) -> (u32, PcztPackage) {
+    let (account, srv) = sapling_funded(connection, SAPLING_KEY_ONLY, tip).await;
     let package = plan(
         connection,
         &srv,
@@ -2962,6 +2974,138 @@ async fn nu8_sapling_only_account_paying_transparent_keeps_change_in_sapling() {
     assert_eq!(paid[0], (0, Some(foreign_transparent()), 50_000));
     assert_eq!(paid[1].0, 1, "change must stay in Sapling: {paid:?}");
     assert_eq!(paid[1].2, 47_000);
+}
+
+/// What `account`'s keys find for it in the signed `tx`, as (pool, value).
+async fn received(
+    connection: &mut SqliteConnection,
+    account: u32,
+    tx: &Transaction,
+) -> Vec<(u8, i64)> {
+    let keys = viewing_keys(&Network::Main, connection, Some(account))
+        .await
+        .expect("viewing keys");
+    received_notes(
+        &Network::Main,
+        PQ_TIP,
+        &keys.transparent,
+        &keys.sapling,
+        &keys.orchard,
+        tx,
+    )
+    .iter()
+    .map(|note| (note.pool, note.value))
+    .collect()
+}
+
+/// A signed payment from a wallet whose only coin is a Sapling note of 100 000.
+struct SaplingPayment {
+    tx: Transaction,
+    recipient_received: Vec<(u8, i64)>,
+    sender_received: Vec<(u8, i64)>,
+}
+
+impl SaplingPayment {
+    fn left_sapling(&self) -> i64 {
+        let bundle = self.tx.sapling_bundle().expect("a Sapling spend");
+        (*bundle.value_balance()).into()
+    }
+
+    fn pq_outputs(&self) -> usize {
+        self.tx
+            .transparent_bundle()
+            .map_or(0, |bundle| bundle.pq_outputs().len())
+    }
+}
+
+/// Pays `amount`, or everything without one, from a wallet with the keys of `pools` to the address
+/// that receives in `to_pool` of the seed's account `to_index`; the wallet itself is account 0.
+async fn pay_from_sapling(
+    pools: Option<u8>,
+    to_index: u32,
+    to_pool: u8,
+    amount: Option<u64>,
+) -> SaplingPayment {
+    let mut connection = memory_db().await;
+    let (account, server) = sapling_funded(&mut connection, pools, PQ_TIP).await;
+    let recipient = match to_index {
+        0 => account,
+        _ => restore(&mut connection, TEST_PHRASE, to_index, None)
+            .await
+            .expect("recipient"),
+    };
+    let address = match to_pool {
+        PQ_SOURCE => own_pq_address(&mut connection, recipient).await,
+        _ => shielded_recipient(&mut connection, recipient).await,
+    };
+    let package = match amount {
+        Some(amount) => plan(
+            &mut connection,
+            &server,
+            account,
+            Payment::to(address, amount),
+        )
+        .await
+        .expect("plan"),
+        None => {
+            let max = quote_max(&mut connection, &server, account, address.clone()).await;
+            send_everything(&mut connection, &server, account, address, &max).await
+        }
+    };
+    let raw = signed_with_the_seed(&mut connection, account, &package).await;
+    let tx = read_transaction(&raw).expect("transaction");
+    SaplingPayment {
+        recipient_received: received(&mut connection, recipient, &tx).await,
+        sender_received: received(&mut connection, account, &tx).await,
+        tx,
+    }
+}
+
+/// A full wallet moving its coins to itself, and one with only the Sapling key paying another account.
+const SAPLING_SWEEPS: [(Option<u8>, u32); 2] = [(None, 0), (SAPLING_KEY_ONLY, 1)];
+
+#[tokio::test]
+async fn plan_transaction_sapling_note_to_a_unified_address_pays_ironwood_and_keeps_change_in_sapling(
+) {
+    let payment = pay_from_sapling(None, 1, 3, Some(50_000)).await;
+
+    assert_eq!(payment.recipient_received, vec![(3, 50_000)]);
+    assert_eq!(payment.sender_received, vec![(1, 46_000)]);
+}
+
+#[tokio::test]
+async fn plan_transaction_sapling_note_to_a_pq_address_pays_one_pq_output_and_keeps_change_in_sapling(
+) {
+    let payment = pay_from_sapling(None, 1, PQ_SOURCE, Some(50_000)).await;
+
+    assert_eq!(payment.recipient_received, vec![(PQ_SOURCE, 50_000)]);
+    assert_eq!(payment.pq_outputs(), 1);
+    assert_eq!(payment.sender_received, vec![(1, 46_000)]);
+}
+
+#[tokio::test]
+async fn max_sendable_sapling_note_to_a_unified_address_leaves_nothing_in_sapling() {
+    for (pools, to_index) in SAPLING_SWEEPS {
+        let payment = pay_from_sapling(pools, to_index, 3, None).await;
+
+        assert_eq!(payment.recipient_received, vec![(3, 96_000)], "{pools:?}");
+        assert_eq!(payment.left_sapling(), 100_000, "{pools:?}");
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_sapling_note_to_a_pq_address_leaves_nothing_in_sapling() {
+    for (pools, to_index) in SAPLING_SWEEPS {
+        let payment = pay_from_sapling(pools, to_index, PQ_SOURCE, None).await;
+
+        assert_eq!(
+            payment.recipient_received,
+            vec![(PQ_SOURCE, 96_000)],
+            "{pools:?}"
+        );
+        assert_eq!(payment.pq_outputs(), 1, "{pools:?}");
+        assert_eq!(payment.left_sapling(), 100_000, "{pools:?}");
+    }
 }
 
 #[tokio::test]

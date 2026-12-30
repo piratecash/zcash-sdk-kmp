@@ -81,6 +81,23 @@ class PaymentDtoTest {
     }
 
     @Test
+    fun parseBroadcastResult_saplingFrozen_reachesTheCaller() {
+        val result = parseBroadcastResult(
+            """{"errorCode":0,"message":"a1b2","status":"queued","saplingFrozen":true}"""
+        )
+
+        assertTrue(result.saplingFrozen)
+        assertTrue(result.accepted)
+    }
+
+    @Test
+    fun parseBroadcastResult_withoutSaplingFrozen_isNotFrozen() {
+        val result = parseBroadcastResult("""{"errorCode":-25,"message":"busy","status":"rejected"}""")
+
+        assertFalse(result.saplingFrozen)
+    }
+
+    @Test
     fun parseMaxSendable_readsAmountAndFee() {
         assertEquals(
             MaxSendable(amount = 85_000, fee = 20_000, limitedBySize = false),

@@ -241,6 +241,8 @@ pub struct BroadcastOutcome {
     /// The rejection freed this transaction's reserved inputs: they are spendable again.
     pub inputs_released: bool,
     pub status: BroadcastStatus,
+    /// The node refused it because spends from Sapling are paused. Set on a `Queued` send too.
+    pub sapling_frozen: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,11 +262,14 @@ impl BroadcastOutcome {
         } else {
             BroadcastStatus::Rejected
         };
+        let sapling_frozen =
+            error_code != 0 && message.to_lowercase().contains("sapling pool is frozen");
         BroadcastOutcome {
             error_code,
             message,
             inputs_released: false,
             status,
+            sapling_frozen,
         }
     }
 

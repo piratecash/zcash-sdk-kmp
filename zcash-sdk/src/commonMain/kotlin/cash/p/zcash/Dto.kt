@@ -494,6 +494,7 @@ internal data class BroadcastResultDto(
     val message: String,
     val inputsReleased: Boolean = false,
     val status: String? = null,
+    val saplingFrozen: Boolean = false,
 )
 
 internal fun parseBroadcastResult(json: String): BroadcastResult =
@@ -503,6 +504,7 @@ internal fun parseBroadcastResult(json: String): BroadcastResult =
             message = it.message,
             inputsReleased = it.inputsReleased,
             status = it.status?.toBroadcastStatus() ?: verdictStatus(it.errorCode),
+            saplingFrozen = it.saplingFrozen,
         )
     }
 

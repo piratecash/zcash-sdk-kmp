@@ -263,6 +263,7 @@ pub struct BroadcastResultDto {
     pub message: String,
     pub inputs_released: bool,
     pub status: BroadcastStatusDto,
+    pub sapling_frozen: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -284,6 +285,7 @@ impl From<BroadcastOutcome> for BroadcastResultDto {
                 BroadcastStatus::Queued => BroadcastStatusDto::Queued,
                 BroadcastStatus::Rejected => BroadcastStatusDto::Rejected,
             },
+            sapling_frozen: outcome.sapling_frozen,
         }
     }
 }
@@ -570,6 +572,22 @@ mod tests {
             let json = serde_json::to_string(&BroadcastResultDto::from(outcome)).unwrap();
 
             assert!(json.contains(&format!("\"status\":\"{status}\"")), "{json}");
+        }
+    }
+
+    #[test]
+    fn broadcast_result_dto_carries_the_sapling_frozen_reason() {
+        for sapling_frozen in [true, false] {
+            let outcome = BroadcastOutcome {
+                sapling_frozen,
+                ..BroadcastOutcome::verdict(-25, "frozen".to_string())
+            };
+            let json = serde_json::to_string(&BroadcastResultDto::from(outcome)).unwrap();
+
+            assert!(
+                json.contains(&format!("\"saplingFrozen\":{sapling_frozen}")),
+                "{json}"
+            );
         }
     }
 

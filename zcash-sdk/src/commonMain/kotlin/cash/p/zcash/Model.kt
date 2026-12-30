@@ -493,6 +493,8 @@ public data class BroadcastResult(
     /** The node refused it for good and its inputs are spendable again. */
     val inputsReleased: Boolean = false,
     val status: BroadcastStatus = verdictStatus(errorCode),
+    /** The node refused it because spends from Sapling are paused; a queued send is still resent. */
+    val saplingFrozen: Boolean = false,
 ) {
     /** The payment is on its way: accepted, or kept and resent by the wallet. */
     public val accepted: Boolean get() = status != BroadcastStatus.REJECTED

@@ -684,6 +684,7 @@ pub(crate) mod tests {
             calculate_balance_breakdown, max_spendable, store_pending_tx,
             tests::{memory_db, set_pool_sync_height_for_account, ACCOUNT},
         },
+        net::BroadcastStatus,
         pay::{
             plan::fetch_unspent_notes_by_pool,
             plan_tests::{BroadcastReply, ScriptedServer, NU7_ACTIVATION},
@@ -2010,6 +2011,28 @@ pub(crate) mod tests {
                     .len(),
                 1
             );
+        }
+    }
+
+    pub(crate) const SAPLING_FROZEN: &str = "failed to validate tx: WtxId(\"private\"), error: \
+        transaction did not pass consensus validation: \
+        transaction has Sapling components, but the Sapling pool is frozen from height 3800000";
+
+    #[tokio::test]
+    async fn reserve_and_send_sapling_frozen_refusal_is_rejected_with_the_reason() {
+        for message in [SAPLING_FROZEN, "SAPLING POOL IS FROZEN"] {
+            let mut connection = memory_db().await;
+
+            let outcome =
+                send_own_transaction(&mut connection, BroadcastReply::Verdict(-25, message))
+                    .await
+                    .expect("a verdict");
+
+            assert!(outcome.sapling_frozen, "{message}");
+            assert_eq!(outcome.status, BroadcastStatus::Rejected);
+            assert_eq!(outcome.message, message);
+            assert!(!outcome.inputs_released, "{message}");
+            assert_eq!(pending_row_counts(&mut connection, ACCOUNT).await, (1, 1));
         }
     }
 

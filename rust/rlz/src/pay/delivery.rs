@@ -195,7 +195,10 @@ pub(crate) async fn broadcast_package(
             message: txid,
             ..outcome
         }),
-        _ => Ok(BroadcastOutcome::queued(txid)),
+        sent => Ok(BroadcastOutcome {
+            sapling_frozen: sent.is_ok_and(|outcome| outcome.sapling_frozen),
+            ..BroadcastOutcome::queued(txid)
+        }),
     }
 }
 
@@ -489,6 +492,7 @@ pub(crate) mod tests {
         tests::{
             at_tip, insert_note_in_pool, padded_spend_transaction, pending_row_counts,
             set_sync_height, spend_transaction, BRANCH_ID_REJECTION, BRANCH_OVER_TIP,
+            SAPLING_FROZEN,
         },
     };
     use crate::pq::PQ_SCOPE;
@@ -789,6 +793,45 @@ pub(crate) mod tests {
             );
             assert!(!outcome.inputs_released, "{case}");
             assert_eq!(kept_raws(&mut connection).await, vec![raw], "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn broadcast_package_sapling_frozen_refusal_keeps_the_send_and_reports_the_reason() {
+        let mut connection = wallet().await;
+        let frozen = server(BroadcastReply::Verdict(-25, SAPLING_FROZEN));
+
+        let (raw, outcome) = send_now(&mut connection, frozen, true).await;
+
+        assert!(outcome.sapling_frozen);
+        assert_eq!(outcome.status, BroadcastStatus::Queued);
+        assert_eq!(outcome.message, transaction_id(&raw).expect("txid"));
+        assert!(!outcome.inputs_released);
+        assert_eq!(pending_row_counts(&mut connection, ACCOUNT).await, (1, 1));
+        assert_eq!(kept_raws(&mut connection).await, vec![raw]);
+    }
+
+    #[tokio::test]
+    async fn broadcast_package_any_other_answer_is_not_sapling_frozen() {
+        let orchard_frozen =
+            "transaction has Orchard components, but the Orchard pool is frozen from height 3800000";
+        for (case, reply, connected) in [
+            ("accepted", BroadcastReply::Verdict(0, "ok"), true),
+            ("busy", BUSY, true),
+            ("connection lost", BroadcastReply::TransportFailure, true),
+            ("no client", BUSY, false),
+            ("wrong branch id", DEFINITIVE, true),
+            (
+                "orchard frozen",
+                BroadcastReply::Verdict(-25, orchard_frozen),
+                true,
+            ),
+        ] {
+            let mut connection = wallet().await;
+
+            let (_, outcome) = send_now(&mut connection, server(reply), connected).await;
+
+            assert!(!outcome.sapling_frozen, "{case}");
         }
     }
 
