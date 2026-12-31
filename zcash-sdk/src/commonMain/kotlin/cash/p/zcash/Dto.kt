@@ -529,11 +529,17 @@ internal data class MaxSendableDto(
     val amount: Long,
     val fee: Long,
     val limitedBySize: Boolean,
+    val sourcePools: Int? = null,
 )
 
 internal fun parseMaxSendable(json: String): MaxSendable =
     nativeJson.decodeFromString<MaxSendableDto>(json).let {
-        MaxSendable(amount = it.amount, fee = it.fee, limitedBySize = it.limitedBySize)
+        MaxSendable(
+            amount = it.amount,
+            fee = it.fee,
+            limitedBySize = it.limitedBySize,
+            sourcePools = it.sourcePools?.let(::PoolSet),
+        )
     }
 
 @Serializable

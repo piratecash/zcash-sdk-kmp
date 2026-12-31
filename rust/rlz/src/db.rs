@@ -3273,10 +3273,11 @@ pub(crate) async fn next_block_cost(
     Ok(cost_per_action(network, sync_height.saturating_add(1)))
 }
 
-/// A conservative lower bound on what is spendable from `pools`, fundable for ANY
-/// consensus-eligible single recipient pool (under ZIP 219 / NU8+, Sapling recipients cannot
-/// receive net inflows from non-Sapling pools). Not the exact maximum: a same-pool send can
-/// afford more.
+/// A conservative lower bound on what one transaction can spend from `pools` to one recipient in
+/// any pool but Sapling. A Sapling recipient is paid only from Sapling, so this may be more than it
+/// can get: ask `max_sendable`. Not the exact maximum: a same-pool send can afford more.
+///
+/// Sapling beside other pools counts as closed at any height: the scanned one may lag behind NU8.
 pub async fn max_spendable_from_pools(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -3293,7 +3294,18 @@ pub async fn max_spendable_from_pools(
         let pq = available_pq_coins(connection, account, confirmed_height, cost).await?;
         candidates.extend(pq.into_iter().map(|value| (PQ_SOURCE, value)));
     }
-    let spent = spendable_within_relay_size(&candidates, Rules::new(cost, revision_3));
+    let rules = Rules::new(cost, revision_3);
+    let spendable = solve::source_sets(true, false).iter().map(|set| {
+        let mut candidates = candidates.clone();
+        candidates.retain(|(pool, _)| PoolMask(*set).has_pool(*pool));
+        spendable_from_one_set(&candidates, rules)
+    });
+    Ok(spendable.max().unwrap_or_default())
+}
+
+/// The value of `candidates` one transaction can carry, less the most it can cost.
+fn spendable_from_one_set(candidates: &[(u8, u64)], rules: Rules) -> u64 {
+    let spent = spendable_within_relay_size(candidates, rules);
 
     let mut available = 0u64;
     let mut counts = [0u64; N_POOLS];
@@ -3320,16 +3332,16 @@ pub async fn max_spendable_from_pools(
 
     // At most two outputs (recipient and change) can land in pools outside the mask,
     // and each such bundle costs at most two more actions.
-    let fee_bound = (actions + 4).max(2) * cost;
+    let fee_bound = (actions + 4).max(2) * rules.cost;
     let (_, pq_deliverable) = best_pq_prefix(&pq_coins, MAX_PQ_INPUTS, |pq_inputs| {
         let counts = TransparentCounts {
             pq_inputs: pq_inputs as u64,
             ..TransparentCounts::default()
         };
-        Some(counts.logical_actions(revision_3) * cost)
+        Some(counts.logical_actions(rules.revision_3) * rules.cost)
     });
     let pq_deliverable = u64::try_from(pq_deliverable).unwrap_or(0);
-    Ok((available + pq_deliverable).saturating_sub(fee_bound))
+    (available + pq_deliverable).saturating_sub(fee_bound)
 }
 
 /// The notes a Max payment to the recipient pool that fits the fewest of them spends.

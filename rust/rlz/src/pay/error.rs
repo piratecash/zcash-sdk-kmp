@@ -12,10 +12,12 @@ pub enum Error {
     NoFeasibleSelection,
     #[error("The proposal included a payment to a TEX address and a spend from a shielded input in the same step.")]
     PaysTexFromShielded,
-    #[error("[sapling-closed] Sapling pool deposits are closed after NU8")]
+    #[error("[sapling-closed] Sapling accepts no deposits after NU8 and is not spent together with other pools")]
     SaplingPoolClosed,
     #[error("[post-quantum-address] The signing device cannot pay a post-quantum address")]
     HardwareRecipientUnsupported,
+    #[error("Hardware signing cannot spend or receive Ironwood funds")]
+    HardwareIronwoodUnsupported,
     #[error("[memo-not-allowed] A post-quantum output cannot carry a memo")]
     MemoNotAllowed,
     #[error("[tx-too-large] The transaction would exceed the relay size limit")]

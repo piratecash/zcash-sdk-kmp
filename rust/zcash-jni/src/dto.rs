@@ -69,7 +69,7 @@ pub struct AddressesDto {
 impl AddressesDto {
     pub fn new(unified: String, receivers: Receivers, diversifier_index: u32) -> Self {
         AddressesDto {
-            unified: Some(unified),
+            unified: unified_to_show(&receivers.oaddr, Some(unified)),
             sapling: receivers.saddr,
             orchard: receivers.oaddr,
             transparent: receivers.taddr,
@@ -79,10 +79,16 @@ impl AddressesDto {
     }
 }
 
+/// ZIP 219 asks new unified addresses to leave the closed Sapling pool out, so a key with Orchard
+/// shows that receiver alone; any other key keeps the address it has.
+fn unified_to_show(orchard: &Option<String>, full: Option<String>) -> Option<String> {
+    orchard.clone().or(full)
+}
+
 impl From<Addresses> for AddressesDto {
     fn from(addresses: Addresses) -> Self {
         AddressesDto {
-            unified: addresses.ua,
+            unified: unified_to_show(&addresses.oaddr, addresses.ua),
             sapling: addresses.saddr,
             orchard: addresses.oaddr,
             transparent: addresses.taddr,
@@ -312,6 +318,7 @@ pub struct MaxSendableDto {
     pub amount: u64,
     pub fee: u64,
     pub limited_by_size: bool,
+    pub source_pools: Option<u8>,
 }
 
 impl From<MaxSendable> for MaxSendableDto {
@@ -320,6 +327,7 @@ impl From<MaxSendable> for MaxSendableDto {
             amount: max.amount,
             fee: max.fee,
             limited_by_size: max.limited_by_size,
+            source_pools: max.source_pools,
         }
     }
 }
@@ -782,6 +790,48 @@ mod tests {
     }
 
     #[test]
+    fn addresses_dto_unified_is_the_orchard_address_or_what_the_key_has_without_one() {
+        let address = |name: &str| Some(name.to_string());
+        for (orchard, unified) in [(address("u1orchard"), "u1orchard"), (None, "u1full")] {
+            let receivers = Receivers {
+                taddr: address("t1"),
+                saddr: address("zs1"),
+                oaddr: orchard.clone(),
+            };
+            let addresses = Addresses {
+                taddr: address("t1"),
+                saddr: address("zs1"),
+                oaddr: orchard.clone(),
+                ua: address("u1full"),
+                diversifier_index: 3,
+            };
+            let expected = AddressesDto {
+                unified: address(unified),
+                sapling: address("zs1"),
+                orchard,
+                transparent: address("t1"),
+                diversifier_index: 3,
+                post_quantum: None,
+            };
+
+            assert_eq!(
+                AddressesDto::new("u1full".to_string(), receivers, 3),
+                expected
+            );
+            assert_eq!(AddressesDto::from(addresses), expected);
+        }
+
+        let standalone_key = Addresses {
+            taddr: address("t1"),
+            saddr: None,
+            oaddr: None,
+            ua: None,
+            diversifier_index: 0,
+        };
+        assert_eq!(AddressesDto::from(standalone_key).unified, None);
+    }
+
+    #[test]
     fn addresses_dto_round_trips_with_missing_receivers() {
         let receivers = Receivers {
             taddr: None,
@@ -819,6 +869,30 @@ mod tests {
         assert_eq!(recipient.asset_name, None);
         assert_eq!(recipient.price, None);
         assert_eq!(recipient.memo_bytes, None);
+    }
+
+    #[test]
+    fn max_sendable_dto_carries_the_source_pools_with_the_pq_bit() {
+        let json = |source_pools| {
+            let dto = MaxSendableDto::from(MaxSendable {
+                amount: 97_000,
+                fee: 3_000,
+                limited_by_size: true,
+                source_pools,
+            });
+            serde_json::to_value(&dto).unwrap()
+        };
+
+        assert_eq!(
+            json(Some(0b11101)),
+            serde_json::json!({
+                "amount": 97_000,
+                "fee": 3_000,
+                "limitedBySize": true,
+                "sourcePools": 29,
+            })
+        );
+        assert!(json(None)["sourcePools"].is_null());
     }
 
     #[test]

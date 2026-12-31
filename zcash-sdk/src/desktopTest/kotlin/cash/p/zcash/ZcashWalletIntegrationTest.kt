@@ -174,6 +174,11 @@ private const val DEVICE_ORCHARD_ADDRESS_ACCOUNT_0 =
     "u1u2h4ce7e2cn3z4nzur95muq2dl4da9x8h8kdp2l80gm9nl9raj8zzpx79ycjnfvar4v5exea5pqr5y9qsnlp0cdunw" +
         "f9yjjx5c4q7ar9"
 
+/** [DEVICE_TRANSPARENT_ADDRESS_ACCOUNT_0] and [DEVICE_ORCHARD_ADDRESS_ACCOUNT_0] in one address. */
+private const val DEVICE_FULL_UA_ACCOUNT_0 =
+    "u1aksa6qhkgrrxgy9mqytycg46xjglqpw7kdvgp6jv8zxcttp9g2w20pc424vrwdlpe06js3wfewtn4pjl8v5744mea56" +
+        "d4cxnl2x5n6xtq8sqvul2xnaqw4pqyrzjwxk7ujzfq69pzrm"
+
 /** `m/44'/133'/0'/0/0` of [SPECULOS_PHRASE]: what speculos returned, derived independently with embit. */
 private const val DEVICE_TRANSPARENT_ADDRESS_ACCOUNT_0 = "t1LBsxhHpmugntmxBVBNh6MSvq2CmUE6g9X"
 
@@ -198,6 +203,17 @@ private const val ECC_PHRASE =
 private const val ECC_TRANSPARENT_RECEIVER = "t1WksXp7ci6XkPNkEHNkFfzQXbRpBCQw7kW"
 private const val ECC_SAPLING_RECEIVER =
     "zs1yc4sgtfwwzz6xfsy2xsradzr6m4aypgxhfw2vcn3hatrh5ryqsr08sgpemlg39vdh9kfupx20py"
+
+/** The address the ECC SDK shows for [ECC_PHRASE]: transparent, Sapling and Orchard, at diversifier index 1. */
+private const val ECC_FULL_UA =
+    "u1t23erzgkn7c6c2jn66rspl4m45lg8rn3f7mn7le4yxk7693wr7sgx472jn95s00x8kx3hct5ej4tf76k59dfhsd809t" +
+        "7mzt9ldzw8f5083fw4xqvxfshl9u7ed2wyv6ypmzny0px0nvszslr5kr7fgk2zgfnlycddzqak4adsqjdzp76y7fl0k4y" +
+        "gamjr43t6rpxsf6xql8g20rdk0h"
+
+/** The Orchard receiver of [ECC_FULL_UA] alone. */
+private const val ECC_ORCHARD_UA =
+    "u183wc6cmkakk03cden5ja9f8wyypkm8dxlxn0vf2e7lhwm3a0d0c3tjk35wmtzhqymnm2r8g8sw2da2c7u8fr6r3cfye" +
+        "wf6g0hgq7lsvy"
 
 /** ZIP-320 form of [ECC_TRANSPARENT_RECEIVER] — the one address kind nothing else here produces. */
 private const val ECC_TEX_RECEIVER = "tex134f6aaltdxvueh5uwl65wwfr5n2jr4fmcakzpq"
@@ -893,6 +909,46 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
+    fun addresses_everyWayToGetThem_unifiedHoldsOnlyTheOrchardReceiver() = withWallet { wallet ->
+        val id = wallet.restoreAccount(name = "ecc", key = ECC_PHRASE, birthHeight = BIRTH_HEIGHT)
+        val expected = Addresses(
+            unified = ECC_ORCHARD_UA,
+            sapling = ECC_SAPLING_RECEIVER,
+            orchard = ECC_ORCHARD_UA,
+            transparent = ECC_TRANSPARENT_RECEIVER,
+            diversifierIndex = 1,
+        )
+
+        mapOf(
+            "addresses" to wallet.addresses(id),
+            "deriveAddresses" to ZcashSdk.deriveAddresses(ECC_PHRASE, ZcashNetwork.MAIN),
+            "deriveAddressesFromViewingKey" to
+                ZcashSdk.deriveAddressesFromViewingKey(wallet.viewingKey(id), ZcashNetwork.MAIN),
+            "deriveAddressesFromKey" to ZcashSdk.deriveAddressesFromKey(ECC_PHRASE, ZcashNetwork.MAIN),
+        ).forEach { (source, addresses) ->
+            assertEquals(expected, addresses.copy(postQuantum = null), source)
+        }
+    }
+
+    @Test
+    fun addresses_accountWithoutOrchard_unifiedHoldsItsSaplingReceiver() = withWallet { wallet ->
+        val id = wallet.restoreAccount(
+            name = "sapling",
+            key = TEST_PHRASE,
+            birthHeight = BIRTH_HEIGHT,
+            pools = PoolSet.of(Pool.SAPLING),
+        )
+
+        val addresses = wallet.addresses(id)
+
+        assertNull(addresses.orchard)
+        assertEquals(
+            addresses.sapling,
+            ZcashSdk.saplingOnlyAddress(assertNotNull(addresses.unified), ZcashNetwork.MAIN),
+        )
+    }
+
+    @Test
     fun deriveAddresses_bip39Passphrase_yieldDifferentAddressesThanWithoutOne() = runBlocking {
         val plain = ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN)
         val peppered =
@@ -1137,10 +1193,8 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
-    fun addressReceivers_unifiedAddressWithATransparentReceiver_reportsTrue() = runBlocking {
-        val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
-
-        assertTrue(ZcashSdk.addressReceivers(unified, ZcashNetwork.MAIN).hasTransparent)
+    fun addressReceivers_unifiedAddressWithATransparentReceiver_reportsTrue() {
+        assertTrue(ZcashSdk.addressReceivers(ECC_FULL_UA, ZcashNetwork.MAIN).hasTransparent)
     }
 
     @Test
@@ -1151,13 +1205,9 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
-    fun addressReceivers_unifiedAddressOfAnotherNetwork_failsWithAZcashExceptionRatherThanFalse() =
-        runBlocking {
-            val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
-
-            assertFailsWith<ZcashException> { ZcashSdk.addressReceivers(unified, ZcashNetwork.TEST) }
-            Unit
-        }
+    fun addressReceivers_unifiedAddressOfAnotherNetwork_failsWithAZcashExceptionRatherThanFalse() {
+        assertFailsWith<ZcashException> { ZcashSdk.addressReceivers(ECC_FULL_UA, ZcashNetwork.TEST) }
+    }
 
     @Test
     fun applyTransparentSignatures_mismatchedIndicesAndSigsLengths_isRejectedBeforeTheNativeCall() =
@@ -1258,12 +1308,19 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
-    fun orchardOnlyAddress_ledgerAccountUnifiedAddress_isTheAddressTheDeviceReports() = runBlocking {
-        val unified = assertNotNull(
+    fun deriveAddressesFromViewingKey_ledgerUfvk_unifiedIsTheAddressTheDeviceReports() = runBlocking {
+        assertEquals(
+            DEVICE_ORCHARD_ADDRESS_ACCOUNT_0,
             ZcashSdk.deriveAddressesFromViewingKey(DEVICE_UFVK_ACCOUNT_0, ZcashNetwork.MAIN).unified,
         )
+    }
 
-        assertEquals(DEVICE_ORCHARD_ADDRESS_ACCOUNT_0, ZcashSdk.orchardOnlyAddress(unified, ZcashNetwork.MAIN))
+    @Test
+    fun orchardOnlyAddress_ledgerAccountFullAddress_isTheAddressTheDeviceReports() {
+        assertEquals(
+            DEVICE_ORCHARD_ADDRESS_ACCOUNT_0,
+            ZcashSdk.orchardOnlyAddress(DEVICE_FULL_UA_ACCOUNT_0, ZcashNetwork.MAIN),
+        )
     }
 
     @Test
@@ -1295,16 +1352,14 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
-    fun addressReceivers_reportsAllPoolFlagsAndTrimsWhitespace() = runBlocking {
-        val unified = assertNotNull(ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN).unified)
-
+    fun addressReceivers_reportsAllPoolFlagsAndTrimsWhitespace() {
         assertEquals(
             AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true),
-            ZcashSdk.addressReceivers(unified, ZcashNetwork.MAIN),
+            ZcashSdk.addressReceivers(ECC_FULL_UA, ZcashNetwork.MAIN),
         )
         assertEquals(
             AddressReceivers(hasTransparent = true, hasSapling = true, hasOrchard = true),
-            ZcashSdk.addressReceivers("  $unified\n", ZcashNetwork.MAIN),
+            ZcashSdk.addressReceivers("  $ECC_FULL_UA\n", ZcashNetwork.MAIN),
         )
         assertEquals(
             AddressReceivers(hasTransparent = false, hasSapling = false, hasOrchard = true),
@@ -1322,17 +1377,13 @@ class ZcashWalletIntegrationTest {
     }
 
     @Test
-    fun saplingOnlyAddress_extractsSaplingAndTrimsWhitespace() = runBlocking {
-        val derived = ZcashSdk.deriveAddresses(TEST_PHRASE, ZcashNetwork.MAIN)
-        val unified = assertNotNull(derived.unified)
-        val sapling = assertNotNull(derived.sapling)
-
-        assertEquals(sapling, ZcashSdk.saplingOnlyAddress(unified, ZcashNetwork.MAIN))
-        assertEquals(sapling, ZcashSdk.saplingOnlyAddress("  $unified\n", ZcashNetwork.MAIN))
+    fun saplingOnlyAddress_extractsSaplingAndTrimsWhitespace() {
+        assertEquals(ECC_SAPLING_RECEIVER, ZcashSdk.saplingOnlyAddress(ECC_FULL_UA, ZcashNetwork.MAIN))
+        assertEquals(ECC_SAPLING_RECEIVER, ZcashSdk.saplingOnlyAddress("  $ECC_FULL_UA\n", ZcashNetwork.MAIN))
         assertNull(ZcashSdk.saplingOnlyAddress(ECC_TRANSPARENT_RECEIVER, ZcashNetwork.MAIN))
         assertNull(ZcashSdk.saplingOnlyAddress(ECC_SAPLING_RECEIVER, ZcashNetwork.MAIN))
         assertNull(ZcashSdk.saplingOnlyAddress(COMBINED_ORCHARD_PQ_UA, ZcashNetwork.MAIN))
-        assertNull(ZcashSdk.saplingOnlyAddress(unified, ZcashNetwork.TEST))
+        assertNull(ZcashSdk.saplingOnlyAddress(ECC_FULL_UA, ZcashNetwork.TEST))
     }
 
     @Test
@@ -1760,17 +1811,16 @@ class ZcashWalletIntegrationTest {
                     key = TEST_PHRASE,
                     birthHeight = BIRTH_HEIGHT,
                 )
-                val unified = assertNotNull(wallet.addresses(account).unified)
                 val options = PaymentOptions(externalPcztSigning = true)
 
                 assertEquals(
                     MaxSendable(amount = 0, fee = 0, limitedBySize = false),
-                    wallet.maxSendable(account, unified, options = options),
+                    wallet.maxSendable(account, ECC_FULL_UA, options = options),
                 )
                 val refusal = assertFailsWith<ZcashException> {
                     wallet.maxSendable(
                         account,
-                        unified,
+                        ECC_FULL_UA,
                         options = options,
                         pools = PoolSet.of(Pool.SAPLING),
                     )

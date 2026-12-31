@@ -40,7 +40,10 @@ public class ZcashException(
             PrivateLookupFailure.entries.firstOrNull { it.code == code }
         }
 
-    /** Set when ZIP 219 rejected a Sapling deposit at or after NU8 activation. */
+    /**
+     * Set when, from NU8 on, the payment needs a deposit into Sapling or a spend of Sapling together with
+     * another pool, which ZIP 219 forbids. Funds split between the two take two payments.
+     */
     public val saplingPoolClosed: Boolean
         get() = "[sapling-closed]" in message.orEmpty()
 

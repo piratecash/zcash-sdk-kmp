@@ -43,6 +43,7 @@ use zcash_keys::{
 use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, Error as BuilderError},
+    fees::zip317::FeeError,
     TxVersion,
 };
 use zcash_proofs::prover::LocalTxProver;
@@ -84,8 +85,9 @@ use crate::{
         pool::{PoolMask, ALL_POOLS, NUM_POOLS, PQ_SOURCE},
         prepare::to_zec,
         signing_key::SigningKey,
-        solve, zip320, DecomposedRecipient, InputNote, ReceiverOption, Recipient, RecipientState,
-        TxPlan,
+        solve,
+        zip320::{self, TexRefusal},
+        DecomposedRecipient, InputNote, ReceiverOption, Recipient, RecipientState, TxPlan,
     },
     warp::hasher::{empty_roots, OrchardHasher, SaplingHasher},
     Client,
@@ -479,7 +481,6 @@ async fn run_max_sendable_plan(
     scope: &PlanScope<'_>,
     recipient: &Recipient,
     amount: u64,
-    recipient_pays_fee: bool,
     options: &PaymentOptions,
 ) -> Result<PcztPackage> {
     let req = Recipient {
@@ -493,7 +494,7 @@ async fn run_max_sendable_plan(
         account,
         scope.src_pools,
         &[req],
-        recipient_pays_fee,
+        true,
         Some(options.confirmations),
         false,
         None,
@@ -528,12 +529,14 @@ fn max_sendable_from_package(
         amount,
         fee,
         limited_by_size: false,
+        source_pools: None,
     })
 }
 
 /// What sending every spendable ZEC note to `recipient` delivers. Reach it with
-/// `recipient_pays_fee` and `amount + fee` (and `smart_transparent = false`, which this quote uses):
-/// a plain plan for `amount` may leave a note behind.
+/// `recipient_pays_fee` and `amount + fee`, from `source_pools` when the quote names them (and
+/// `smart_transparent = false`, which this quote uses): a plain plan for `amount` may leave a note
+/// behind.
 pub async fn max_sendable(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -544,6 +547,103 @@ pub async fn max_sendable(
 ) -> Result<MaxSendable> {
     let target_height = target_height(connection, client, account).await?;
     let src_pools = source_pools_for(network, std::slice::from_ref(recipient), options.src_pools);
+    let sets = max_source_sets(
+        src_pools,
+        usable_pools(options.hardware_signing, options.external_pczt_signing),
+        is_sapling_closed(network, target_height),
+    );
+    let no_choice = sets.len() == 1;
+    let mut best = MaxSendable::default();
+    let mut refusal = None;
+    for src_pools in sets {
+        let quote = max_from_source_pools(
+            network,
+            connection,
+            client,
+            account,
+            recipient,
+            options,
+            src_pools,
+            target_height,
+        )
+        .await?;
+        if no_choice {
+            return quote.max;
+        }
+        match quote.to_compare() {
+            Ok(max) if max.amount > best.amount => {
+                best = MaxSendable {
+                    source_pools: Some(src_pools),
+                    ..max
+                }
+            }
+            Ok(_) => {}
+            Err(error) if is_refusal(&error) => refusal = refusal.or(Some(error)),
+            Err(error) => return Err(error),
+        }
+    }
+    match refusal {
+        Some(refusal) if best.amount == 0 => Err(refusal),
+        _ => Ok(best),
+    }
+}
+
+/// The sets of `src_pools` Max has to compare, or `src_pools` as they are when the usable ones
+/// fit in one transaction.
+fn max_source_sets(src_pools: u8, usable_pools: u8, sapling_closed: bool) -> Vec<u8> {
+    let sets: Vec<u8> = solve::source_sets(sapling_closed, false)
+        .iter()
+        .map(|set| src_pools & set)
+        .filter(|set| set & usable_pools != 0)
+        .collect();
+    if sets.len() > 1 {
+        sets
+    } else {
+        vec![src_pools]
+    }
+}
+
+/// Why this wallet cannot pay from one set of pools, which leaves the other to try. A failed
+/// lookup or build is no such reason: the maximum is then unknown.
+fn is_refusal(error: &anyhow::Error) -> bool {
+    match error.downcast_ref() {
+        Some(Error::Sqlx(_) | Error::Other(_)) => false,
+        Some(_) => true,
+        None => error.is::<TexRefusal>(),
+    }
+}
+
+/// Max over one set of source pools.
+struct SourceSetQuote {
+    /// What the notes leave after their fee, by the solver's count.
+    deliverable: i128,
+    max: Result<MaxSendable>,
+}
+
+impl SourceSetQuote {
+    /// A balance equal to its own fee leaves the builder a surplus: the zero output is omitted and
+    /// the fee drops. Beside another set that is nothing to deliver, not a failure.
+    fn to_compare(self) -> Result<MaxSendable> {
+        match self.max {
+            Err(error) if self.deliverable <= 0 && is_builder_surplus(&error) => {
+                Ok(MaxSendable::default())
+            }
+            max => max,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn max_from_source_pools(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    recipient: &Recipient,
+    options: &PaymentOptions,
+    src_pools: u8,
+    target_height: u32,
+) -> Result<SourceSetQuote> {
     let mut input_pools = notes_in_source_pools(
         connection,
         account,
@@ -568,9 +668,12 @@ pub async fn max_sendable(
     let rules = solve::Rules::new(cost, revision_3(network, target_height));
     let candidates = solve::max_spend(&solver_notes(&input_pools), recipient_pool, rules);
     if is_pq_dust(candidates.deliverable, recipient_pool) {
-        return Ok(MaxSendable {
-            limited_by_size: candidates.limited_by_size,
-            ..MaxSendable::default()
+        return Ok(SourceSetQuote {
+            deliverable: candidates.deliverable,
+            max: Ok(MaxSendable {
+                limited_by_size: candidates.limited_by_size,
+                ..MaxSendable::default()
+            }),
         });
     }
     let ids: Vec<u32> = candidates
@@ -597,14 +700,20 @@ pub async fn max_sendable(
         },
         &input_pools,
     )
-    .await?;
-    Ok(without_pq_dust(
-        MaxSendable {
-            limited_by_size: candidates.limited_by_size,
-            ..max
-        },
-        recipient_pool,
-    ))
+    .await
+    .map(|max| {
+        without_pq_dust(
+            MaxSendable {
+                limited_by_size: candidates.limited_by_size,
+                ..max
+            },
+            recipient_pool,
+        )
+    });
+    Ok(SourceSetQuote {
+        deliverable: candidates.deliverable,
+        max,
+    })
 }
 
 /// Max to a post-quantum recipient below the dust threshold cannot be sent (ZIP 273).
@@ -687,42 +796,7 @@ async fn max_sendable_from_candidates(
             if sapling_total == 0 {
                 return Err(Error::SaplingPoolClosed.into());
             }
-            if non_sapling_total == 0 {
-                return match run_max_sendable_plan(
-                    network,
-                    connection,
-                    client,
-                    account,
-                    scope,
-                    recipient,
-                    sapling_total,
-                    true,
-                    options,
-                )
-                .await
-                {
-                    Ok(package) => max_sendable_from_package(network, sapling_total, &package),
-                    Err(e) if is_zip219_or_infeasible(&e) => Ok(MaxSendable::default()),
-                    Err(e) => Err(e),
-                };
-            }
-
-            // Mixed-pool Sapling send under ZIP 219: non-Sapling funds can pay fees (up to
-            // non_sapling_total) without entering the Sapling pool. Preserve the replay invariant
-            // by sourcing every non-zero MaxSendable directly from `recipient_pays_fee = true`
-            // and `smart_transparent = false`.
-            match run_max_sendable_plan(
-                network, connection, client, account, scope, recipient, total, true, options,
-            )
-            .await
-            {
-                Ok(package) => return max_sendable_from_package(network, total, &package),
-                Err(e) if is_zip219_or_infeasible(&e) => {}
-                Err(e) => return Err(e),
-            }
-
-            let mut best: Option<MaxSendable> = None;
-            let hint = match run_max_sendable_plan(
+            return match run_max_sendable_plan(
                 network,
                 connection,
                 client,
@@ -730,56 +804,6 @@ async fn max_sendable_from_candidates(
                 scope,
                 recipient,
                 sapling_total,
-                false,
-                options,
-            )
-            .await
-            {
-                Ok(package) => Some(package),
-                Err(e) if is_zip219_or_infeasible(&e) => None,
-                Err(e) => return Err(e),
-            };
-            if let Some(hint_pkg) = hint {
-                let mut fee_guess = TxPlan::from_package(network, &hint_pkg)?.fee;
-                for _ in 0..32 {
-                    let g = sapling_total.saturating_add(fee_guess).min(total);
-                    match run_max_sendable_plan(
-                        network, connection, client, account, scope, recipient, g, true, options,
-                    )
-                    .await
-                    {
-                        Ok(package) => {
-                            let candidate = max_sendable_from_package(network, g, &package)?;
-                            let observed_fee = candidate.fee;
-                            if best.as_ref().is_none_or(|b| candidate.amount > b.amount) {
-                                best = Some(candidate);
-                            }
-                            if observed_fee <= fee_guess || g == total {
-                                break;
-                            }
-                            fee_guess = observed_fee;
-                        }
-                        Err(e) if is_zip219_or_infeasible(&e) => break,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            if let Some(found) = best {
-                return Ok(found);
-            }
-
-            return match run_max_sendable_plan(
-                network,
-                connection,
-                client,
-                account,
-                &PlanScope {
-                    src_pools: scope.src_pools & 2,
-                    ..*scope
-                },
-                recipient,
-                sapling_total,
-                true,
                 options,
             )
             .await
@@ -792,7 +816,7 @@ async fn max_sendable_from_candidates(
     }
 
     match run_max_sendable_plan(
-        network, connection, client, account, scope, recipient, total, true, options,
+        network, connection, client, account, scope, recipient, total, options,
     )
     .await
     {
@@ -2676,10 +2700,18 @@ where
 {
     match error {
         BuilderError::TargetIncompatible(..) if wants_v5 => {
-            anyhow!("Hardware signing cannot spend or receive Ironwood funds")
+            Error::HardwareIronwoodUnsupported.into()
         }
         error => error.into(),
     }
+}
+
+/// The builder was left with more than the fee.
+pub(super) fn is_builder_surplus(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(BuilderError::<FeeError>::ChangeRequired(_))
+    )
 }
 
 /// Whether the transaction must be forced to v5 (ZIP-244): either the account is
@@ -3080,7 +3112,10 @@ pub(crate) mod tests {
         orchard_note_version_at, orchard_proving_key_kind, wants_hardware_v5, BranchId,
         BuilderError, Creator, OrchardProvingKeyKind, Signer, TransparentChangeLabel,
     };
-    use super::{source_pools_for, without_pq_dust, MaxSendable, Recipient, ALL_POOLS, PQ_SOURCE};
+    use super::{
+        is_refusal, source_pools_for, without_pq_dust, Error, FeeError, MaxSendable, Recipient,
+        SourceSetQuote, TexRefusal, ALL_POOLS, PQ_SOURCE,
+    };
     use super::{
         BlockHeight, BuildConfig, Builder, BundlePadding, IoFinalizer, SpendInfo,
         TransparentAddress, TransparentInputInfo, TxOut, TxVersion, Updater, Zatoshis,
@@ -4533,11 +4568,59 @@ pub(crate) mod tests {
             amount,
             fee: 12_000,
             limited_by_size: true,
+            source_pools: None,
         };
 
         assert_eq!(without_pq_dust(max(56), PQ_SOURCE).amount, 0);
         assert_eq!(without_pq_dust(max(57), PQ_SOURCE), max(57));
         assert_eq!(without_pq_dust(max(56), 2), max(56));
+    }
+
+    fn builder_surplus() -> anyhow::Error {
+        let surplus = zcash_protocol::value::ZatBalance::from_i64(1_000).expect("balance");
+        BuilderError::<FeeError>::ChangeRequired(surplus).into()
+    }
+
+    #[test]
+    fn to_compare_builder_surplus_is_nothing_only_where_nothing_can_be_delivered() {
+        let quoted = |deliverable, error| {
+            SourceSetQuote {
+                deliverable,
+                max: Err(error),
+            }
+            .to_compare()
+            .map_err(|error| error.to_string())
+        };
+
+        assert_eq!(quoted(0, builder_surplus()), Ok(MaxSendable::default()));
+        assert_eq!(
+            quoted(1, builder_surplus()),
+            Err(builder_surplus().to_string())
+        );
+        assert_eq!(
+            quoted(0, anyhow::anyhow!("offline")),
+            Err("offline".to_string())
+        );
+    }
+
+    #[test]
+    fn is_refusal_a_failed_lookup_or_build_is_not_one() {
+        for refusal in [
+            Error::SaplingPoolClosed.into(),
+            Error::HardwareIronwoodUnsupported.into(),
+            TexRefusal::RequiresTransparentKey.into(),
+        ] {
+            assert!(is_refusal(&refusal), "{refusal}");
+        }
+        for failure in [
+            Error::Sqlx(sqlx::Error::PoolClosed).into(),
+            Error::Other(anyhow::anyhow!("broken")).into(),
+            sqlx::Error::PoolClosed.into(),
+            anyhow::anyhow!("offline"),
+            builder_surplus(),
+        ] {
+            assert!(!is_refusal(&failure), "{failure}");
+        }
     }
 
     #[test]

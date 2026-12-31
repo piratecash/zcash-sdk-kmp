@@ -44,9 +44,9 @@ use crate::pay::error::Error;
 use crate::pay::external::prove_transaction;
 use crate::pay::fee::MAX_RELAY_TX_SIZE;
 use crate::pay::plan::{
-    extract_pczt, extract_transaction, get_transparent_address, is_sapling_closed, max_sendable,
-    plan_one_transaction, plan_transaction, sign_transaction, tests::transparent_only_tprv,
-    transaction_id, transparent_signing_request,
+    extract_pczt, extract_transaction, get_transparent_address, is_builder_surplus,
+    is_sapling_closed, max_sendable, plan_one_transaction, plan_transaction, sign_transaction,
+    tests::transparent_only_tprv, transaction_id, transparent_signing_request,
 };
 use crate::pay::pool::{ALL_POOLS, NUM_POOLS};
 use crate::pay::reserve::read_transaction;
@@ -89,6 +89,8 @@ pub(crate) enum Asked {
     Block(u32),
 }
 
+const TREE_STATE_UNAVAILABLE: &str = "tree state unavailable";
+
 /// The time in every block a [`ScriptedServer`] streams.
 pub(crate) fn streamed_time(height: u32) -> u32 {
     1_500_000_000 + height
@@ -104,6 +106,8 @@ pub(crate) struct ScriptedServer {
     sapling_tree: Vec<u8>,
     orchard_tree: Vec<u8>,
     ironwood_tree: Vec<u8>,
+    tree_state_reads: Arc<AtomicUsize>,
+    failing_tree_state: Option<usize>,
     posted: Arc<Mutex<Vec<Vec<u8>>>>,
     lookups: Arc<Mutex<HashMap<Vec<u8>, VecDeque<LookupReply>>>>,
     block_times: Arc<Mutex<HashMap<u32, u32>>>,
@@ -127,6 +131,8 @@ impl ScriptedServer {
             sapling_tree: vec![],
             orchard_tree: vec![],
             ironwood_tree: vec![],
+            tree_state_reads: Arc::default(),
+            failing_tree_state: None,
             posted: Arc::default(),
             lookups: Arc::default(),
             block_times: Arc::default(),
@@ -210,6 +216,14 @@ impl ScriptedServer {
     fn with_sapling_tree(self, sapling_tree: Vec<u8>) -> Self {
         Self {
             sapling_tree,
+            ..self
+        }
+    }
+
+    /// Fails the `nth` tree-state request, counting from 1.
+    fn failing_tree_state(self, nth: usize) -> Self {
+        Self {
+            failing_tree_state: Some(nth),
             ..self
         }
     }
@@ -332,6 +346,11 @@ impl LwdServer for ScriptedServer {
     }
 
     async fn tree_state(&mut self, _height: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let read = self.tree_state_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        anyhow::ensure!(
+            self.failing_tree_state != Some(read),
+            TREE_STATE_UNAVAILABLE
+        );
         Ok((
             self.sapling_tree.clone(),
             self.orchard_tree.clone(),
@@ -752,17 +771,60 @@ async fn send_everything(
     address: String,
     max: &MaxSendable,
 ) -> PcztPackage {
+    let options = pq_options(ALL_POOLS, false, false);
+    replay(connection, server, account, address, max, &options).await
+}
+
+/// Prepares `max` with nothing but what its quote over `options` returned.
+async fn replay(
+    connection: &mut SqliteConnection,
+    server: &ScriptedServer,
+    account: u32,
+    address: String,
+    max: &MaxSendable,
+    options: &PaymentOptions,
+) -> PcztPackage {
     plan(
         connection,
         server,
         account,
         Payment {
             recipient_pays_fee: true,
+            src_pools: max.source_pools.unwrap_or(options.src_pools),
+            hardware_signing: options.hardware_signing,
             ..Payment::to(address, max.amount + max.fee)
         },
     )
     .await
     .expect("plan")
+}
+
+/// Max to `address`, checked by its replay: the whole payment in one output, the quoted fee, and
+/// Sapling never beside another pool.
+async fn replayed_max(
+    connection: &mut SqliteConnection,
+    server: &ScriptedServer,
+    account: u32,
+    address: String,
+    options: &PaymentOptions,
+) -> MaxSendable {
+    let max = quote_with(connection, server, account, address.clone(), options)
+        .await
+        .expect("max");
+    let package = replay(connection, server, account, address, &max, options).await;
+    let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+    let delivered: Vec<u64> = paid_outputs(&plan).iter().map(|paid| paid.2).collect();
+    assert_eq!((delivered, plan.fee), (vec![max.amount], max.fee));
+    let spent = plan
+        .inputs
+        .iter()
+        .filter(|input| input.amount.unwrap_or_default() > 0)
+        .fold(0, |pools, input| pools | 1 << input.pool);
+    assert!(
+        spent == SAPLING || spent & SAPLING == 0,
+        "spends pools {spent:#b}"
+    );
+    max
 }
 
 // This is why a max send goes through recipient_pays_fee, not a plain plan for the amount.
@@ -790,6 +852,7 @@ async fn plan_transaction_plain_plan_for_the_max_amount_strands_a_note_at_anothe
             amount: 85_000,
             fee: 20_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
     assert_eq!(fee_of(&package), 15_000);
@@ -833,6 +896,7 @@ async fn max_sendable_transparent_recipient_send_spends_every_note_without_chang
             amount: 112_000,
             fee: 15_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
     assert_eq!(fee_of(&package), max.fee);
@@ -855,6 +919,7 @@ async fn max_sendable_dust_floor_follows_the_target_height() {
                 amount: 45_000,
                 fee: 10_000,
                 limited_by_size: false,
+                source_pools: None,
             },
         ),
         (
@@ -864,6 +929,7 @@ async fn max_sendable_dust_floor_follows_the_target_height() {
                 amount: 49_000,
                 fee: 2_000,
                 limited_by_size: false,
+                source_pools: None,
             },
         ),
     ];
@@ -895,6 +961,7 @@ async fn max_sendable_server_tip_below_scanned_height_uses_scanned_height_fee() 
             amount: 49_000,
             fee: 2_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
 }
@@ -1007,6 +1074,7 @@ async fn max_sendable_forced_transparent_pool_quotes_what_the_send_builds() {
             amount: 85_000,
             fee: 15_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
     assert_eq!(
@@ -1015,6 +1083,7 @@ async fn max_sendable_forced_transparent_pool_quotes_what_the_send_builds() {
             amount: 90_000,
             fee: 10_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
     let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
@@ -1061,6 +1130,7 @@ async fn max_sendable_hardware_signing_forced_transparent_pool_avoids_the_ironwo
             amount: 90_000,
             fee: 10_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
 }
@@ -1707,17 +1777,7 @@ async fn tex_max(
     let max = quote(connection, server, account, &recipient, false)
         .await
         .expect("max");
-    let package = plan(
-        connection,
-        server,
-        account,
-        Payment {
-            recipient_pays_fee: true,
-            ..Payment::to(tex_address(), max.amount + max.fee)
-        },
-    )
-    .await
-    .expect("plan");
+    let package = send_everything(connection, server, account, tex_address(), &max).await;
     (max, package.follow_up.expect("two steps").amount)
 }
 
@@ -1736,6 +1796,7 @@ async fn max_sendable_tex_from_ironwood_quotes_inputs_less_both_fees() {
             amount: 75_000,
             fee: 25_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
     assert_eq!(delivered, max.amount);
@@ -1756,6 +1817,7 @@ async fn max_sendable_tex_from_transparent_funds_of_a_unified_account_quotes_two
             amount: 85_000,
             fee: 20_000,
             limited_by_size: false,
+            source_pools: None,
         }
     );
     assert_eq!(delivered, max.amount);
@@ -2073,68 +2135,19 @@ async fn check_nu8_sapling_max_sendable_replay(
     expected_amount: u64,
     expected_fee: u64,
 ) {
-    let mut client = srv.client();
-    let recipient = Recipient {
-        address: address.clone(),
-        ..Recipient::default()
-    };
-    let options = PaymentOptions {
-        src_pools: ALL_POOLS,
-        recipient_pays_fee: false,
-        smart_transparent: false,
-        confirmations: 0,
-        category: None,
-        hardware_signing: false,
-        external_pczt_signing: false,
-    };
-    let max = max_sendable(
-        &Network::Main,
-        connection,
-        &mut client,
-        account,
-        &recipient,
-        &options,
-    )
-    .await
-    .expect("max_sendable");
+    let max = quote_max(connection, srv, account, address.clone()).await;
     assert_eq!((max.amount, max.fee), (expected_amount, expected_fee));
 
-    if max.amount > 0 {
-        let pkg = plan_transaction(
-            &Network::Main,
-            connection,
-            &mut client,
-            account,
-            ALL_POOLS,
-            &[Recipient {
-                amount: max.amount + max.fee,
-                ..recipient
-            }],
-            true,
-            Some(0),
-            false,
-            None,
-            None,
-            false,
-            None,
-            None,
-            false,
-            false,
-        )
-        .await
-        .expect(
-            "replay prepare(amount + fee, recipient_pays_fee = true, smart_transparent = false)",
-        );
-        let plan = TxPlan::from_package(&Network::Main, &pkg).expect("plan");
-        assert_eq!(plan.fee, max.fee);
-        let delivered: u64 = plan
-            .outputs
-            .iter()
-            .filter(|o| o.pool == 1)
-            .map(|o| o.amount)
-            .sum();
-        assert_eq!(delivered, max.amount);
-    }
+    let package = send_everything(connection, srv, account, address, &max).await;
+    let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+    assert_eq!(plan.fee, max.fee);
+    let delivered: u64 = plan
+        .outputs
+        .iter()
+        .filter(|o| o.pool == 1)
+        .map(|o| o.amount)
+        .sum();
+    assert_eq!(delivered, max.amount);
 }
 
 #[tokio::test]
@@ -2224,29 +2237,30 @@ async fn max_sendable_nu8_sapling_recipient_cases_and_replay_invariance() {
         ));
     }
 
-    // 3a. 100k Sapling + 3k Transparent -> (100_000, 3_000).
+    // 3. Beside other funds Sapling is spent alone and pays the whole fee: (98_000, 2_000).
+    // 3a. 100k Sapling + 3k Transparent.
     {
         let mut connection = memory_db().await;
         let account = funded_account(&mut connection, tip, &[3_000]).await;
         let s_tree = insert_sapling_note(&mut connection, account, tip, 100_000).await;
         let addr = sapling_only_recipient(&mut connection, account).await;
         let srv = server(s_tree, vec![]);
-        check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 100_000, 3_000)
+        check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 98_000, 2_000)
             .await;
     }
 
-    // 3b. 100k Sapling + 2k Transparent -> (99_000, 3_000).
+    // 3b. 100k Sapling + 2k Transparent.
     {
         let mut connection = memory_db().await;
         let account = funded_account(&mut connection, tip, &[2_000]).await;
         let s_tree = insert_sapling_note(&mut connection, account, tip, 100_000).await;
         let addr = sapling_only_recipient(&mut connection, account).await;
         let srv = server(s_tree, vec![]);
-        check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 99_000, 3_000)
+        check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 98_000, 2_000)
             .await;
     }
 
-    // 3c. 100k Sapling + 10k Transparent + 3.5k Ironwood -> exact replay-invariant fixed point.
+    // 3c. 100k Sapling + 10k Transparent + 3.5k Ironwood.
     {
         let mut connection = memory_db().await;
         let account = funded_account(&mut connection, tip, &[10_000]).await;
@@ -2254,7 +2268,7 @@ async fn max_sendable_nu8_sapling_recipient_cases_and_replay_invariance() {
         let iw_tree = insert_ironwood_note(&mut connection, account, tip, 3_500).await;
         let addr = sapling_only_recipient(&mut connection, account).await;
         let srv = server(s_tree, iw_tree);
-        check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 100_000, 5_000)
+        check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 98_000, 2_000)
             .await;
     }
 }
@@ -2517,14 +2531,30 @@ async fn trezor_v5_and_ledger_v6_plan_for_nu8() {
     }
 }
 
-/// Legacy Orchard notes of `values` at positions 0.. of a tree holding only them; returns the
-/// tree the server reports for it.
+/// Legacy Orchard notes of `values`, see [`insert_action_notes`].
 async fn insert_orchard_notes(
     connection: &mut SqliteConnection,
     account: u32,
     height: u32,
     values: &[u64],
 ) -> Vec<u8> {
+    insert_action_notes(connection, account, height, 2, values).await
+}
+
+/// Legacy Orchard (`pool` 2) or Ironwood (3) notes of `values` at positions 0.. of a tree holding
+/// only them; returns the tree the server reports for it.
+async fn insert_action_notes(
+    connection: &mut SqliteConnection,
+    account: u32,
+    height: u32,
+    pool: u8,
+    values: &[u64],
+) -> Vec<u8> {
+    let version = if pool == 3 {
+        NoteVersion::V3
+    } else {
+        NoteVersion::V2
+    };
     let fvk = FullViewingKey::from(test_usk(0).orchard().expect("orchard"));
     let address = fvk.address_at(0u32, Scope::External);
     let mut cmxs = vec![];
@@ -2544,7 +2574,7 @@ async fn insert_orchard_notes(
             AssetBase::zatoshi(),
             rho,
             rseed,
-            NoteVersion::V2,
+            version,
         )
         .expect("note");
         let cmx = ExtractedNoteCommitment::from(note.commitment()).to_bytes();
@@ -2553,7 +2583,7 @@ async fn insert_orchard_notes(
             sqlx::query_scalar::<_, u32>(
                 "INSERT INTO notes(height, account, pool, scope, nullifier, tx, value, cmx,
                     position, diversifier, rcm, rho)
-                VALUES (?1, ?2, 2, 0, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id_note",
+                VALUES (?1, ?2, ?10, 0, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9) RETURNING id_note",
             )
             .bind(height)
             .bind(account)
@@ -2564,9 +2594,10 @@ async fn insert_orchard_notes(
             .bind(address.diversifier().as_array().to_vec())
             .bind(rcm.to_vec())
             .bind(rho.to_bytes().to_vec())
+            .bind(pool)
             .fetch_one(&mut *connection)
             .await
-            .expect("orchard note"),
+            .expect("note"),
         );
     }
 
@@ -2641,7 +2672,7 @@ fn orchard_tree_levels(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
 }
 
 #[tokio::test]
-async fn zip219_max_sendable_mixed_sapling_and_legacy_orchard_matches_builder_fee() {
+async fn zip219_max_sendable_sapling_beside_legacy_orchard_pays_the_fee_from_sapling() {
     let tip = NU8_ACTIVATION - 1;
     let mut connection = memory_db().await;
     let account = funded_account(&mut connection, tip, &[]).await;
@@ -2652,7 +2683,7 @@ async fn zip219_max_sendable_mixed_sapling_and_legacy_orchard_matches_builder_fe
         .with_sapling_tree(s_tree)
         .with_orchard_tree(o_tree);
 
-    check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 100_000, 5_000)
+    check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 98_000, 2_000)
         .await;
 }
 
@@ -2778,8 +2809,7 @@ async fn max_sendable_keeps_consistent_target_height_across_nu8_activation_bound
 }
 
 #[tokio::test]
-async fn zip219_max_sendable_mixed_sapling_and_three_transparent_utxos_converges_past_three_iters()
-{
+async fn zip219_max_sendable_sapling_beside_three_transparent_utxos_pays_the_fee_from_sapling() {
     let tip = NU8_ACTIVATION - 1;
     let mut connection = memory_db().await;
     let account = funded_account(&mut connection, tip, &[4_500, 2_000, 1_500]).await;
@@ -2787,7 +2817,7 @@ async fn zip219_max_sendable_mixed_sapling_and_three_transparent_utxos_converges
     let addr = sapling_only_recipient(&mut connection, account).await;
     let srv = silent_server(&[tip]).with_sapling_tree(s_tree);
 
-    check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 100_000, 6_000)
+    check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 98_000, 2_000)
         .await;
 }
 
@@ -2840,22 +2870,25 @@ async fn nu8_transparent_and_sapling_only_account_uses_transparent_change() {
         &mut connection,
         &srv,
         account,
-        Payment::to(addr.clone(), 100_000),
+        Payment {
+            src_pools: 1,
+            ..Payment::to(foreign_transparent(), 1_000)
+        },
     )
     .await
     .expect("T+S-only account must select transparent change at NU8");
     let tx_plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
     let paid = paid_outputs(&tx_plan);
     assert!(
-        paid.iter().any(|&(p, _, amt)| p == 1 && amt == 100_000),
-        "missing Sapling recipient output: {paid:?}"
+        paid.contains(&(0, Some(foreign_transparent()), 1_000)),
+        "missing transparent recipient output: {paid:?}"
     );
     assert!(
         paid.iter().any(|&(p, _, amt)| p == 0 && amt == 4_000),
         "change must go to transparent pool 0: {paid:?}"
     );
 
-    check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 100_000, 3_000)
+    check_nu8_sapling_max_sendable_replay(&mut connection, &srv, account, addr, 98_000, 2_000)
         .await;
 
     // A T+S-only account (with BIP-44 transparent xvk but no Orchard key):
@@ -3171,26 +3204,30 @@ async fn nu8_single_taddr_and_sapling_account_uses_single_taddr_for_transparent_
         false,
     )
     .await
-    .expect("single-taddr T+S account must quote Sapling max_sendable via transparent change");
+    .expect("single-taddr T+S account must quote Sapling max_sendable from Sapling alone");
     assert_eq!(
         max,
         MaxSendable {
-            amount: 100_000,
-            fee: 3_000,
+            amount: 98_000,
+            fee: 2_000,
             limited_by_size: false,
+            source_pools: Some(SAPLING),
         }
     );
+    let replayed = send_everything(&mut connection, &srv, account, addr, &max).await;
+    assert_eq!(fee_of(&replayed), max.fee);
+
     let package = plan(
         &mut connection,
         &srv,
         account,
         Payment {
-            recipient_pays_fee: true,
-            ..Payment::to(addr, max.amount + max.fee)
+            src_pools: 1,
+            ..Payment::to(foreign_transparent(), 1_000)
         },
     )
     .await
-    .expect("single-taddr T+S replay must succeed");
+    .expect("single-taddr T+S account pays from its transparent funds");
     let tx_plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
     let paid = paid_outputs(&tx_plan);
     assert!(
@@ -3217,6 +3254,619 @@ async fn nu8_single_taddr_and_sapling_account_uses_single_taddr_for_transparent_
         ),
         "expected RequiresTransparentKey, got {tex_err:#}"
     );
+}
+
+/// Every key, and an account without an Orchard one.
+const KEYS_WITH_SAPLING_AND_TRANSPARENT: [Option<u8>; 2] = [None, Some(0b0011)];
+
+/// An account with the keys of `pools` at NU8, holding the `transparent` notes and one `sapling`
+/// note.
+async fn transparent_and_sapling_funded(
+    connection: &mut SqliteConnection,
+    pools: Option<u8>,
+    transparent: &[u64],
+    sapling: u64,
+) -> (u32, ScriptedServer) {
+    let account = funded_account_of(connection, TEST_PHRASE, pools, PQ_TIP, transparent).await;
+    let tree = insert_sapling_note(connection, account, PQ_TIP, sapling).await;
+    (account, silent_server(&[PQ_TIP]).with_sapling_tree(tree))
+}
+
+#[tokio::test]
+async fn plan_transaction_sapling_and_transparent_funds_at_nu8_spends_only_one_of_them() {
+    for keys in KEYS_WITH_SAPLING_AND_TRANSPARENT {
+        for (amount, spent) in [
+            (50_000, vec![(1, 100_000)]),
+            (150_000, vec![(0, 80_000), (0, 80_000)]),
+        ] {
+            let mut connection = memory_db().await;
+            let (account, server) =
+                transparent_and_sapling_funded(&mut connection, keys, &[80_000; 2], 100_000).await;
+
+            let package = plan(
+                &mut connection,
+                &server,
+                account,
+                Payment::to(foreign_transparent(), amount),
+            )
+            .await
+            .expect("plan");
+
+            let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+            let inputs: Vec<(u8, u64)> = plan
+                .inputs
+                .iter()
+                .map(|input| (input.pool, input.amount.unwrap_or_default()))
+                .filter(|&(_, value)| value > 0)
+                .collect();
+            assert_eq!(inputs, spent, "{amount} with keys {keys:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_payment_only_a_sapling_mix_can_fund_at_nu8_is_sapling_pool_closed() {
+    for keys in KEYS_WITH_SAPLING_AND_TRANSPARENT {
+        let mut connection = memory_db().await;
+        let (account, server) =
+            transparent_and_sapling_funded(&mut connection, keys, &[100_000], 100_000).await;
+        let sapling = sapling_only_recipient(&mut connection, account).await;
+        for (address, amount) in [(foreign_transparent(), 150_000), (sapling, 99_000)] {
+            let refused = plan(
+                &mut connection,
+                &server,
+                account,
+                Payment::to(address.clone(), amount),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{address} was paid with keys {keys:?}"));
+
+            assert!(
+                matches!(refused.downcast_ref(), Some(Error::SaplingPoolClosed)),
+                "{address} with keys {keys:?}: {refused:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_refusals_of_a_wallet_with_sapling_at_nu8_name_their_reason() {
+    /// 1 PQ input and 1 legacy output cost 10 actions, which leaves a change of 30.
+    const PQ_DUST_PAYMENT: u64 = 1_000_000 - 10_000 - 30;
+    let mut connection = memory_db().await;
+    let (account, server) =
+        transparent_and_sapling_funded(&mut connection, None, &[100_000], 100_000).await;
+    let tree = insert_orchard_notes(&mut connection, account, PQ_TIP, &[100_000; 150]).await;
+    pq_coin(&mut connection, account, PQ_TIP, 1_000_000).await;
+    let server = server.with_orchard_tree(tree);
+
+    let mut reasons = vec![];
+    for (src_pools, amount) in [
+        (ALL_POOLS, 14_500_000),
+        (1 << 1 | 1 << PQ_SOURCE, PQ_DUST_PAYMENT),
+        (0b0011, 150_000),
+        (0b0011, 500_000),
+    ] {
+        let error = plan(
+            &mut connection,
+            &server,
+            account,
+            Payment {
+                src_pools,
+                ..Payment::to(foreign_transparent(), amount)
+            },
+        )
+        .await
+        .err()
+        .expect("refused");
+        reasons.push(match error.downcast_ref() {
+            Some(Error::TransactionTooLarge) => "too large",
+            Some(Error::DustChange) => "dust change",
+            Some(Error::SaplingPoolClosed) => "only a mix",
+            Some(Error::NoFeasibleSelection) => "not enough",
+            _ => panic!("{error:#}"),
+        });
+    }
+
+    assert_eq!(
+        reasons,
+        ["too large", "dust change", "only a mix", "not enough"]
+    );
+}
+
+/// Such an account has only the closed Sapling pool for the change of the first step.
+#[tokio::test]
+async fn plan_transaction_tex_of_an_account_without_orchard_at_nu8_works_only_without_change() {
+    let mut connection = memory_db().await;
+    let account = funded_account_of(
+        &mut connection,
+        TEST_PHRASE,
+        Some(0b0011),
+        PQ_TIP,
+        &[10_000],
+    )
+    .await;
+    let server = silent_server(&[PQ_TIP]);
+
+    let exact = plan(
+        &mut connection,
+        &server,
+        account,
+        Payment::to(tex_address(), 6_000),
+    )
+    .await
+    .expect("10 000 less the fees of both steps");
+    let with_change = plan(
+        &mut connection,
+        &server,
+        account,
+        Payment::to(tex_address(), 2_000),
+    )
+    .await
+    .err()
+    .expect("refused");
+
+    let usk = derive_spending_key(&Network::Main, TEST_PHRASE, None, 0).expect("usk");
+    let signed = sign_transaction(&mut connection, account, &Network::Main, &exact, &usk)
+        .await
+        .expect("sign");
+    let raw = extract_pczt(&signed.pczt).await.expect("extract");
+    let parent = read_transaction(&raw).expect("parent");
+    assert!(parent.sapling_bundle().is_none());
+    assert!(
+        matches!(with_change.downcast_ref(), Some(Error::SaplingPoolClosed)),
+        "{with_change:#}"
+    );
+}
+
+const SAPLING: u8 = 1 << 1;
+const NOT_SAPLING: u8 = ALL_POOLS & !SAPLING;
+
+/// The coins of a wallet with every key at NU8.
+#[derive(Default)]
+struct Funds<'a> {
+    transparent: &'a [u64],
+    sapling: u64,
+    orchard: &'a [u64],
+    ironwood: &'a [u64],
+    pq: u64,
+}
+
+async fn funded_at_nu8(
+    connection: &mut SqliteConnection,
+    funds: Funds<'_>,
+) -> (u32, ScriptedServer) {
+    let account = funded_account(connection, PQ_TIP, funds.transparent).await;
+    let mut server = silent_server(&[PQ_TIP]);
+    if funds.sapling > 0 {
+        let tree = insert_sapling_note(connection, account, PQ_TIP, funds.sapling).await;
+        server = server.with_sapling_tree(tree);
+    }
+    if !funds.orchard.is_empty() {
+        let tree = insert_action_notes(connection, account, PQ_TIP, 2, funds.orchard).await;
+        server = server.with_orchard_tree(tree);
+    }
+    if !funds.ironwood.is_empty() {
+        let tree = insert_action_notes(connection, account, PQ_TIP, 3, funds.ironwood).await;
+        server = server.with_ironwood_tree(tree);
+    }
+    if funds.pq > 0 {
+        pq_coin(connection, account, PQ_TIP, funds.pq).await;
+    }
+    (account, server)
+}
+
+#[tokio::test]
+async fn max_sendable_sapling_beside_another_pool_at_nu8_quotes_and_replays_the_richer_set() {
+    // (the pool beside Sapling, the fee of its two notes to a unified and a transparent address)
+    for (pool, to_unified, to_transparent) in
+        [(0, 4_000, 2_000), (2, 4_000, 3_000), (3, 2_000, 3_000)]
+    {
+        for (notes, unified, transparent) in [
+            (
+                &[60_000, 60_000][..],
+                (120_000 - to_unified, to_unified, NOT_SAPLING),
+                (120_000 - to_transparent, to_transparent, NOT_SAPLING),
+            ),
+            (
+                &[50_000][..],
+                (96_000, 4_000, SAPLING),
+                (97_000, 3_000, SAPLING),
+            ),
+        ] {
+            let mut connection = memory_db().await;
+            let notes_of = |other| if pool == other { notes } else { &[] };
+            let funds = Funds {
+                transparent: notes_of(0),
+                sapling: 100_000,
+                orchard: notes_of(2),
+                ironwood: notes_of(3),
+                ..Funds::default()
+            };
+            let (account, server) = funded_at_nu8(&mut connection, funds).await;
+            for (address, expected) in [
+                (
+                    sapling_only_recipient(&mut connection, account).await,
+                    (98_000, 2_000, SAPLING),
+                ),
+                (shielded_recipient(&mut connection, account).await, unified),
+                (foreign_transparent(), transparent),
+            ] {
+                let max = replayed_max(
+                    &mut connection,
+                    &server,
+                    account,
+                    address.clone(),
+                    &pq_options(ALL_POOLS, false, false),
+                )
+                .await;
+
+                assert_eq!(
+                    (max.amount, max.fee, max.source_pools),
+                    (expected.0, expected.1, Some(expected.2)),
+                    "{notes:?} in pool {pool} to {address}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_sapling_beside_costlier_coins_at_nu8_quotes_what_they_deliver_after_fees() {
+    let mut connection = memory_db().await;
+    let ten_notes = Funds {
+        sapling: 100_000,
+        ironwood: &[10_000; 10],
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, ten_notes).await;
+    let unified = shielded_recipient(&mut connection, account).await;
+    let max = replayed_max(
+        &mut connection,
+        &server,
+        account,
+        unified,
+        &pq_options(ALL_POOLS, false, false),
+    )
+    .await;
+    assert_eq!((max.amount, max.source_pools), (96_000, Some(SAPLING)));
+
+    let mut connection = memory_db().await;
+    let every_pool = Funds {
+        transparent: &[2_000; 32],
+        sapling: 100_000,
+        ironwood: &[25_500],
+        pq: 10_500,
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, every_pool).await;
+    let unified = shielded_recipient(&mut connection, account).await;
+    let max = replayed_max(
+        &mut connection,
+        &server,
+        account,
+        unified,
+        &pq_options(WITH_PQ, false, false),
+    )
+    .await;
+    assert_eq!((max.amount, max.source_pools), (96_000, Some(SAPLING)));
+
+    let mut connection = memory_db().await;
+    let larger_sum = Funds {
+        transparent: &[50_000; 2],
+        sapling: 100_000,
+        orchard: &[1_100],
+        ironwood: &[1_100],
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, larger_sum).await;
+    let max = replayed_max(
+        &mut connection,
+        &server,
+        account,
+        foreign_transparent(),
+        &pq_options(ALL_POOLS, false, false),
+    )
+    .await;
+    assert_eq!((max.amount, max.source_pools), (97_000, Some(SAPLING)));
+}
+
+#[tokio::test]
+async fn max_sendable_with_the_pq_bit_at_nu8_keeps_it_in_the_pools_to_prepare_with() {
+    let mut connection = memory_db().await;
+    let funds = Funds {
+        sapling: 20_000,
+        pq: 1_000_000,
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, funds).await;
+    let unified = shielded_recipient(&mut connection, account).await;
+
+    let max = replayed_max(
+        &mut connection,
+        &server,
+        account,
+        unified,
+        &pq_options(WITH_PQ, false, false),
+    )
+    .await;
+
+    assert_eq!(max.amount, 988_000);
+    assert_eq!(max.source_pools, Some(WITH_PQ & !SAPLING));
+}
+
+#[tokio::test]
+async fn max_sendable_a_set_that_cannot_pay_at_nu8_does_not_hide_the_other() {
+    for (ironwood, sapling, address, amount, winner) in [
+        (3_000, 100_000, foreign_transparent(), 97_000, SAPLING),
+        (3_000, 100_000, tex_address(), 95_000, SAPLING),
+        (100_000, 3_000, foreign_transparent(), 97_000, NOT_SAPLING),
+        (100_000, 3_000, tex_address(), 95_000, NOT_SAPLING),
+        // 56 after the fee of 4 000, one below what a post-quantum output may carry.
+        (100_000, 4_056, pq_only_ua(), 96_000, NOT_SAPLING),
+    ] {
+        let mut connection = memory_db().await;
+        let funds = Funds {
+            sapling,
+            ironwood: &[ironwood],
+            ..Funds::default()
+        };
+        let (account, server) = funded_at_nu8(&mut connection, funds).await;
+
+        let max = replayed_max(
+            &mut connection,
+            &server,
+            account,
+            address.clone(),
+            &pq_options(ALL_POOLS, false, false),
+        )
+        .await;
+
+        assert_eq!(
+            (max.amount, max.source_pools),
+            (amount, Some(winner)),
+            "Ironwood {ironwood}, Sapling {sapling} to {address}"
+        );
+    }
+}
+
+/// Only a comparison of two sets reads the builder's surplus as nothing to deliver.
+#[tokio::test]
+async fn max_sendable_one_pool_worth_only_its_fee_at_nu8_returns_the_builder_error() {
+    let mut connection = memory_db().await;
+    let funds = Funds {
+        ironwood: &[3_000],
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, funds).await;
+
+    let error = quote_with(
+        &mut connection,
+        &server,
+        account,
+        foreign_transparent(),
+        &pq_options(1 << 3, false, false),
+    )
+    .await
+    .expect_err("the builder is left with a surplus");
+
+    assert!(is_builder_surplus(&error), "{error:#}");
+}
+
+#[tokio::test]
+async fn max_sendable_hardware_signing_at_nu8_quotes_sapling_beside_ironwood_it_cannot_spend() {
+    let options = pq_options(ALL_POOLS, true, false);
+    let mut connection = memory_db().await;
+    let beside_sapling = Funds {
+        sapling: 100_000,
+        ironwood: &[200_000],
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, beside_sapling).await;
+    let max = replayed_max(
+        &mut connection,
+        &server,
+        account,
+        foreign_transparent(),
+        &options,
+    )
+    .await;
+    assert_eq!((max.amount, max.source_pools), (97_000, Some(SAPLING)));
+
+    let mut connection = memory_db().await;
+    let alone = Funds {
+        ironwood: &[200_000],
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, alone).await;
+    let error = quote_with(
+        &mut connection,
+        &server,
+        account,
+        foreign_transparent(),
+        &options,
+    )
+    .await
+    .expect_err("a v5 transaction cannot carry Ironwood");
+    assert_eq!(
+        error.to_string(),
+        "Hardware signing cannot spend or receive Ironwood funds"
+    );
+}
+
+#[tokio::test]
+async fn max_sendable_tex_without_funds_at_nu8_stays_a_typed_refusal() {
+    for (keys, hardware_signing, expected) in [
+        (None, true, TexRefusal::RequiresSoftwareSigning),
+        (SAPLING_KEY_ONLY, false, TexRefusal::RequiresTransparentKey),
+    ] {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, keys)
+            .await
+            .expect("restore");
+        for pool in 0..NUM_POOLS as u8 {
+            set_pool_sync_height_for_account(&mut connection, account, pool, PQ_TIP).await;
+        }
+
+        let error = quote_with(
+            &mut connection,
+            &silent_server(&[PQ_TIP]),
+            account,
+            tex_address(),
+            &pq_options(ALL_POOLS, hardware_signing, false),
+        )
+        .await
+        .expect_err("refused");
+
+        assert_eq!(refusal(error), expected);
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_equal_sets_at_nu8_leaves_sapling_alone() {
+    let mut connection = memory_db().await;
+    let funds = Funds {
+        sapling: 100_000,
+        ironwood: &[100_000],
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, funds).await;
+
+    let max = replayed_max(
+        &mut connection,
+        &server,
+        account,
+        foreign_transparent(),
+        &pq_options(ALL_POOLS, false, false),
+    )
+    .await;
+
+    assert_eq!(
+        max,
+        MaxSendable {
+            amount: 97_000,
+            fee: 3_000,
+            limited_by_size: false,
+            source_pools: Some(NOT_SAPLING),
+        }
+    );
+}
+
+#[tokio::test]
+async fn max_sendable_tree_state_request_failing_at_nu8_is_returned_as_it_is() {
+    for (ironwood, to_sapling, failing) in [
+        (60_000, false, 1),
+        (60_000, false, 2),
+        // The set without Sapling answers before it plans, so the first request is Sapling's.
+        (60_000, true, 1),
+        // This set covers only its own fee, which must not turn its failure into a zero.
+        (3_000, false, 1),
+    ] {
+        let mut connection = memory_db().await;
+        let funds = Funds {
+            sapling: 100_000,
+            ironwood: &[ironwood],
+            ..Funds::default()
+        };
+        let (account, server) = funded_at_nu8(&mut connection, funds).await;
+        let address = if to_sapling {
+            sapling_only_recipient(&mut connection, account).await
+        } else {
+            foreign_transparent()
+        };
+
+        let quoted = quote_with(
+            &mut connection,
+            &server.failing_tree_state(failing),
+            account,
+            address,
+            &pq_options(ALL_POOLS, false, false),
+        )
+        .await;
+
+        assert_eq!(
+            quoted.map_err(|error| error.to_string()),
+            Err(TREE_STATE_UNAVAILABLE.to_string()),
+            "Ironwood {ironwood}, to Sapling {to_sapling}, request {failing}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_tex_from_transparent_funds_at_nu8_takes_two_steps_only_with_an_orchard_key() {
+    for (keys, amount, steps) in [(Some(0b0011), 8_000, 1), (None, 6_000, 2)] {
+        let mut connection = memory_db().await;
+        let account =
+            funded_account_of(&mut connection, TEST_PHRASE, keys, PQ_TIP, &[10_000]).await;
+        let server = silent_server(&[PQ_TIP]);
+        let options = pq_options(ALL_POOLS, false, false);
+
+        let max = replayed_max(&mut connection, &server, account, tex_address(), &options).await;
+        let package = send_everything(&mut connection, &server, account, tex_address(), &max).await;
+
+        let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+        assert_eq!((max.amount, plan.steps), (amount, steps), "{keys:?}");
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_without_two_sets_to_choose_from_at_nu8_names_no_source_pools() {
+    let funds = || Funds {
+        transparent: &[100_000],
+        sapling: 100_000,
+        orchard: &[100_000],
+        ironwood: &[100_000],
+        ..Funds::default()
+    };
+    for (src_pools, external_pczt_signing) in [
+        (1, false),
+        (1 << 1, false),
+        (1 << 2, false),
+        (1 << 3, false),
+        (NOT_SAPLING, false),
+        (ALL_POOLS, true),
+    ] {
+        let mut connection = memory_db().await;
+        let (account, server) = funded_at_nu8(&mut connection, funds()).await;
+
+        let max = quote_with(
+            &mut connection,
+            &server,
+            account,
+            foreign_transparent(),
+            &pq_options(src_pools, false, external_pczt_signing),
+        )
+        .await
+        .expect("max");
+
+        assert!(max.amount > 0, "{src_pools:#b}");
+        assert_eq!(max.source_pools, None, "{src_pools:#b}");
+    }
+
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[500]).await;
+    let nothing = quote_max(
+        &mut connection,
+        &silent_server(&[PQ_TIP]),
+        account,
+        foreign_transparent(),
+    )
+    .await;
+    assert_eq!(nothing, MaxSendable::default());
+}
+
+#[tokio::test]
+async fn max_sendable_sapling_beside_transparent_before_nu8_still_spends_both() {
+    let tip = NU8_ACTIVATION - 2;
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, tip, &[50_000]).await;
+    let tree = insert_sapling_note(&mut connection, account, tip, 100_000).await;
+    let server = silent_server(&[tip]).with_sapling_tree(tree);
+
+    let max = quote_max(&mut connection, &server, account, foreign_transparent()).await;
+
+    assert_eq!((max.amount, max.source_pools), (147_000, None));
 }
 
 /// Adds a post-quantum coin of `value` at `height` to `account`'s post-quantum address.
@@ -3789,6 +4439,55 @@ async fn max_sendable_150_orchard_notes_to_a_unified_address_serializes_within_t
     assert!(max.limited_by_size);
     assert!(ironwood_actions.is_some());
     assert!(raw.len() <= MAX_RELAY_TX_SIZE, "{} bytes", raw.len());
+}
+
+const ORCHARD_AND_IRONWOOD: u8 = 0b1100;
+
+/// What Max delivers to `address` from an account holding only these legacy Orchard and Ironwood
+/// notes; no `address` is the account's own unified one.
+async fn max_from_orchard_and_ironwood(
+    orchard: &[u64],
+    ironwood: &[u64],
+    address: Option<String>,
+) -> u64 {
+    let mut connection = memory_db().await;
+    let funds = Funds {
+        orchard,
+        ironwood,
+        ..Funds::default()
+    };
+    let (account, server) = funded_at_nu8(&mut connection, funds).await;
+    let address = match address {
+        Some(address) => address,
+        None => shielded_recipient(&mut connection, account).await,
+    };
+    quote_with(
+        &mut connection,
+        &server,
+        account,
+        address,
+        &pq_options(ORCHARD_AND_IRONWOOD, false, false),
+    )
+    .await
+    .expect("max")
+    .amount
+}
+
+#[tokio::test]
+async fn max_sendable_orchard_note_and_96_ironwood_notes_delivers_what_fits_the_relay_size() {
+    let amount = max_from_orchard_and_ironwood(&[300_000], &[100_000; 96], None).await;
+
+    assert_eq!(amount, 9_505_000);
+}
+
+#[tokio::test]
+async fn max_sendable_98_orchard_notes_and_an_ironwood_one_delivers_what_fits_the_relay_size() {
+    let orchard: Vec<u64> = (0..12).map(|k| 1_000 << k).chain([5_000_000; 86]).collect();
+
+    let amount =
+        max_from_orchard_and_ironwood(&orchard, &[3_000], Some(foreign_transparent())).await;
+
+    assert_eq!(amount, 433_996_000);
 }
 
 /// `effects` as a transaction whose proofs and signatures are zeros of their real sizes.

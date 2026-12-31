@@ -111,4 +111,22 @@ class PaymentDtoTest {
 
         assertTrue(max.limitedBySize)
     }
+
+    @Test
+    fun parseMaxSendable_sourcePools_reachTheCallerWithEveryBit() {
+        val max = parseMaxSendable("""{"amount":97000,"fee":3000,"limitedBySize":false,"sourcePools":29}""")
+
+        assertEquals(
+            PoolSet.of(Pool.TRANSPARENT, Pool.ORCHARD, Pool.IRONWOOD, Pool.POST_QUANTUM),
+            max.sourcePools,
+        )
+    }
+
+    @Test
+    fun parseMaxSendable_sourcePoolsNullOrFromAnOlderNative_isNull() {
+        val absent = parseMaxSendable("""{"amount":97000,"fee":3000,"limitedBySize":false}""")
+        val explicit = parseMaxSendable("""{"amount":97000,"fee":3000,"limitedBySize":false,"sourcePools":null}""")
+
+        assertEquals(listOf(null, null), listOf(absent.sourcePools, explicit.sourcePools))
+    }
 }

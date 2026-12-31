@@ -37,6 +37,10 @@ pub struct MaxSendable {
     pub fee: u64,
     /// The relay size limit, not the balance, bounds `amount`.
     pub limited_by_size: bool,
+    /// The source pools to prepare `amount` with, when Max had to choose between Sapling and the
+    /// other pools: one transaction may not spend from both after NU8. It is what the plan may
+    /// spend from, not what it spends. `None` when there was no choice or nothing to deliver.
+    pub source_pools: Option<u8>,
 }
 
 /// ZIP-317 marginal fee for a transaction mined at `target_height`, normally the chain tip + 1.

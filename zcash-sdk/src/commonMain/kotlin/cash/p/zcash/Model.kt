@@ -40,6 +40,11 @@ public data class PoolBalance(private val byPool: Map<Pool, Balance>) {
  * and transparent never cost separate databases or separate chain scans.
  */
 public data class Addresses(
+    /**
+     * The address to receive on: the Orchard receiver alone, the same as [orchard]. A key without Orchard
+     * keeps the unified address of the pools it has; `null` for a standalone transparent or Sapling key.
+     * Addresses shown by earlier versions also held the transparent and Sapling receivers and stay valid.
+     */
     val unified: String?,
     val sapling: String?,
     val orchard: String?,
@@ -176,6 +181,7 @@ public data class Recipient(
 )
 
 public data class PaymentOptions(
+    /** What the payment may spend. From NU8 on it spends either Sapling alone or only the others (ZIP 219). */
     val sourcePools: PoolSet = PoolSet.ALL,
     val recipientPaysFee: Boolean = false,
     val smartTransparent: Boolean = false,
@@ -527,15 +533,22 @@ public data class SendSummary(
 }
 
 /**
- * What sending the whole balance delivers. To send it, prepare [amount] + [fee] with
- * [PaymentOptions.recipientPaysFee] = `true` and `smartTransparent = false` (which `maxSendable`
- * plans with): a plain plan for [amount] may leave a note behind.
+ * What sending the whole balance delivers. To send it, prepare [amount] + [fee] with the options of
+ * the quote changed to `options.copy(sourcePools = max.sourcePools ?: options.sourcePools,
+ * recipientPaysFee = true, smartTransparent = false)`: a plain plan for [amount] may leave a note
+ * behind.
  */
 public data class MaxSendable(
     val amount: Long,
     val fee: Long,
     /** The relay size limit, not the balance, bounds [amount]: the rest needs another transaction. */
     val limitedBySize: Boolean,
+    /**
+     * The pools to prepare with when Max had to choose: from NU8 on one transaction does not spend
+     * Sapling and another pool. It is what the payment may spend from, not a list of the pools it
+     * spends. `null` when there was no choice or nothing can be delivered.
+     */
+    val sourcePools: PoolSet? = null,
 )
 
 /**
