@@ -47,6 +47,10 @@ public class ZcashException(
     public val saplingPoolClosed: Boolean
         get() = "[sapling-closed]" in message.orEmpty()
 
+    /** Set when the payment has a memo and goes to a transparent or post-quantum receiver of a unified address. */
+    public val memoNotAllowed: Boolean
+        get() = "[memo-not-allowed]" in message.orEmpty()
+
     /** Set when a hardware or external signer was asked to pay a post-quantum address. */
     public val postQuantumAddress: Boolean
         get() = "[post-quantum-address]" in message.orEmpty()

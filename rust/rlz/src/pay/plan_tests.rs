@@ -14,6 +14,14 @@ use tonic::async_trait;
 use zcash_keys::address::UnifiedAddress;
 use zcash_primitives::transaction::Transaction;
 
+use sapling_crypto::{
+    bundle::OutputDescription,
+    note::ExtractedNoteCommitment as SaplingCommitment,
+    note_encryption::{SaplingDomain, Zip212Enforcement},
+    value::ValueCommitment,
+};
+use zcash_note_encryption::{try_output_recovery_with_ovk, EphemeralKeyBytes};
+
 use orchard::{
     keys::{FullViewingKey, Scope},
     note::{AssetBase, ExtractedNoteCommitment, RandomSeed, Rho},
@@ -25,11 +33,14 @@ use zcash_address::{
     ToAddress as _, ZcashAddress,
 };
 use zcash_keys::encoding::{encode_extended_spending_key, AddressCodec as _};
-use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkType};
+use zcash_protocol::{
+    consensus::{BlockHeight, BranchId, NetworkType},
+    memo::MemoBytes,
+};
 use zcash_transparent::{address::TransparentAddress, bundle::OutPoint};
 
 use crate::account::{
-    derive_spending_key, get_account_full_address,
+    derive_spending_key, get_account_full_address, get_sapling_vk,
     tests::{restore, test_usk, TEST_PHRASE},
 };
 use crate::api::coin::Network;
@@ -456,6 +467,7 @@ struct Payment {
     others: Vec<Recipient>,
     asset_base: Vec<u8>,
     memo: Option<String>,
+    memo_bytes: Option<Vec<u8>>,
 }
 
 impl Payment {
@@ -471,6 +483,7 @@ impl Payment {
             others: vec![],
             asset_base: vec![],
             memo: None,
+            memo_bytes: None,
         }
     }
 }
@@ -487,6 +500,7 @@ async fn plan(
         pools: payment.pools,
         asset_base: payment.asset_base,
         user_memo: payment.memo,
+        memo_bytes: payment.memo_bytes,
         ..Recipient::default()
     };
     let recipients = [vec![recipient], payment.others].concat();
@@ -3437,22 +3451,30 @@ async fn funded_at_nu8(
     connection: &mut SqliteConnection,
     funds: Funds<'_>,
 ) -> (u32, ScriptedServer) {
-    let account = funded_account(connection, PQ_TIP, funds.transparent).await;
-    let mut server = silent_server(&[PQ_TIP]);
+    funded_at(connection, PQ_TIP, funds).await
+}
+
+async fn funded_at(
+    connection: &mut SqliteConnection,
+    tip: u32,
+    funds: Funds<'_>,
+) -> (u32, ScriptedServer) {
+    let account = funded_account(connection, tip, funds.transparent).await;
+    let mut server = silent_server(&[tip]);
     if funds.sapling > 0 {
-        let tree = insert_sapling_note(connection, account, PQ_TIP, funds.sapling).await;
+        let tree = insert_sapling_note(connection, account, tip, funds.sapling).await;
         server = server.with_sapling_tree(tree);
     }
     if !funds.orchard.is_empty() {
-        let tree = insert_action_notes(connection, account, PQ_TIP, 2, funds.orchard).await;
+        let tree = insert_action_notes(connection, account, tip, 2, funds.orchard).await;
         server = server.with_orchard_tree(tree);
     }
     if !funds.ironwood.is_empty() {
-        let tree = insert_action_notes(connection, account, PQ_TIP, 3, funds.ironwood).await;
+        let tree = insert_action_notes(connection, account, tip, 3, funds.ironwood).await;
         server = server.with_ironwood_tree(tree);
     }
     if funds.pq > 0 {
-        pq_coin(connection, account, PQ_TIP, funds.pq).await;
+        pq_coin(connection, account, tip, funds.pq).await;
     }
     (account, server)
 }
@@ -3867,6 +3889,486 @@ async fn max_sendable_sapling_beside_transparent_before_nu8_still_spends_both() 
     let max = quote_max(&mut connection, &server, account, foreign_transparent()).await;
 
     assert_eq!((max.amount, max.source_pools), (147_000, None));
+}
+
+/// Unified addresses without an Orchard receiver, from the public zcash-test-vectors: nobody's here.
+const SAPLING_P2PKH_UA: &str = "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt27ve5948mzpfdvckzaect2jtte308mkwlycj2u0eac077wu70vqcetkxf";
+const SAPLING_P2SH_UA: &str = "u1j8jgd2veckfxv4lx5snl65cck7afde2hv0hd6hhzdqg65kxyxl7w4jgmjzdcattpmq5p5nm74822kw8hmj8j425f4ljhxu7lxnype5nhfzc6kx3v0qlrv24x2hrtrmlvqspvwq3rqes";
+
+const TRANSPARENT: u8 = 1;
+/// The masks of the Kotlin `PoolSet.SHIELDED` and `PoolSet.ALL`.
+const SHIELDED_MASK: u8 = 0b1110;
+const EVERY_POOL_MASK: u8 = 0b11111;
+
+/// The pools of the outputs worth `amount`.
+fn pools_receiving(package: &PcztPackage, amount: u64) -> Vec<u8> {
+    let plan = TxPlan::from_package(&Network::Main, package).expect("plan");
+    paid_outputs(&plan)
+        .iter()
+        .filter(|paid| paid.2 == amount)
+        .map(|paid| paid.0)
+        .collect()
+}
+
+fn pools_spent(package: &PcztPackage) -> Vec<u8> {
+    let plan = TxPlan::from_package(&Network::Main, package).expect("plan");
+    let spent = plan.inputs.iter().filter(|i| i.amount.unwrap_or(0) > 0);
+    let mut pools: Vec<u8> = spent.map(|input| input.pool).collect();
+    pools.dedup();
+    pools
+}
+
+/// The memo of the Sapling output worth `amount`, read with the sender's own key.
+async fn sapling_memo(
+    connection: &mut SqliteConnection,
+    account: u32,
+    package: &PcztPackage,
+    amount: u64,
+) -> Vec<u8> {
+    let viewing_key = get_sapling_vk(connection, account).await.expect("read");
+    let ovk = viewing_key.expect("sapling key").to_ovk(Scope::External);
+    let pczt = Pczt::parse(&package.pczt).expect("pczt");
+    let mut outputs = pczt.sapling().outputs().iter();
+    let paid = outputs.find(|output| *output.value() == Some(amount));
+    let paid = paid.expect("a sapling output of the amount");
+
+    let cv = ValueCommitment::from_bytes_not_small_order(paid.cv()).unwrap();
+    let out_ciphertext = paid.out_ciphertext().clone().try_into().unwrap();
+    let output = OutputDescription::from_parts(
+        cv.clone(),
+        SaplingCommitment::from_bytes(paid.cmu()).unwrap(),
+        EphemeralKeyBytes(*paid.ephemeral_key()),
+        paid.enc_ciphertext().clone().try_into().unwrap(),
+        out_ciphertext,
+        (),
+    );
+    let domain = SaplingDomain::new(Zip212Enforcement::On);
+    let (_, _, memo) =
+        try_output_recovery_with_ovk(&domain, &ovk, &output, &cv, &out_ciphertext).expect("own");
+    MemoBytes::from_bytes(&memo)
+        .expect("memo")
+        .as_slice()
+        .to_vec()
+}
+
+/// Why a plan or a quote was refused, in the words of the error's kind.
+fn reason<T>(result: Result<T>) -> &'static str {
+    match result.err().expect("refused").downcast_ref() {
+        Some(Error::SaplingPoolClosed) => "sapling closed",
+        Some(Error::NoFeasibleSelection) => "not enough",
+        Some(Error::MemoNotAllowed) => "no memo",
+        Some(_) => "another refusal",
+        None => "invalid",
+    }
+}
+
+#[tokio::test]
+async fn plan_and_max_sendable_sapling_and_transparent_ua_across_nu8_pay_the_receiver_zip316_leaves(
+) {
+    for target in [NU8_ACTIVATION - 1, NU8_ACTIVATION, NU8_ACTIVATION + 1] {
+        let fallback = if target < NU8_ACTIVATION { 1 } else { 0 };
+        for (source, receiver) in [(0, fallback), (1, 1), (3, fallback)] {
+            for address in [SAPLING_P2PKH_UA, SAPLING_P2SH_UA] {
+                let notes_of = |pool| if pool == source { &[100_000][..] } else { &[] };
+                let funds = Funds {
+                    transparent: notes_of(0),
+                    sapling: notes_of(1).iter().sum(),
+                    ironwood: notes_of(3),
+                    ..Funds::default()
+                };
+                let mut connection = memory_db().await;
+                let (account, server) = funded_at(&mut connection, target - 1, funds).await;
+                let case = format!("{address} from pool {source} at {target}");
+
+                let package = plan(
+                    &mut connection,
+                    &server,
+                    account,
+                    Payment::to(address.to_string(), 30_000),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                assert_eq!(pools_receiving(&package, 30_000), [receiver], "{case}");
+                assert_eq!(pools_spent(&package), [source], "{case}");
+
+                let options = pq_options(ALL_POOLS, false, false);
+                let address = address.to_string();
+                let max = quote_with(&mut connection, &server, account, address.clone(), &options)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+                let everything =
+                    replay(&mut connection, &server, account, address, &max, &options).await;
+                assert_eq!(
+                    pools_receiving(&everything, max.amount),
+                    [receiver],
+                    "{case}"
+                );
+                assert_eq!(fee_of(&everything), max.fee, "{case}");
+                assert_eq!(max.amount + max.fee, 100_000, "{case}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_sapling_and_transparent_ua_from_every_source_prefers_sapling_and_never_mixes_it(
+) {
+    for (amount, expected) in [
+        (50_000, Ok((1, 1))),
+        (150_000, Ok((0, 0))),
+        (200_000, Err("sapling closed")),
+        (500_000, Err("not enough")),
+    ] {
+        let mut connection = memory_db().await;
+        let (account, server) =
+            transparent_and_sapling_funded(&mut connection, None, &[80_000; 2], 100_000).await;
+
+        let planned = plan(
+            &mut connection,
+            &server,
+            account,
+            Payment::to(SAPLING_P2PKH_UA.to_string(), amount),
+        )
+        .await;
+
+        match expected {
+            Ok((spent, receiver)) => {
+                let package = planned.expect("plan");
+                assert_eq!(pools_spent(&package), [spent], "{amount}");
+                assert_eq!(pools_receiving(&package, amount), [receiver], "{amount}");
+            }
+            Err(expected) => assert_eq!(reason(planned), expected, "{amount}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_sapling_and_transparent_ua_beside_sapling_quotes_and_replays_the_richer_set()
+{
+    for (ironwood, sources, receiver) in [(60_000, SAPLING, 1), (200_000, NOT_SAPLING, 0)] {
+        let mut connection = memory_db().await;
+        let funds = Funds {
+            sapling: 100_000,
+            ironwood: &[ironwood],
+            ..Funds::default()
+        };
+        let (account, server) = funded_at_nu8(&mut connection, funds).await;
+        let options = pq_options(ALL_POOLS, false, false);
+        let address = SAPLING_P2PKH_UA.to_string();
+
+        let max = replayed_max(&mut connection, &server, account, address.clone(), &options).await;
+        let package = replay(&mut connection, &server, account, address, &max, &options).await;
+
+        assert_eq!(max.source_pools, Some(sources), "{ironwood}");
+        assert_eq!(
+            pools_receiving(&package, max.amount),
+            [receiver],
+            "{ironwood}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_pools_of_a_sapling_and_transparent_ua_allow_or_refuse_the_public_receiver(
+) {
+    let masks = [
+        (None, Ok(0)),
+        (Some(0), Ok(0)),
+        (Some(ALL_POOLS), Ok(0)),
+        (Some(EVERY_POOL_MASK), Ok(0)),
+        (Some(SAPLING | TRANSPARENT), Ok(0)),
+        (Some(SAPLING), Err("sapling closed")),
+        (Some(SHIELDED_MASK), Err("sapling closed")),
+    ];
+    for (tip, closed) in [(NU8_ACTIVATION - 2, false), (NU8_ACTIVATION - 1, true)] {
+        let mut connection = memory_db().await;
+        let account = funded_account(&mut connection, tip, &[100_000]).await;
+        for (pools, at_nu8) in masks {
+            let planned = plan(
+                &mut connection,
+                &silent_server(&[tip]),
+                account,
+                Payment {
+                    pools,
+                    ..Payment::to(SAPLING_P2PKH_UA.to_string(), 30_000)
+                },
+            )
+            .await;
+
+            let result = match planned {
+                Ok(package) => Ok(pools_receiving(&package, 30_000)[0]),
+                refused => Err(reason(refused)),
+            };
+            let expected = if closed { at_nu8 } else { Ok(1) };
+            assert_eq!(result, expected, "{pools:?} with the tip at {tip}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_shielded_pools_of_a_sapling_and_transparent_ua_at_nu8_never_quote_a_public_output(
+) {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+    let server = silent_server(&[PQ_TIP]);
+    for (pools, expected) in [
+        (SHIELDED_MASK, Err("sapling closed")),
+        (SAPLING, Err("sapling closed")),
+        (EVERY_POOL_MASK, Ok(98_000)),
+    ] {
+        let recipient = Recipient {
+            address: SAPLING_P2PKH_UA.to_string(),
+            pools: Some(pools),
+            ..Recipient::default()
+        };
+
+        let quoted = quote(&mut connection, &server, account, &recipient, false).await;
+
+        let result = match quoted {
+            Ok(max) => Ok(max.amount),
+            refused => Err(reason(refused)),
+        };
+        assert_eq!(result, expected, "{pools:#b}");
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_pools_of_other_addresses_at_nu8_mean_what_they_did() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+    let full = shielded_recipient(&mut connection, account).await;
+    let all_receivers = {
+        let ua = UnifiedAddress::decode(&Network::Main, &full).expect("unified address");
+        let sapling = UnifiedAddress::decode(&Network::Main, SAPLING_P2PKH_UA).expect("vector");
+        UnifiedAddress::from_receivers(
+            ua.orchard().copied(),
+            sapling.sapling().copied(),
+            sapling.transparent().and_then(|r| r.legacy()).copied(),
+            None,
+            None,
+        )
+        .expect("receivers")
+        .encode(&Network::Main)
+    };
+    let sapling = {
+        let ua = UnifiedAddress::decode(&Network::Main, SAPLING_P2PKH_UA).expect("vector");
+        ua.sapling().expect("sapling").encode(&Network::Main)
+    };
+    for (address, pools, memo, expected) in [
+        (&all_receivers, None, None, Ok(3)),
+        (&all_receivers, Some(ALL_POOLS), None, Ok(3)),
+        (&all_receivers, Some(SHIELDED_MASK), None, Ok(3)),
+        (
+            &all_receivers,
+            Some(SAPLING | TRANSPARENT),
+            None,
+            Err("sapling closed"),
+        ),
+        (&sapling, None, None, Err("sapling closed")),
+        (&sapling, Some(ALL_POOLS), None, Err("invalid")),
+        (&pq_only_ua(), Some(EVERY_POOL_MASK), None, Err("invalid")),
+        (
+            &foreign_transparent(),
+            Some(ALL_POOLS),
+            Some("hi"),
+            Err("invalid"),
+        ),
+        (
+            &foreign_transparent(),
+            Some(SAPLING | TRANSPARENT),
+            Some("hi"),
+            Err("sapling closed"),
+        ),
+    ] {
+        let planned = plan(
+            &mut connection,
+            &silent_server(&[PQ_TIP]),
+            account,
+            Payment {
+                pools,
+                memo: memo.map(str::to_string),
+                ..Payment::to(address.clone(), 30_000)
+            },
+        )
+        .await;
+
+        let result = match planned {
+            Ok(package) => Ok(pools_receiving(&package, 30_000)[0]),
+            refused => Err(reason(refused)),
+        };
+        assert_eq!(result, expected, "{address} with {pools:?} and {memo:?}");
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_memo_to_a_sapling_and_transparent_ua_is_kept_in_sapling_or_refused() {
+    let text = (Some("order 42".to_string()), None, b"order 42".to_vec());
+    let binary = (None, Some(vec![0xff, 1, 2]), vec![0xff, 1, 2]);
+    for (memo, memo_bytes, sent) in [text, binary] {
+        for (sapling, transparent, pools, amount, refusal) in [
+            (100_000, 0, None, 30_000, None),
+            (100_000, 100_000, None, 30_000, None),
+            (0, 100_000, None, 30_000, Some("no memo")),
+            (100_000, 200_000, None, 150_000, Some("no memo")),
+            (0, 100_000, Some(TRANSPARENT), 30_000, Some("no memo")),
+            (0, 100_000, None, 300_000, Some("not enough")),
+        ] {
+            let mut connection = memory_db().await;
+            let transparent: &[u64] = if transparent > 0 { &[transparent] } else { &[] };
+            let funds = Funds {
+                transparent,
+                sapling,
+                ..Funds::default()
+            };
+            let (account, server) = funded_at_nu8(&mut connection, funds).await;
+
+            let planned = plan(
+                &mut connection,
+                &server,
+                account,
+                Payment {
+                    pools,
+                    memo: memo.clone(),
+                    memo_bytes: memo_bytes.clone(),
+                    ..Payment::to(SAPLING_P2PKH_UA.to_string(), amount)
+                },
+            )
+            .await;
+
+            let result = match planned {
+                Ok(package) => Ok(sapling_memo(&mut connection, account, &package, amount).await),
+                refused => Err(reason(refused)),
+            };
+            let expected = refusal.map_or(Ok(sent.clone()), Err);
+            assert_eq!(
+                result, expected,
+                "{sapling} {transparent:?} {pools:?} {amount}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_sapling_and_transparent_ua_beside_an_orchard_recipient_pays_each_its_own()
+{
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[200_000]).await;
+    let unified = shielded_recipient(&mut connection, account).await;
+    let other = Recipient {
+        address: SAPLING_P2PKH_UA.to_string(),
+        amount: 40_000,
+        ..Recipient::default()
+    };
+
+    let package = plan(
+        &mut connection,
+        &silent_server(&[PQ_TIP]),
+        account,
+        Payment {
+            others: vec![other],
+            ..Payment::to(unified, 30_000)
+        },
+    )
+    .await
+    .expect("plan");
+
+    assert_eq!(pools_receiving(&package, 30_000), [3]);
+    assert_eq!(pools_receiving(&package, 40_000), [0]);
+}
+
+#[tokio::test]
+async fn plan_and_max_sendable_external_signer_sapling_and_transparent_ua_at_nu8_stay_refused() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+    let server = silent_server(&[PQ_TIP]);
+    for src_pools in [ALL_POOLS, NOT_SAPLING] {
+        let address = SAPLING_P2PKH_UA.to_string();
+
+        let planned = plan(
+            &mut connection,
+            &server,
+            account,
+            Payment {
+                src_pools,
+                external_pczt_signing: true,
+                ..Payment::to(address.clone(), 30_000)
+            },
+        )
+        .await;
+        let options = pq_options(src_pools, false, true);
+        let quoted = quote_with(&mut connection, &server, account, address, &options).await;
+
+        for error in [planned.err(), quoted.err()] {
+            let error = error.expect("refused").to_string();
+            assert!(error.contains("[external-signing:sapling]"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_smart_transparent_to_a_sapling_and_transparent_ua_at_nu8_stays_refused() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[100_000]).await;
+    let recipient = Recipient {
+        address: SAPLING_P2PKH_UA.to_string(),
+        ..Recipient::default()
+    };
+
+    let planned = plan_transaction(
+        &Network::Main,
+        &mut connection,
+        &mut silent_server(&[PQ_TIP]).client(),
+        account,
+        ALL_POOLS,
+        &[recipient],
+        true,
+        Some(0),
+        true,
+        None,
+        None,
+        false,
+        None,
+        None,
+        false,
+        false,
+    )
+    .await;
+
+    assert_eq!(reason(planned), "sapling closed");
+}
+
+/// A mature 200 000 coinbase coin beside 60 000 at the receive address, and 61 000 in ten coins at
+/// an ephemeral one: without the coinbase the ephemeral group is the larger.
+#[tokio::test]
+async fn max_sendable_coinbase_beside_a_smaller_group_to_a_transparent_receiver_replays() {
+    let mut connection = memory_db().await;
+    let account = funded_account(&mut connection, PQ_TIP, &[200_000, 60_000]).await;
+    sqlx::query("UPDATE notes SET coinbase = TRUE, height = ?1 WHERE value = 200000")
+        .bind(PQ_TIP - 200)
+        .execute(&mut connection)
+        .await
+        .expect("coinbase");
+    for index in 0..10u8 {
+        sqlx::query(
+            "INSERT INTO notes(height, account, pool, nullifier, tx, value, taddress)
+            SELECT ?1, ?2, 0, ?3, 0, 6100, id_taddress FROM transparent_address_accounts
+            WHERE account = ?2 AND scope = 2 AND dindex = 0",
+        )
+        .bind(PQ_TIP)
+        .bind(account)
+        .bind([vec![0xe0 + index; 32], vec![0; 4]].concat())
+        .execute(&mut connection)
+        .await
+        .expect("ephemeral note");
+    }
+    let server = silent_server(&[PQ_TIP]);
+
+    for address in [SAPLING_P2PKH_UA.to_string(), foreign_transparent()] {
+        let options = pq_options(ALL_POOLS, false, false);
+        let max = replayed_max(&mut connection, &server, account, address, &options).await;
+
+        assert_eq!((max.amount, max.fee), (51_000, 10_000));
+    }
 }
 
 /// Adds a post-quantum coin of `value` at `height` to `account`'s post-quantum address.

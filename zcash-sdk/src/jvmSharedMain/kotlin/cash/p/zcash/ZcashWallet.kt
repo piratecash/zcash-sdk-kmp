@@ -644,8 +644,20 @@ public class ZcashWallet private constructor(
         require(source == Pool.TRANSPARENT || source == Pool.POST_QUANTUM) {
             "Only transparent or post-quantum coins are shielded: $source"
         }
-        val max = maxSendable(account, address, options = options.copy(sourcePools = PoolSet.of(source)))
+        val max = maxSendable(
+            account,
+            address,
+            options = options.copy(sourcePools = PoolSet.of(source)),
+            pools = withNative { shieldedPoolsOf(address) },
+        )
         return if (max.amount > 0) max.amount + max.fee else 0
+    }
+
+    /** From NU8 on a unified address with Sapling and no Orchard may be paid in public, unless told to use Sapling. */
+    private fun shieldedPoolsOf(address: String): PoolSet? {
+        if (ZcashSdk.addressKind(address, network) != ZcashAddressKind.UNIFIED) return null
+        val receivers = ZcashSdk.addressReceivers(address, network)
+        return PoolSet.of(Pool.SAPLING).takeIf { receivers.hasSapling && !receivers.hasOrchard }
     }
 
     /** ZIP-317 marginal fee at [targetHeight]: a transaction built now targets [latestHeight] + 1. */

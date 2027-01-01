@@ -100,6 +100,13 @@ class ZcashExceptionTest {
     }
 
     @Test
+    fun memoNotAllowed_detectsMarkerAndIgnoresOtherErrors() {
+        val message = "[memo-not-allowed] A transparent or post-quantum output cannot carry a memo"
+        assertTrue(ZcashException(message).memoNotAllowed)
+        assertFalse(ZcashException("No feasible note selection found").memoNotAllowed)
+    }
+
+    @Test
     fun postQuantumAddress_detectsMarkerAndIgnoresOtherErrors() {
         val message = "[post-quantum-address] The signing device cannot pay a post-quantum address"
         val error = ZcashException(message)

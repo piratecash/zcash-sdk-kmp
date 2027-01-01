@@ -18,7 +18,7 @@ pub enum Error {
     HardwareRecipientUnsupported,
     #[error("Hardware signing cannot spend or receive Ironwood funds")]
     HardwareIronwoodUnsupported,
-    #[error("[memo-not-allowed] A post-quantum output cannot carry a memo")]
+    #[error("[memo-not-allowed] A transparent or post-quantum output cannot carry a memo")]
     MemoNotAllowed,
     #[error("[tx-too-large] The transaction would exceed the relay size limit")]
     TransactionTooLarge,

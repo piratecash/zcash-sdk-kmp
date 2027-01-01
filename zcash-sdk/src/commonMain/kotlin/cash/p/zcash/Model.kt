@@ -172,7 +172,15 @@ public data class BlockDownload(
     val bufferMegabytes: Int = 128,
 )
 
-/** One payment output. [pools] picks which pool receives it; `null` derives that from the address. */
+/**
+ * One payment output. [pools] picks which pool receives it; `null` derives that from the address as ZIP 316
+ * does: from NU8 on a unified address with Sapling and transparent receivers and no Orchard one is paid into
+ * Sapling from Sapling funds and into its public transparent receiver from the others. [PoolSet.SHIELDED], or
+ * [Pool.SAPLING] alone, refuses with [ZcashException.saplingPoolClosed] instead of paying that address publicly.
+ *
+ * A [memo] to the transparent receiver of a unified address fails with [ZcashException.memoNotAllowed]; to a
+ * plain transparent address it is left out.
+ */
 public data class Recipient(
     val address: String,
     val amount: Long,

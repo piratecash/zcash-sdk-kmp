@@ -95,6 +95,9 @@ use crate::{
 
 use zcash_primitives::transaction::zsa_builder::ZsaBuilder;
 
+/// Sapling as a bit of a pool mask.
+const SAPLING: u8 = 1 << 1;
+
 fn is_zsa_at(network: &Network, height: u32) -> bool {
     BranchId::for_height(network, BlockHeight::from_u32(height)) == BranchId::Zsa
 }
@@ -365,10 +368,15 @@ fn check_pq_outputs(recipient_pools: &[u8], recipients: &[Recipient]) -> Result<
         .zip(recipients)
         .filter(|(&pool, _)| pool == PQ_SOURCE)
         .map(|(_, recipient)| recipient);
-    for recipient in pq_recipients {
-        if recipient.user_memo.is_some() || recipient.memo_bytes.is_some() {
-            return Err(Error::MemoNotAllowed.into());
-        }
+    check_no_memo(pq_recipients)
+}
+
+fn check_no_memo<'a>(recipients: impl IntoIterator<Item = &'a Recipient>) -> Result<()> {
+    let has_memo = recipients
+        .into_iter()
+        .any(|recipient| recipient.user_memo.is_some() || recipient.memo_bytes.is_some());
+    if has_memo {
+        return Err(Error::MemoNotAllowed.into());
     }
     Ok(())
 }
@@ -509,11 +517,50 @@ async fn run_max_sendable_plan(
     .await
 }
 
-fn effective_recipient_pool(recipient: &Recipient, decomposed_pool: u8) -> u8 {
-    recipient
-        .pools
-        .and_then(|p| PoolMask(p).to_best_pool())
-        .unwrap_or(decomposed_pool)
+/// The pool `recipient` is paid in: the best of its mask, or the address's own without one. On a
+/// unified address whose own pool is Sapling a mask with Sapling allows it and names no other.
+fn effective_recipient_pool(network: &Network, recipient: &Recipient, decomposed_pool: u8) -> u8 {
+    let mask = PoolMask(recipient.pools.unwrap_or_default());
+    if decomposed_pool == 1
+        && mask.has_pool(1)
+        && UnifiedAddress::decode(network, recipient.address.trim()).is_ok()
+    {
+        return 1;
+    }
+    mask.to_best_pool().unwrap_or(decomposed_pool)
+}
+
+/// `recipients` as ZIP 316 has them paid when a closed Sapling cannot be: a unified address whose
+/// own pool is Sapling is paid at its transparent receiver, unless its mask leaves that out.
+/// `None` when no recipient has one.
+fn past_closed_sapling(
+    network: &Network,
+    target_height: u32,
+    recipients: &[Recipient],
+) -> Option<Vec<Recipient>> {
+    if !is_sapling_closed(network, target_height) {
+        return None;
+    }
+    let falls_through = |recipient: &Recipient| {
+        let mask = PoolMask(recipient.pools.unwrap_or_default());
+        (mask.0 == 0 || (mask.has_pool(0) && mask.has_pool(1)))
+            && decompose_address(&recipient.address, network, true)
+                .is_ok_and(|option| option.pool == 1)
+            && get_transparent_address(network, &recipient.address).is_ok()
+    };
+    recipients.iter().any(falls_through).then(|| {
+        recipients
+            .iter()
+            .map(|recipient| Recipient {
+                pools: if falls_through(recipient) {
+                    Some(PoolMask::from_pool(0).0)
+                } else {
+                    recipient.pools
+                },
+                ..recipient.clone()
+            })
+            .collect()
+    })
 }
 
 fn max_sendable_from_package(
@@ -652,19 +699,29 @@ async fn max_from_source_pools(
         options.hardware_signing || options.external_pczt_signing,
     )
     .await?;
-    let cost = cost_per_action(network, target_height);
-    drop_zec_dust(&mut input_pools, cost);
-    keep_one_linkability_group(&mut input_pools);
+    let past_sapling = if src_pools & SAPLING == 0 && !options.external_pczt_signing {
+        past_closed_sapling(network, target_height, std::slice::from_ref(recipient))
+    } else {
+        None
+    };
+    let recipient = past_sapling
+        .as_ref()
+        .and_then(|recipients| recipients.first())
+        .unwrap_or(recipient);
 
     let ironwood_active =
         network.is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(target_height));
     let decomposed_pool = decompose_address(&recipient.address, network, ironwood_active)?.pool;
-    let recipient_pool = effective_recipient_pool(recipient, decomposed_pool);
+    let recipient_pool = effective_recipient_pool(network, recipient, decomposed_pool);
     check_device_pays(
         &[recipient_pool],
         options.hardware_signing || options.external_pczt_signing,
     )?;
+    // In the order a plan filters them, or Max picks another group than the plan built from it.
     keep_coinbase_for_shielded_only(&mut input_pools, &[recipient_pool], ALL_POOLS);
+    let cost = cost_per_action(network, target_height);
+    drop_zec_dust(&mut input_pools, cost);
+    keep_one_linkability_group(&mut input_pools);
     let rules = solve::Rules::new(cost, revision_3(network, target_height));
     let candidates = solve::max_spend(&solver_notes(&input_pools), recipient_pool, rules);
     if is_pq_dust(candidates.deliverable, recipient_pool) {
@@ -910,27 +967,51 @@ pub(crate) async fn plan_transaction_at_height(
         ),
         None => (recipients.to_vec(), usable_pools),
     };
-    let package = plan_one_transaction(
-        network,
-        connection,
-        client,
-        account,
-        src_pools,
-        &recipients,
-        recipient_pays_fee,
-        confirmations,
-        smart_transparent,
-        category,
-        issuance,
-        migration,
-        preselected,
-        anchor_height,
-        hardware_signing,
-        external_pczt_signing,
-        target_height,
-        change_pools,
-    )
-    .await?;
+    let without_sapling = src_pools & !SAPLING;
+    let mut past_sapling = if without_sapling != 0 && !smart_transparent && !external_pczt_signing {
+        past_closed_sapling(network, target_height, &recipients)
+    } else {
+        None
+    };
+    let mut attempt = (src_pools, recipients);
+    let mut refusal = None;
+    let package = loop {
+        let (src_pools, recipients) = &attempt;
+        let planned = plan_one_transaction(
+            network,
+            connection,
+            client,
+            account,
+            *src_pools,
+            recipients,
+            recipient_pays_fee,
+            confirmations,
+            smart_transparent,
+            category,
+            issuance,
+            migration,
+            preselected,
+            anchor_height,
+            hardware_signing,
+            external_pczt_signing,
+            target_height,
+            change_pools,
+        )
+        .await;
+        match planned {
+            Ok(package) => break package,
+            Err(error) if !is_zip219_or_infeasible(&error) => return Err(error),
+            Err(error) => {
+                let first = refusal.unwrap_or(error);
+                let Some(recipients) = past_sapling.take() else {
+                    return Err(first);
+                };
+                // Without Sapling: its coins never pay the public receiver.
+                attempt = (without_sapling, recipients);
+                refusal = Some(first);
+            }
+        }
+    };
     match two_steps {
         Some(two_steps) => two_steps.attach(network, package),
         None => Ok(package),
@@ -1083,7 +1164,7 @@ pub(crate) async fn plan_one_transaction(
     let pool_prefs: Vec<u8> = recipients
         .iter()
         .zip(decomposed.iter())
-        .map(|(r, dr)| effective_recipient_pool(r, dr.receiver.pool))
+        .map(|(r, dr)| effective_recipient_pool(network, r, dr.receiver.pool))
         .collect();
     check_device_pays(&pool_prefs, hardware_signing || external_pczt_signing)?;
     check_pq_outputs(&pool_prefs, &recipients)?;
@@ -1255,6 +1336,13 @@ pub(crate) async fn plan_one_transaction(
         };
         anyhow::Error::from(failure)
     })?;
+    // After the selection: without the funds to pay, that is the reason to report.
+    let past_shielded_receiver = recipients
+        .iter()
+        .zip(pool_prefs.iter().zip(&decomposed))
+        .filter(|(_, (&pool, dr))| pool == 0 && dr.receiver.pool != 0)
+        .map(|(recipient, _)| recipient);
+    check_no_memo(past_shielded_receiver)?;
     let pays_tex = decomposed
         .iter()
         .any(|recipient| is_tex(network, &recipient.address).unwrap_or(false));

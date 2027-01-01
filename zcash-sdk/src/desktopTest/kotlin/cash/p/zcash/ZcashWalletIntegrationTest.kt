@@ -2,6 +2,7 @@ package cash.p.zcash
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import java.math.BigInteger
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -52,11 +53,53 @@ private const val PROBE_HOLD_MILLIS = 150L
 private val JSONRPC_METHOD = Regex(""""method"\s*:\s*"([^"]*)"""")
 private val JSONRPC_ID = Regex(""""id"\s*:\s*("[^"]*"|[0-9]+)""")
 
+/** NU8 activates at 3 685 000: a one-block sync from here reaches a chain with Sapling closed. */
+private const val NU8_TIP = 3_685_001
+
+/** An empty block: version 4, zero hashes, a time, and neither a solution nor transactions. */
+private val EMPTY_BLOCK_HEX = "04000000" + "00".repeat(96) + "00f15365" + "00".repeat(36) + "0000"
+
+private const val EMPTY_TREES =
+    """{"hash":"0000000000000000000000000000000000000000000000000000000000000000",""" +
+        """"sapling":{"commitments":{"finalState":"000000"}},"orchard":{"commitments":{"finalState":"000000"}},""" +
+        """"ironwood":{"commitments":{"finalState":"000000"}}}"""
+
+/** What [LoopbackZebra] answers on a chain at [NU8_TIP] whose last block pays [zatoshi] to [address]. */
+private fun chainPaying(address: String, zatoshi: Long): (String, String) -> String? {
+    val value = zatoshi.toULong().toString(16).padStart(16, '0').chunked(2).reversed().joinToString("")
+    val output = "01${value}1976a914${pubKeyHash(address)}88ac"
+    val transaction = FOREIGN_TRANSACTION_HEX.dropLast(10) + output + "00000000"
+    return { method, body ->
+        when (method) {
+            "getblockcount" -> "$NU8_TIP"
+            "getaddresstxids" -> if (address in body) "[\"${"ab".repeat(32)}\"]" else "[]"
+            "getrawtransaction" -> """{"hex":"$transaction","height":$NU8_TIP}"""
+            "getblock" -> "\"$EMPTY_BLOCK_HEX\""
+            "z_gettreestate" -> EMPTY_TREES
+            else -> null
+        }
+    }
+}
+
+/** The hash inside a Base58Check P2PKH address: two version bytes before it, a checksum after. */
+private fun pubKeyHash(address: String): String =
+    address.fold(BigInteger.ZERO) { number, char ->
+        number * BigInteger.valueOf(58) + BigInteger.valueOf(BASE58.indexOf(char).toLong())
+    }.toString(16).padStart(52, '0').substring(4, 44)
+
+private const val BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/** Sapling and P2PKH receivers, no Orchard: unified_address vector 0 of the public zcash-test-vectors. */
+private const val SAPLING_AND_TRANSPARENT_UA =
+    "u1l8xunezsvhq8fgzfl7404m450nwnd76zshscn6nfys7vyz2ywyh4cc5daaq0c7q2su5lqfh23sp7fkf3kt27ve5948mzpfdvckzaect2" +
+        "jtte308mkwlycj2u0eac077wu70vqcetkxf"
+
 /**
  * A Zebra stand-in on loopback that answers the JSON-RPC calls a discovery walk makes and records
  * how many address probes were ever on the wire at once, and which methods it was asked.
+ * [answer] gives the result for a method and its request body, or `null` for the default one.
  */
-private class LoopbackZebra : AutoCloseable {
+private class LoopbackZebra(private val answer: (String, String) -> String? = { _, _ -> null }) : AutoCloseable {
     private val asked = ConcurrentLinkedQueue<String>()
     private val inFlight = AtomicInteger()
     private val peakSeen = AtomicInteger()
@@ -86,7 +129,8 @@ private class LoopbackZebra : AutoCloseable {
         val method = JSONRPC_METHOD.find(body)?.groupValues?.get(1).orEmpty()
         val id = JSONRPC_ID.find(body)?.groupValues?.get(1) ?: "\"1\""
         asked += method
-        val payload = when (method) {
+        val own = answer(method, body)?.let { """{"result":$it,"error":null,"id":$id}""" }
+        val payload = (own ?: when (method) {
             "getblockcount" -> """{"result":$LOOPBACK_TIP,"error":null,"id":$id}"""
             "getaddresstxids" -> {
                 peakSeen.accumulateAndGet(inFlight.incrementAndGet(), ::maxOf)
@@ -100,7 +144,7 @@ private class LoopbackZebra : AutoCloseable {
                 println("LoopbackZebra: unanswered JSON-RPC method '$method'")
                 """{"result":null,"error":{"code":-32601,"message":"unanswered"},"id":$id}"""
             }
-        }.encodeToByteArray()
+        }).encodeToByteArray()
         responseHeaders.add("Content-Type", "application/json")
         sendResponseHeaders(200, payload.size.toLong())
         responseBody.use { it.write(payload) }
@@ -1894,6 +1938,33 @@ class ZcashWalletIntegrationTest {
                 }
             }
         }
+
+    @Test
+    fun shieldingAmount_addressesWithoutOrchardAtNu8_areRefusedAsSaplingClosed() {
+        var chain: (String, String) -> String? = { _, _ -> null }
+        LoopbackZebra { method, body -> chain(method, body) }.use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = NU8_TIP - 1)
+                val addresses = wallet.addresses(account)
+                chain = chainPaying(assertNotNull(addresses.transparent), zatoshi = 100_000)
+                wallet.sync(listOf(account)).collect()
+                val options = PaymentOptions(confirmations = 0)
+
+                val own = wallet.shieldingAmount(account, Pool.TRANSPARENT, assertNotNull(addresses.unified), options)
+                val refused = assertFailsWith<ZcashException> {
+                    wallet.shieldingAmount(account, Pool.TRANSPARENT, SAPLING_AND_TRANSPARENT_UA, options)
+                }
+
+                val bareSapling = assertFailsWith<ZcashException> {
+                    wallet.shieldingAmount(account, Pool.TRANSPARENT, assertNotNull(addresses.sapling), options)
+                }
+
+                assertEquals(100_000, own)
+                assertTrue(refused.saplingPoolClosed, refused.message)
+                assertTrue(bareSapling.saplingPoolClosed, bareSapling.message)
+            }
+        }
+    }
 
     @Test
     fun setServer_malformedUrl_throwsAndKeepsThePreviousServer() =
