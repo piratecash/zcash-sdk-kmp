@@ -180,16 +180,35 @@ public data class BlockDownload(
  *
  * A [memo] to the transparent receiver of a unified address fails with [ZcashException.memoNotAllowed]; to a
  * plain transparent address it is left out.
+ *
+ * [opReturn] is a text of 1 to 80 bytes in UTF-8 that the transaction carries in an OP_RETURN output: everyone
+ * can read it on the chain. Such a payment is the only one of its transaction, is paid from transparent funds
+ * alone and only to a P2PKH or TEX address, else it fails with [ZcashException.opReturnNotAllowed].
  */
 public data class Recipient(
     val address: String,
     val amount: Long,
     val pools: PoolSet? = null,
     val memo: String? = null,
-)
+    val opReturn: String? = null,
+) {
+    init {
+        val opReturnSize = opReturn?.encodeToByteArray()?.size
+        require(opReturnSize == null || opReturnSize in 1..MAX_OP_RETURN_BYTES) {
+            "An OP_RETURN text takes 1 to $MAX_OP_RETURN_BYTES bytes: $opReturnSize"
+        }
+    }
+}
 
+/** What nodes relay. */
+private const val MAX_OP_RETURN_BYTES = 80
+
+/** A payment with [Recipient.opReturn] is signed in software: [hardwareSigning] and [externalPcztSigning] stay off. */
 public data class PaymentOptions(
-    /** What the payment may spend. From NU8 on it spends either Sapling alone or only the others (ZIP 219). */
+    /**
+     * What the payment may spend. From NU8 on it spends either Sapling alone or only the others (ZIP 219),
+     * and with [Recipient.opReturn] only the transparent pool of these.
+     */
     val sourcePools: PoolSet = PoolSet.ALL,
     val recipientPaysFee: Boolean = false,
     val smartTransparent: Boolean = false,
@@ -268,6 +287,8 @@ public data class TransactionPlan(
     val canBroadcast: Boolean,
     /** 2 for a payment to a TEX address from a shielded pool: it goes through an ephemeral address. */
     val steps: Int = 1,
+    /** The public text of the transaction's OP_RETURN output, which [outputs] leaves out. */
+    val opReturn: String? = null,
 )
 
 /**

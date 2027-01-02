@@ -91,6 +91,13 @@ pub fn pq_dust_threshold() -> u64 {
 /// The largest serialized transaction a node relays from NU8.
 pub const MAX_RELAY_TX_SIZE: usize = 320_000;
 
+/// The serialized size of the OP_RETURN output that carries `text`.
+pub fn op_return_output_size(text: &str) -> usize {
+    let value_and_script_length = 8 + 1;
+    let push_opcode = if text.len() > 75 { 2 } else { 1 };
+    value_and_script_length + 1 + push_opcode + text.len()
+}
+
 /// The transparent part of a transaction, by kind of input and output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransparentCounts {
@@ -98,6 +105,8 @@ pub struct TransparentCounts {
     pub pq_inputs: u64,
     pub legacy_outputs: u64,
     pub pq_outputs: u64,
+    /// The serialized size of the OP_RETURN outputs, which no count of payments tells.
+    pub op_return_bytes: usize,
 }
 
 impl TransparentCounts {
@@ -121,6 +130,7 @@ impl TransparentCounts {
     fn output_bytes(&self) -> usize {
         self.legacy_outputs as usize * P2PKH_STANDARD_OUTPUT_SIZE
             + self.pq_outputs as usize * PQ_OUTPUT_SIZE
+            + self.op_return_bytes
     }
 
     /// ZIP 317 logical actions: max(ceil((5T + P) / 800), ceil(out / 34)) from Revision 3,
@@ -387,8 +397,11 @@ impl std::fmt::Display for FeeManager {
 mod tests {
     use super::*;
     use crate::api::coin::network_from_coin;
+    use zcash_primitives::transaction::fees::transparent::OutputView as _;
     use zcash_primitives::transaction::fees::{transparent::InputSize, FeeRule as _};
     use zcash_protocol::consensus::{BlockHeight, BranchId};
+    use zcash_script::{op, script};
+    use zcash_transparent::bundle::TxOut;
 
     #[test]
     fn cost_per_action_follows_zip_2009_at_the_target_height() {
@@ -480,6 +493,7 @@ mod tests {
             pq_inputs,
             legacy_outputs,
             pq_outputs,
+            op_return_bytes: 0,
         };
         let cases = [
             (counts(16, 0, 1, 0), 16, 15),
@@ -608,5 +622,23 @@ mod tests {
         manager.add_input(0);
         manager.add_output(0);
         assert_eq!(manager.fee(), 2_000);
+    }
+
+    #[test]
+    fn op_return_output_size_of_every_length_is_the_size_the_builder_prices() {
+        for length in 1..=80 {
+            let text = "x".repeat(length);
+            let script = script::Component(vec![
+                op::RETURN,
+                op::push_value(text.as_bytes()).expect("short enough"),
+            ]);
+            let output = TxOut::new(Zatoshis::ZERO, (&script).into());
+
+            assert_eq!(
+                op_return_output_size(&text),
+                output.serialized_size(),
+                "{length}"
+            );
+        }
     }
 }

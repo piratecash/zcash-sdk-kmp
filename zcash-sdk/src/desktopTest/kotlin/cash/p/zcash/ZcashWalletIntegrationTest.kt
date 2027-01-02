@@ -162,6 +162,9 @@ private const val FOREIGN_TRANSACTION_HEX =
 /** The mainnet TEX address of the P2PKH hash `04` × 20; nobody holds its key. */
 private const val TEX_ADDRESS = "tex1qszqgpqyqszqgpqyqszqgpqyqszqgpqyqjdl25"
 
+/** A swap text of 80 bytes, the longest a node relays. */
+private val OP_RETURN_TEXT = "=:r:".padEnd(80, 'x')
+
 private fun String.hexToBytes(): ByteArray =
     chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
@@ -1940,31 +1943,78 @@ class ZcashWalletIntegrationTest {
         }
 
     @Test
-    fun shieldingAmount_addressesWithoutOrchardAtNu8_areRefusedAsSaplingClosed() {
-        var chain: (String, String) -> String? = { _, _ -> null }
-        LoopbackZebra { method, body -> chain(method, body) }.use { zebra ->
-            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
-                val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = NU8_TIP - 1)
-                val addresses = wallet.addresses(account)
-                chain = chainPaying(assertNotNull(addresses.transparent), zatoshi = 100_000)
-                wallet.sync(listOf(account)).collect()
-                val options = PaymentOptions(confirmations = 0)
+    fun shieldingAmount_addressesWithoutOrchardAtNu8_areRefusedAsSaplingClosed() =
+        withTransparentCoinAtNu8(zatoshi = 100_000) { wallet, account ->
+            val addresses = wallet.addresses(account)
+            val options = PaymentOptions(confirmations = 0)
 
-                val own = wallet.shieldingAmount(account, Pool.TRANSPARENT, assertNotNull(addresses.unified), options)
-                val refused = assertFailsWith<ZcashException> {
-                    wallet.shieldingAmount(account, Pool.TRANSPARENT, SAPLING_AND_TRANSPARENT_UA, options)
+            val own = wallet.shieldingAmount(account, Pool.TRANSPARENT, assertNotNull(addresses.unified), options)
+            val refused = assertFailsWith<ZcashException> {
+                wallet.shieldingAmount(account, Pool.TRANSPARENT, SAPLING_AND_TRANSPARENT_UA, options)
+            }
+
+            val bareSapling = assertFailsWith<ZcashException> {
+                wallet.shieldingAmount(account, Pool.TRANSPARENT, assertNotNull(addresses.sapling), options)
+            }
+
+            assertEquals(100_000, own)
+            assertTrue(refused.saplingPoolClosed, refused.message)
+            assertTrue(bareSapling.saplingPoolClosed, bareSapling.message)
+        }
+
+    @Test
+    fun prepare_maxSendableWithAnOpReturn_paysItAllAndCarriesTheText() =
+        withTransparentCoinAtNu8(zatoshi = 100_000) { wallet, account ->
+            val options = PaymentOptions(confirmations = 0)
+            for (address in listOf(ECC_TRANSPARENT_RECEIVER, ECC_TEX_RECEIVER)) {
+                val max = wallet.maxSendable(account, address, options = options, opReturn = OP_RETURN_TEXT)
+
+                val recipient = Recipient(address, max.amount, opReturn = OP_RETURN_TEXT)
+                val plan = wallet.plan(wallet.prepare(account, listOf(recipient), options))
+
+                assertEquals(96_000, max.amount)
+                assertEquals(listOf(max.amount), plan.outputs.map(PlanOutput::amount))
+                assertEquals(OP_RETURN_TEXT, plan.opReturn)
+                assertEquals(1, plan.steps)
+            }
+            val refused = assertFailsWith<ZcashException> {
+                wallet.prepare(account, listOf(Recipient(ECC_FULL_UA, 1_000, opReturn = OP_RETURN_TEXT)), options)
+            }
+            assertTrue(refused.opReturnNotAllowed, refused.message)
+        }
+
+    /** JNI replaces an unpaired surrogate, so the native side builds another text than the one asked for. */
+    @Test
+    fun prepare_opReturnThatChangesOnTheWayToTheNative_isRefused() =
+        withTransparentCoinAtNu8(zatoshi = 100_000) { wallet, account ->
+            val recipient = Recipient(ECC_TRANSPARENT_RECEIVER, 50_000, opReturn = "=:r:\uD800")
+
+            val refused = assertFailsWith<ZcashException> {
+                wallet.prepare(account, listOf(recipient), PaymentOptions(confirmations = 0))
+            }
+
+            assertTrue("does not carry" in refused.message.orEmpty(), refused.message)
+        }
+
+    @Test
+    fun prepareAndMaxSendable_opReturnForADeviceOrOver80Bytes_areArgumentErrors() =
+        withWallet { wallet ->
+            for (options in listOf(
+                PaymentOptions(hardwareSigning = true),
+                PaymentOptions(externalPcztSigning = true),
+            )) {
+                assertFailsWith<IllegalArgumentException> {
+                    val recipient = Recipient(ECC_TRANSPARENT_RECEIVER, 1_000, opReturn = OP_RETURN_TEXT)
+                    wallet.prepare(1, listOf(recipient), options)
                 }
-
-                val bareSapling = assertFailsWith<ZcashException> {
-                    wallet.shieldingAmount(account, Pool.TRANSPARENT, assertNotNull(addresses.sapling), options)
+                assertFailsWith<IllegalArgumentException> {
+                    wallet.maxSendable(1, ECC_TRANSPARENT_RECEIVER, options = options, opReturn = OP_RETURN_TEXT)
                 }
-
-                assertEquals(100_000, own)
-                assertTrue(refused.saplingPoolClosed, refused.message)
-                assertTrue(bareSapling.saplingPoolClosed, bareSapling.message)
+            }
+            assertFailsWith<IllegalArgumentException> {
+                wallet.maxSendable(1, ECC_TRANSPARENT_RECEIVER, opReturn = "x".repeat(81))
             }
         }
-    }
 
     @Test
     fun setServer_malformedUrl_throwsAndKeepsThePreviousServer() =
@@ -2229,6 +2279,19 @@ class ZcashWalletIntegrationTest {
             block(wallet)
         } finally {
             wallet.close()
+        }
+    }
+
+    /** A wallet whose only coin is [zatoshi] on its transparent address, on a chain past NU8. */
+    private fun withTransparentCoinAtNu8(zatoshi: Long, block: suspend (ZcashWallet, Int) -> Unit) {
+        var chain: (String, String) -> String? = { _, _ -> null }
+        LoopbackZebra { method, body -> chain(method, body) }.use { zebra ->
+            withWallet(ServerType.ZEBRA, zebra.url) { wallet ->
+                val account = wallet.restoreAccount(name = "vector", key = TEST_PHRASE, birthHeight = NU8_TIP - 1)
+                chain = chainPaying(assertNotNull(wallet.addresses(account).transparent), zatoshi)
+                wallet.sync(listOf(account)).collect()
+                block(wallet, account)
+            }
         }
     }
 

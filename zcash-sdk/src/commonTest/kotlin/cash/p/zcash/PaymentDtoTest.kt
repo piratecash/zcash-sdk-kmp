@@ -2,7 +2,9 @@ package cash.p.zcash
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class PaymentDtoTest {
@@ -26,6 +28,34 @@ class PaymentDtoTest {
         )
 
         assertTrue(json.contains("\"pools\":6"))
+    }
+
+    @Test
+    fun encodeRecipients_opReturn_isItsOwnFieldAndOmittedWhenNull() {
+        val withText = encodeRecipients(listOf(Recipient("t1vault", 1, opReturn = "=:r:t1refund")))
+        val withMemo = encodeRecipients(listOf(Recipient("t1vault", 1, memo = "thanks")))
+
+        assertEquals("""[{"address":"t1vault","amount":1,"opReturn":"=:r:t1refund"}]""", withText)
+        assertEquals("""[{"address":"t1vault","amount":1,"memo":"thanks"}]""", withMemo)
+    }
+
+    @Test
+    fun recipient_opReturnEmptyOrOver80Utf8Bytes_isRejected() {
+        for (text in listOf("", "x".repeat(81), "я".repeat(41))) {
+            assertFailsWith<IllegalArgumentException>(text) { Recipient("t1vault", 1, opReturn = text) }
+        }
+        for (text in listOf("x", "x".repeat(80), "я".repeat(40))) {
+            assertEquals(text, Recipient("t1vault", 1, opReturn = text).opReturn)
+        }
+    }
+
+    @Test
+    fun parseTransactionPlan_opReturn_reachesThePlanAndDefaultsToNull() {
+        val plan = """{"height":10,"inputs":[],"outputs":[],"fee":4000,"canSign":true,"canBroadcast":true"""
+
+        assertEquals("=:r:t1refund", parseTransactionPlan("$plan,\"opReturn\":\"=:r:t1refund\"}").opReturn)
+        assertNull(parseTransactionPlan("$plan,\"opReturn\":null}").opReturn)
+        assertNull(parseTransactionPlan("$plan}").opReturn)
     }
 
     @Test

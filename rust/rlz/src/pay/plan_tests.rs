@@ -1,5 +1,6 @@
 //! `plan_transaction` end to end: a real database and builder, a scripted server.
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -12,7 +13,11 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::async_trait;
 use zcash_keys::address::UnifiedAddress;
-use zcash_primitives::transaction::Transaction;
+use zcash_primitives::transaction::{
+    builder::Error as BuilderError,
+    fees::{transparent::InputSize, zip317::P2PKH_STANDARD_INPUT_SIZE, FeeRule as _},
+    Transaction,
+};
 
 use sapling_crypto::{
     bundle::OutputDescription,
@@ -37,7 +42,10 @@ use zcash_protocol::{
     consensus::{BlockHeight, BranchId, NetworkType},
     memo::MemoBytes,
 };
-use zcash_transparent::{address::TransparentAddress, bundle::OutPoint};
+use zcash_transparent::{
+    address::{Script, TransparentAddress},
+    bundle::OutPoint,
+};
 
 use crate::account::{
     derive_spending_key, get_account_full_address, get_sapling_vk,
@@ -53,7 +61,7 @@ use crate::net::{BroadcastOutcome, LwdServer};
 use crate::pay::delivery::reserve_package;
 use crate::pay::error::Error;
 use crate::pay::external::prove_transaction;
-use crate::pay::fee::MAX_RELAY_TX_SIZE;
+use crate::pay::fee::{fee_rule, MAX_RELAY_TX_SIZE};
 use crate::pay::plan::{
     extract_pczt, extract_transaction, get_transparent_address, is_builder_surplus,
     is_sapling_closed, max_sendable, plan_one_transaction, plan_transaction, sign_transaction,
@@ -468,6 +476,7 @@ struct Payment {
     asset_base: Vec<u8>,
     memo: Option<String>,
     memo_bytes: Option<Vec<u8>>,
+    op_return: Option<String>,
 }
 
 impl Payment {
@@ -484,6 +493,7 @@ impl Payment {
             asset_base: vec![],
             memo: None,
             memo_bytes: None,
+            op_return: None,
         }
     }
 }
@@ -501,6 +511,7 @@ async fn plan(
         asset_base: payment.asset_base,
         user_memo: payment.memo,
         memo_bytes: payment.memo_bytes,
+        op_return: payment.op_return,
         ..Recipient::default()
     };
     let recipients = [vec![recipient], payment.others].concat();
@@ -3957,6 +3968,7 @@ fn reason<T>(result: Result<T>) -> &'static str {
         Some(Error::SaplingPoolClosed) => "sapling closed",
         Some(Error::NoFeasibleSelection) => "not enough",
         Some(Error::MemoNotAllowed) => "no memo",
+        Some(Error::OpReturnNotAllowed) => "no text",
         Some(_) => "another refusal",
         None => "invalid",
     }
@@ -5537,4 +5549,419 @@ async fn reserve_package_tex_payment_to_the_own_tex_address_is_pending_until_its
             }
         )
     );
+}
+
+/// Texts on both sides of the longest one a single push opcode carries, and the longest of all.
+const OP_RETURN_LENGTHS: [usize; 4] = [63, 75, 76, 80];
+
+fn op_return_text(length: usize) -> String {
+    format!("{:x<length$}", "=:r:")
+}
+
+fn op_return_script(text: &str) -> Vec<u8> {
+    let length = text.len() as u8;
+    let push = if length > 75 {
+        vec![0x4c, length]
+    } else {
+        vec![length]
+    };
+    [vec![0x6a], push, text.as_bytes().to_vec()].concat()
+}
+
+fn transparent_funds(coins: &[u64]) -> Funds<'_> {
+    Funds {
+        transparent: coins,
+        ..Funds::default()
+    }
+}
+
+fn payment_with_text(address: &str, amount: u64, text: &str) -> Payment {
+    Payment {
+        op_return: Some(text.to_string()),
+        ..Payment::to(address.to_string(), amount)
+    }
+}
+
+async fn max_with_text(
+    connection: &mut SqliteConnection,
+    server: &ScriptedServer,
+    account: u32,
+    address: &str,
+    text: &str,
+) -> Result<MaxSendable> {
+    let recipient = Recipient {
+        address: address.to_string(),
+        op_return: Some(text.to_string()),
+        ..Recipient::default()
+    };
+    quote(connection, server, account, &recipient, false).await
+}
+
+/// The values of every transparent output but the last, which must carry `text` and no value.
+fn outputs_before_the_text(package: &PcztPackage, text: &str) -> Vec<u64> {
+    let pczt = Pczt::parse(&package.pczt).expect("pczt");
+    let (last, others) = pczt
+        .transparent()
+        .outputs()
+        .split_last()
+        .expect("transparent outputs");
+    assert_eq!(
+        (*last.value(), last.script_pubkey()),
+        (0, &op_return_script(text))
+    );
+    others.iter().map(|output| *output.value()).collect()
+}
+
+/// What the builder's rule asks for the transparent inputs and outputs of `package` at NU8.
+fn rule_fee_at_nu8(package: &PcztPackage) -> u64 {
+    let pczt = Pczt::parse(&package.pczt).expect("pczt");
+    let bundle = pczt.transparent();
+    fee_rule(&Network::Main, PQ_TIP + 1)
+        .fee_required(
+            &Network::Main,
+            BlockHeight::from_u32(PQ_TIP + 1),
+            bundle
+                .inputs()
+                .iter()
+                .map(|_| InputSize::Legacy(P2PKH_STANDARD_INPUT_SIZE)),
+            bundle
+                .outputs()
+                .iter()
+                .map(|output| 8 + 1 + output.script_pubkey().len()),
+            0,
+            0,
+            0,
+            0,
+        )
+        .expect("fee")
+        .into_u64()
+}
+
+#[tokio::test]
+async fn plan_transaction_op_return_to_a_p2pkh_address_signs_the_payment_the_change_and_the_text() {
+    let p2pkh = |hash| TransparentAddress::PublicKeyHash(hash).encode(&Network::Main);
+    for (address, paid) in [
+        (foreign_transparent(), p2pkh([0x22; 20])),
+        (tex_address(), p2pkh(TEX_RECEIVER)),
+    ] {
+        for length in OP_RETURN_LENGTHS {
+            let text = op_return_text(length);
+            let mut connection = memory_db().await;
+            let (account, server) =
+                funded_at_nu8(&mut connection, transparent_funds(&[100_000])).await;
+
+            let package = plan(
+                &mut connection,
+                &server,
+                account,
+                payment_with_text(&address, 50_000, &text),
+            )
+            .await
+            .expect("plan");
+            let raw = signed_with_the_seed(&mut connection, account, &package).await;
+
+            let change: String = sqlx::query_scalar(
+                "SELECT address FROM transparent_address_accounts
+                WHERE account = ?1 AND scope = 1 ORDER BY dindex DESC LIMIT 1",
+            )
+            .bind(account)
+            .fetch_one(&mut connection)
+            .await
+            .expect("change address");
+            let script_of = |address: &str| {
+                let address = TransparentAddress::decode(&Network::Main, address).expect("address");
+                Script::from(address.script()).0 .0
+            };
+            let signed: Vec<(u64, Vec<u8>)> = transaction(&raw)
+                .transparent_bundle()
+                .expect("transparent bundle")
+                .vout()
+                .iter()
+                .map(|output| {
+                    let script = output.script_pubkey().0 .0.clone();
+                    (output.value().into_u64(), script)
+                })
+                .collect();
+            assert_eq!(
+                signed,
+                vec![
+                    (50_000, script_of(&paid)),
+                    (45_000, script_of(&change)),
+                    (0, op_return_script(&text)),
+                ],
+                "{address} {length}"
+            );
+            let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+            assert_eq!(
+                paid_outputs(&plan),
+                vec![(0, Some(paid.clone()), 50_000), (0, Some(change), 45_000)]
+            );
+            assert_eq!(plan.op_return, Some(text));
+            assert_eq!((plan.steps, plan.fee), (1, rule_fee_at_nu8(&package)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_op_return_from_one_coin_pays_every_amount_up_to_max() {
+    for length in OP_RETURN_LENGTHS {
+        let text = op_return_text(length);
+        let address = foreign_transparent();
+        let mut connection = memory_db().await;
+        let (account, server) = funded_at_nu8(&mut connection, transparent_funds(&[100_000])).await;
+        let form_max = crate::db::max_spendable_from_pools(
+            &Network::Main,
+            &mut connection,
+            account,
+            PoolMask::from_pool(0),
+            0,
+        )
+        .await
+        .expect("form max");
+        let max = max_with_text(&mut connection, &server, account, &address, &text)
+            .await
+            .expect("max");
+        assert_eq!((form_max, max.amount, max.fee), (95_000, 96_000, 4_000));
+
+        for (amount, change) in [
+            (form_max - 1, Some(1)),
+            (form_max, None),
+            (form_max + 1, None),
+            (max.amount - 1, None),
+            (max.amount, None),
+        ] {
+            let package = plan(
+                &mut connection,
+                &server,
+                account,
+                payment_with_text(&address, amount, &text),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{amount}: {error}"));
+
+            let paid: Vec<u64> = std::iter::once(amount).chain(change).collect();
+            assert_eq!(outputs_before_the_text(&package, &text), paid);
+            let over_the_rule = fee_of(&package) - rule_fee_at_nu8(&package);
+            let most = if change.is_some() { 0 } else { 1_000 };
+            assert!(over_the_rule <= most, "{amount}: {over_the_rule}");
+        }
+
+        let everything = plan(
+            &mut connection,
+            &server,
+            account,
+            Payment {
+                recipient_pays_fee: true,
+                ..payment_with_text(&address, max.amount + max.fee, &text)
+            },
+        )
+        .await
+        .expect("everything");
+        assert_eq!(
+            outputs_before_the_text(&everything, &text),
+            vec![max.amount]
+        );
+        assert_eq!(fee_of(&everything), max.fee);
+        let past_max = payment_with_text(&address, max.amount + 1, &text);
+        assert_eq!(
+            reason(plan(&mut connection, &server, account, past_max).await),
+            "not enough"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_op_return_beside_other_coins_spends_transparent_ones_in_one_transaction()
+{
+    let text = op_return_text(63);
+    for address in [foreign_transparent(), tex_address()] {
+        let mut connection = memory_db().await;
+        let funds = Funds {
+            transparent: &[100_000],
+            sapling: 300_000,
+            ironwood: &[500_000],
+            pq: 1_000_000,
+            ..Funds::default()
+        };
+        let (account, server) = funded_at_nu8(&mut connection, funds).await;
+        let payment = |amount| Payment {
+            src_pools: WITH_PQ,
+            ..payment_with_text(&address, amount, &text)
+        };
+
+        let package = plan(&mut connection, &server, account, payment(50_000))
+            .await
+            .expect("plan");
+
+        assert!(package.follow_up.is_none());
+        assert_eq!(package.n_spends, [1, 0, 0, 0]);
+        assert_eq!(
+            outputs_before_the_text(&package, &text),
+            vec![50_000, 45_000]
+        );
+        let plan_of_it = TxPlan::from_package(&Network::Main, &package).expect("plan");
+        assert!(plan_of_it.outputs.iter().all(|output| output.pool == 0));
+        let max = max_with_text(&mut connection, &server, account, &address, &text)
+            .await
+            .expect("max");
+        assert_eq!((max.amount, max.fee), (96_000, 4_000));
+        assert_eq!(
+            reason(plan(&mut connection, &server, account, payment(200_000)).await),
+            "not enough"
+        );
+    }
+}
+
+#[tokio::test]
+async fn max_sendable_op_return_of_a_balance_within_the_fee_is_zero_and_sending_it_is_refused() {
+    let text = op_return_text(80);
+    let address = foreign_transparent();
+    for (coins, expected) in [
+        (&[][..], 0),
+        (&[3_999], 0),
+        (&[4_000], 0),
+        (&[2_000, 2_000], 0),
+        (&[4_001], 1),
+    ] {
+        let mut connection = memory_db().await;
+        let (account, server) = funded_at_nu8(&mut connection, transparent_funds(coins)).await;
+
+        let max = max_with_text(&mut connection, &server, account, &address, &text)
+            .await
+            .expect("max");
+
+        assert_eq!(max.amount, expected, "{coins:?}");
+        if expected == 0 {
+            let everything = Payment {
+                recipient_pays_fee: true,
+                ..payment_with_text(&address, coins.iter().sum(), &text)
+            };
+            let sent = plan(&mut connection, &server, account, everything).await;
+            assert_eq!(reason(sent), "not enough", "{coins:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn plan_and_max_sendable_op_return_to_any_other_address_is_op_return_not_allowed() {
+    let text = op_return_text(63);
+    let mut connection = memory_db().await;
+    let (account, server) = funded_at_nu8(&mut connection, transparent_funds(&[100_000])).await;
+    let p2sh = TransparentAddress::ScriptHash([0x22; 20]).encode(&Network::Main);
+    for address in [
+        p2sh,
+        SAPLING_P2PKH_UA.to_string(),
+        shielded_recipient(&mut connection, account).await,
+        sapling_only_recipient(&mut connection, account).await,
+        orchard_pq_ua(&mut connection, account).await,
+        pq_only_ua(),
+    ] {
+        let payment = payment_with_text(&address, 50_000, &text);
+        let planned = plan(&mut connection, &server, account, payment).await;
+        let max = max_with_text(&mut connection, &server, account, &address, &text).await;
+
+        assert_eq!(reason(planned), "no text", "{address}");
+        assert_eq!(reason(max), "no text", "{address}");
+    }
+}
+
+#[tokio::test]
+async fn plan_transaction_op_return_past_80_bytes_is_the_builders_refusal_and_reserves_nothing() {
+    let mut connection = memory_db().await;
+    let (account, server) = funded_at_nu8(&mut connection, transparent_funds(&[100_000])).await;
+    let before = balances(&mut connection, account).await;
+
+    let payment = payment_with_text(&foreign_transparent(), 50_000, &op_return_text(81));
+    let error = plan(&mut connection, &server, account, payment)
+        .await
+        .err()
+        .expect("refused");
+
+    assert!(
+        matches!(
+            error.downcast_ref(),
+            Some(BuilderError::<Infallible>::NullDataTooLong {
+                actual: 81,
+                limit: 80
+            })
+        ),
+        "{error}"
+    );
+    assert_eq!(balances(&mut connection, account).await, before);
+}
+
+#[tokio::test]
+async fn plan_transaction_without_op_return_keeps_its_inputs_outputs_and_fee() {
+    let to = |amount| Payment::to(foreign_transparent(), amount);
+    let other = Recipient {
+        address: tex_p2pkh(),
+        amount: 50_000,
+        ..Recipient::default()
+    };
+    let with_memo = Payment {
+        memo: Some("=:r:memo".to_string()),
+        ..to(50_000)
+    };
+    let to_both = |amount| Payment {
+        others: vec![other.clone()],
+        ..to(amount)
+    };
+    // (payment, its outputs and fee)
+    for (payment, expected) in [
+        (to(50_000), Ok((vec![50_000, 48_000], 2_000))),
+        (with_memo, Ok((vec![50_000, 48_000], 2_000))),
+        (to(97_999), Ok((vec![97_999, 1], 2_000))),
+        (to(98_000), Ok((vec![98_000], 2_000))),
+        (to_both(46_999), Ok((vec![46_999, 50_000, 1], 3_000))),
+        (to_both(47_000), Err("not enough")),
+        (to_both(47_500), Err("not enough")),
+        (to_both(48_000), Ok((vec![48_000, 50_000], 2_000))),
+    ] {
+        let mut connection = memory_db().await;
+        let (account, server) = funded_at_nu8(&mut connection, transparent_funds(&[100_000])).await;
+        let payment = Payment {
+            src_pools: TRANSPARENT,
+            ..payment
+        };
+
+        let planned = plan(&mut connection, &server, account, payment).await;
+
+        match expected {
+            Ok((outputs, fee)) => {
+                let package = planned.expect("plan");
+                assert_eq!(paid_outputs_and_inputs(&package), (outputs, vec![100_000]));
+                let plan = TxPlan::from_package(&Network::Main, &package).expect("plan");
+                assert_eq!((plan.fee, plan.op_return), (fee, None));
+            }
+            Err(expected) => assert_eq!(reason(planned), expected),
+        }
+    }
+}
+
+#[tokio::test]
+async fn from_package_output_without_an_address_is_an_error_unless_it_is_a_text() {
+    let mut connection = memory_db().await;
+    let (account, server) = funded_at_nu8(&mut connection, transparent_funds(&[100_000])).await;
+    let mut package = plan(
+        &mut connection,
+        &server,
+        account,
+        Payment::to(foreign_transparent(), 50_000),
+    )
+    .await
+    .expect("plan");
+    let paid = [&[0x76, 0xa9, 0x14][..], &[0x22; 20], &[0x88, 0xac]].concat();
+    let at = package
+        .pczt
+        .windows(paid.len())
+        .position(|window| window == paid)
+        .expect("script");
+
+    let unknown = [&[0x61][..], &paid[1..]].concat();
+    let text_with_a_value = [&[0x6a, 23][..], &[b'x'; 23]].concat();
+    for script in [unknown, text_with_a_value] {
+        package.pczt[at..at + script.len()].copy_from_slice(&script);
+
+        assert!(TxPlan::from_package(&Network::Main, &package).is_err());
+    }
 }

@@ -107,6 +107,13 @@ class ZcashExceptionTest {
     }
 
     @Test
+    fun opReturnNotAllowed_detectsMarkerAndIgnoresOtherErrors() {
+        val message = "[op-return-not-allowed] Only a payment to a P2PKH or TEX address can carry an OP_RETURN text"
+        assertTrue(ZcashException(message).opReturnNotAllowed)
+        assertFalse(ZcashException("[memo-not-allowed] no").opReturnNotAllowed)
+    }
+
+    @Test
     fun postQuantumAddress_detectsMarkerAndIgnoresOtherErrors() {
         val message = "[post-quantum-address] The signing device cannot pay a post-quantum address"
         val error = ZcashException(message)

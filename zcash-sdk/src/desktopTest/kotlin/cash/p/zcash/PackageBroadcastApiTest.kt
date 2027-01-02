@@ -103,6 +103,54 @@ class PackageBroadcastApiTest {
     }
 
     @Test
+    fun requestedOpReturn_onePositiveSoftwarePayment_isItsText() {
+        val recipient = Recipient("t1vault", 1L, opReturn = "=:r:t1refund")
+
+        assertEquals("=:r:t1refund", requestedOpReturn(listOf(recipient), PaymentOptions()))
+    }
+
+    @Test
+    fun requestedOpReturn_severalRecipientsNoAmountOrADeviceSigner_isRejected() {
+        val recipient = Recipient("t1vault", 1L, opReturn = "=:r:t1refund")
+        val software = PaymentOptions()
+        for ((recipients, options) in listOf(
+            listOf(recipient, Recipient("t1other", 1L)) to software,
+            listOf(Recipient("t1other", 1L), recipient) to software,
+            listOf(recipient.copy(amount = 0L)) to software,
+            listOf(recipient) to PaymentOptions(hardwareSigning = true),
+            listOf(recipient) to PaymentOptions(externalPcztSigning = true),
+        )) {
+            assertFailsWith<IllegalArgumentException> { requestedOpReturn(recipients, options) }
+        }
+    }
+
+    @Test
+    fun requestedOpReturn_withoutAText_isNullWhateverElseIsAsked() {
+        val recipients = listOf(Recipient("t1first", 0L), Recipient("t1second", 1L))
+
+        assertNull(requestedOpReturn(recipients, PaymentOptions(hardwareSigning = true)))
+        assertNull(requestedOpReturn(emptyList(), PaymentOptions(externalPcztSigning = true)))
+    }
+
+    @Test
+    fun requireOpReturn_planWithoutTheTextOrWithAnotherOne_isRefused() {
+        val plan = TransactionPlan(
+            height = 1,
+            inputs = emptyList(),
+            outputs = emptyList(),
+            fee = 4_000L,
+            canSign = true,
+            canBroadcast = true,
+            opReturn = "=:r:t1refund",
+        )
+
+        requireOpReturn("=:r:t1refund", plan)
+        for (other in listOf(null, "=:r:t1other", "=:r:t1refund ")) {
+            assertFailsWith<ZcashException> { requireOpReturn("=:r:t1refund", plan.copy(opReturn = other)) }
+        }
+    }
+
+    @Test
     fun toPoolBalance_trailingGroupCount_isSetOnTheTransparentPoolOnly() {
         val balance = (LongArray(20) + 2L).toPoolBalance()
 

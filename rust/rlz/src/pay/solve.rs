@@ -82,6 +82,8 @@ pub(crate) struct Rules {
     pub size_budget: Option<usize>,
     pub max_pq_inputs: usize,
     pub refuse_pq_dust_change: bool,
+    /// The serialized size of the payment's OP_RETURN outputs, 0 without a text.
+    pub op_return_bytes: usize,
 }
 
 impl Rules {
@@ -92,6 +94,7 @@ impl Rules {
             size_budget: Some(MAX_RELAY_TX_SIZE),
             max_pq_inputs: MAX_PQ_INPUTS,
             refuse_pq_dust_change: true,
+            op_return_bytes: 0,
         }
     }
 
@@ -112,8 +115,16 @@ impl Rules {
         }
     }
 
+    /// A payment with a text has no other pool to take a coin from, so a surplus of at most one
+    /// action that change cannot hold is paid as fee.
+    fn adds_to_fee(&self, surplus: u64, fee: u64) -> bool {
+        self.op_return_bytes > 0 && surplus > fee && surplus - fee <= self.cost
+    }
+
+    /// Whether a transaction of `size` bytes fits once the texts are added.
     fn fits(&self, size: usize) -> bool {
-        self.size_budget.is_none_or(|budget| size <= budget)
+        self.size_budget
+            .is_none_or(|budget| size + self.op_return_bytes <= budget)
     }
 }
 
@@ -246,6 +257,7 @@ fn transparent_counts(n_inputs: &[u32; N_POOLS], n_outs: &[u32; N_POOLS]) -> Tra
         pq_inputs: n_inputs[PQ].into(),
         legacy_outputs: n_outs[0].into(),
         pq_outputs: n_outs[PQ].into(),
+        ..TransparentCounts::default()
     }
 }
 
@@ -263,7 +275,11 @@ pub(crate) fn compute_fee(
 ) -> u64 {
     let n_outs = with_change(n_inputs, n_outputs, change_pool);
 
-    let t = transparent_counts(n_inputs, &n_outs).logical_actions(rules.revision_3);
+    let t = TransparentCounts {
+        op_return_bytes: rules.op_return_bytes,
+        ..transparent_counts(n_inputs, &n_outs)
+    }
+    .logical_actions(rules.revision_3);
 
     // Sapling: if any activity, max(inputs, outputs, 2)
     let s: u64 = if n_inputs[1] > 0 || n_outs[1] > 0 {
@@ -411,10 +427,13 @@ fn fee_for_change_pool(state: &State, ctx: &Context, change_pool: u8) -> Option<
         let with_change = fee(Some(change_pool));
         // Emitting change increases the fee; accept it only when strictly positive change
         // remains, otherwise the builder omits the 0-value output and leaves excess fee/change.
-        if surplus <= with_change {
+        if surplus > with_change {
+            (surplus - with_change, with_change)
+        } else if ctx.rules.adds_to_fee(surplus, without_change) {
+            (0, surplus)
+        } else {
             return None;
         }
-        (surplus - with_change, with_change)
     };
     let change_pool = (change > 0).then_some(change_pool);
     (fits_size(state, ctx, change_pool) && !is_pq_dust_change(state, ctx, change_pool, change))
@@ -2894,5 +2913,75 @@ mod tests {
             .collect();
         assert_eq!(max.notes.len(), 5);
         assert_eq!(pq, vec![100_000, 100_000]);
+    }
+
+    /// An 80-byte text beside one P2PKH output: four actions, five with transparent change.
+    fn with_text() -> Rules {
+        Rules {
+            op_return_bytes: 92,
+            ..nu8()
+        }
+    }
+
+    const TRANSPARENT_CHANGE: u8 = 1;
+
+    #[test]
+    fn select_notes_text_surplus_too_small_for_change_goes_into_the_fee() {
+        let fee_of = |amount| {
+            select(
+                &coins(0, &[100_000]),
+                &pay(0, amount),
+                with_text(),
+                TRANSPARENT_CHANGE,
+            )
+            .map(|selection| selection.fee)
+        };
+
+        assert_eq!(fee_of(94_999), Some(5_000));
+        for amount in 95_000..=96_000 {
+            assert_eq!(fee_of(amount), Some(100_000 - amount));
+        }
+        assert_eq!(fee_of(96_001), None);
+    }
+
+    #[test]
+    fn select_notes_text_surplus_over_one_action_too_small_for_change_is_refused() {
+        // Ironwood change costs two actions more, so a surplus of up to two cannot hold it.
+        let fee_of = |amount| {
+            select(&coins(0, &[100_000]), &pay(0, amount), with_text(), 1 << 3)
+                .map(|selection| selection.fee)
+        };
+
+        assert_eq!(fee_of(95_000), Some(5_000));
+        assert_eq!(fee_of(94_999), None);
+        assert_eq!(fee_of(94_000), None);
+        assert_eq!(fee_of(93_999), Some(6_000));
+    }
+
+    #[test]
+    fn select_notes_surplus_without_a_text_too_small_for_change_is_refused() {
+        let outputs = [pay(0, 50_000), pay(0, 47_500)].concat();
+
+        assert!(select(&coins(0, &[100_000]), &outputs, nu8(), TRANSPARENT_CHANGE).is_none());
+    }
+
+    #[test]
+    fn select_notes_text_counts_towards_the_relay_size() {
+        let size = estimated_size(&[1, 0, 0, 0, 0], &[1, 0, 0, 0, 0], None) + 92;
+        let within = |size_budget| {
+            let rules = Rules {
+                size_budget: Some(size_budget),
+                ..with_text()
+            };
+            select(
+                &coins(0, &[100_000]),
+                &pay(0, 96_000),
+                rules,
+                TRANSPARENT_CHANGE,
+            )
+            .is_some()
+        };
+
+        assert!(within(size) && !within(size - 1));
     }
 }

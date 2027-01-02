@@ -105,6 +105,7 @@ pub struct RecipientDto {
     pub amount: u64,
     pub pools: Option<u8>,
     pub memo: Option<String>,
+    pub op_return: Option<String>,
 }
 
 /// ZSA fields (`asset_base`, `asset_name`, `price`, `memo_bytes`) are not exposed to Kotlin
@@ -116,6 +117,7 @@ impl From<RecipientDto> for Recipient {
             amount: dto.amount,
             pools: dto.pools,
             user_memo: dto.memo,
+            op_return: dto.op_return,
             ..Recipient::default()
         }
     }
@@ -131,6 +133,7 @@ pub struct TxPlanDto {
     pub can_sign: bool,
     pub can_broadcast: bool,
     pub steps: u8,
+    pub op_return: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +163,7 @@ impl From<TxPlan> for TxPlanDto {
             can_sign: plan.can_sign,
             can_broadcast: plan.can_broadcast,
             steps: plan.steps,
+            op_return: plan.op_return,
         }
     }
 }
@@ -852,6 +856,7 @@ mod tests {
             amount: 100_000,
             pools: Some(6),
             memo: Some("thanks".to_string()),
+            op_return: Some("=:r:t1refund".to_string()),
         };
         let json = serde_json::to_string(&dto).unwrap();
         assert_eq!(dto, serde_json::from_str::<RecipientDto>(&json).unwrap());
@@ -864,6 +869,7 @@ mod tests {
             amount: 100_000,
             pools: None,
             memo: None,
+            op_return: None,
         });
         assert!(recipient.asset_base.is_empty());
         assert_eq!(recipient.asset_name, None);
@@ -914,6 +920,7 @@ mod tests {
             can_sign: true,
             can_broadcast: false,
             steps: 2,
+            op_return: None,
         };
         let json = serde_json::to_string(&dto).unwrap();
 
@@ -933,12 +940,46 @@ mod tests {
             can_sign: true,
             can_broadcast: true,
             steps: 2,
+            op_return: None,
         };
 
         assert_eq!(TxPlanDto::from(plan).steps, 2);
     }
 
-    /// Kotlin omits `pools`/`memo` entirely when they are null, so serde must accept them absent.
+    #[test]
+    fn recipient_dto_op_return_reaches_the_recipient_apart_from_the_memo() {
+        let dto: RecipientDto = serde_json::from_str(
+            r#"{"address":"t1vault","amount":50000,"opReturn":"=:r:t1refund"}"#,
+        )
+        .unwrap();
+
+        let recipient = Recipient::from(dto);
+
+        assert_eq!(recipient.op_return.as_deref(), Some("=:r:t1refund"));
+        assert_eq!(recipient.user_memo, None);
+    }
+
+    #[test]
+    fn tx_plan_dto_op_return_is_serialized_as_the_plan_has_it() {
+        let json = |op_return: Option<&str>| {
+            let plan = TxPlan {
+                height: 2_500_000,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                fee: 4_000,
+                can_sign: true,
+                can_broadcast: true,
+                steps: 1,
+                op_return: op_return.map(str::to_string),
+            };
+            serde_json::to_value(TxPlanDto::from(plan)).unwrap()
+        };
+
+        assert_eq!(json(Some("=:r:t1refund"))["opReturn"], "=:r:t1refund");
+        assert!(json(None)["opReturn"].is_null());
+    }
+
+    /// Kotlin omits the optional fields entirely when they are null, so serde must accept them absent.
     #[test]
     fn recipient_dto_parses_with_optional_fields_absent() {
         let dto: RecipientDto =
@@ -946,6 +987,7 @@ mod tests {
 
         assert_eq!(dto.pools, None);
         assert_eq!(dto.memo, None);
+        assert_eq!(dto.op_return, None);
     }
 
     #[test]

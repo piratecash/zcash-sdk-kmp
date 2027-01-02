@@ -5,14 +5,21 @@ use crate::{api::pay::PcztPackage, net::BroadcastOutcome, Client};
 use crate::api::coin::Network;
 use anyhow::Result;
 use orchard::note::AssetBase;
-use pczt::{roles::verifier::Verifier, Pczt};
+use pczt::{
+    roles::verifier::{TransparentError, Verifier},
+    Pczt,
+};
 use pool::{PoolMask, PQ_SOURCE};
 use serde::{Deserialize, Serialize};
 use tracing::{info, span, Level};
 use zcash_keys::encoding::AddressCodec as _;
 use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::consensus::BranchId;
+use zcash_protocol::{consensus::BranchId, value::Zatoshis};
+use zcash_script::{
+    script,
+    solver::{self, ScriptKind},
+};
 use zcash_transparent::address::TransparentAddress;
 
 pub mod delivery;
@@ -40,6 +47,8 @@ pub struct Recipient {
     pub price: Option<f64>,
     pub asset_base: Vec<u8>,
     pub asset_name: Option<String>,
+    /// A public text for an OP_RETURN output of the same transaction, never the memo.
+    pub op_return: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -152,6 +161,8 @@ pub struct TxPlan {
     pub can_broadcast: bool,
     /// 2 for a payment to a TEX address sent through an ephemeral address, else 1.
     pub steps: u8,
+    /// The text of the OP_RETURN output, which `outputs` leaves out.
+    pub op_return: Option<String>,
 }
 
 fn orchard_asset_name(proprietary: &BTreeMap<String, Vec<u8>>, asset: Option<AssetBase>) -> String {
@@ -210,10 +221,22 @@ fn append_orchard_plan<D: Domain>(
     Ok(())
 }
 
+/// The text of an OP_RETURN script with one push, `None` for any other script.
+fn op_return_text(script: &script::PubKey) -> Option<String> {
+    let ScriptKind::NullData { data } = solver::standard(script)? else {
+        return None;
+    };
+    let [text] = data.as_slice() else {
+        return None;
+    };
+    String::from_utf8(text.value()).ok()
+}
+
 impl TxPlan {
     pub fn from_package(network: &Network, package: &PcztPackage) -> Result<Self> {
         let mut inputs = vec![];
         let mut outputs = vec![];
+        let mut op_return = None;
 
         let pczt = Pczt::parse(&package.pczt)
             .map_err(|error| anyhow::anyhow!("Failed to parse PCZT: {error:?}"))?;
@@ -244,7 +267,17 @@ impl TxPlan {
                 }
                 for o in bundle.outputs().iter() {
                     let script_pubkey = o.script_pubkey();
-                    let address = TransparentAddress::from_script_pubkey(script_pubkey).unwrap();
+                    // With a value it would burn coins no other field shows: an error below.
+                    let text =
+                        op_return_text(script_pubkey).filter(|_| *o.value() == Zatoshis::ZERO);
+                    if text.is_some() {
+                        op_return = text;
+                        continue;
+                    }
+                    let address = TransparentAddress::from_script_pubkey(script_pubkey)
+                        .ok_or_else(|| {
+                            TransparentError::Custom(anyhow::anyhow!("Output to an unknown script"))
+                        })?;
                     outputs.push(TxPlanOut {
                         pool: 0,
                         amount: o.value().into_u64(),
@@ -264,9 +297,9 @@ impl TxPlan {
                     });
                     fee -= o.value().into_u64() as i64;
                 }
-                Ok::<_, pczt::roles::verifier::TransparentError<()>>(())
+                Ok::<_, TransparentError<anyhow::Error>>(())
             })
-            .unwrap();
+            .map_err(|error| anyhow::anyhow!("Failed to verify transparent PCZT: {error:?}"))?;
 
         let verifier = verifier
             .with_sapling(|bundle| {
@@ -338,6 +371,7 @@ impl TxPlan {
             can_sign: package.can_sign,
             can_broadcast: package.can_broadcast,
             steps: 1,
+            op_return,
         };
         if let Some(follow_up) = &package.follow_up {
             if plan::get_transparent_address(network, &follow_up.ephemeral_address).is_err()

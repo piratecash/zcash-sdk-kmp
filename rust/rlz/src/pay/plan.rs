@@ -43,7 +43,7 @@ use zcash_keys::{
 use zcash_note_encryption::Domain;
 use zcash_primitives::transaction::{
     builder::{BuildConfig, Builder, BundlePadding, Error as BuilderError},
-    fees::zip317::FeeError,
+    fees::{fixed, zip317::FeeError},
     TxVersion,
 };
 use zcash_proofs::prover::LocalTxProver;
@@ -80,7 +80,7 @@ use crate::{
     pay::{
         error::Error,
         external,
-        fee::{cost_per_action, fee_rule, pq_dust_threshold, revision_3},
+        fee::{cost_per_action, fee_rule, op_return_output_size, pq_dust_threshold, revision_3},
         keep_one_linkability_group,
         pool::{PoolMask, ALL_POOLS, NUM_POOLS, PQ_SOURCE},
         prepare::to_zec,
@@ -393,6 +393,36 @@ fn check_pq_dust(recipient_pools: &[u8], amounts: impl IntoIterator<Item = u64>)
     Ok(())
 }
 
+fn op_return_texts(recipients: &[Recipient]) -> impl Iterator<Item = &str> {
+    recipients
+        .iter()
+        .filter_map(|recipient| recipient.op_return.as_deref())
+}
+
+/// The fee and size rules of a payment to `recipients`, whose texts take bytes of their own.
+fn rules_for(network: &Network, target_height: u32, recipients: &[Recipient]) -> solve::Rules {
+    solve::Rules {
+        op_return_bytes: op_return_texts(recipients).map(op_return_output_size).sum(),
+        ..solve::Rules::new(
+            cost_per_action(network, target_height),
+            revision_3(network, target_height),
+        )
+    }
+}
+
+fn check_op_return<'a>(
+    recipients: &[Recipient],
+    receivers: impl IntoIterator<Item = &'a ReceiverOption>,
+) -> Result<()> {
+    let refused = recipients.iter().zip(receivers).any(|(recipient, paid)| {
+        recipient.op_return.is_some() && !matches!(paid.receiver, Receiver::P2pkh(_))
+    });
+    if refused {
+        return Err(Error::OpReturnNotAllowed.into());
+    }
+    Ok(())
+}
+
 /// A hardware or external signer is not lent the seed a post-quantum payment needs.
 fn check_device_pays(recipient_pools: &[u8], device_signer: bool) -> Result<()> {
     if device_signer && recipient_pools.contains(&PQ_SOURCE) {
@@ -401,8 +431,12 @@ fn check_device_pays(recipient_pools: &[u8], device_signer: bool) -> Result<()> 
     Ok(())
 }
 
-/// The source pools a payment to `recipients` may spend: no post-quantum coin pays a TEX address.
+/// The source pools a payment to `recipients` may spend: no post-quantum coin pays a TEX address,
+/// and only transparent coins pay with an OP_RETURN text.
 pub(crate) fn source_pools_for(network: &Network, recipients: &[Recipient], src_pools: u8) -> u8 {
+    if op_return_texts(recipients).next().is_some() {
+        return src_pools & PoolMask::from_pool(0).0;
+    }
     let pays_tex = recipients
         .iter()
         .any(|recipient| is_tex(network, recipient.address.trim()).unwrap_or(false));
@@ -711,8 +745,9 @@ async fn max_from_source_pools(
 
     let ironwood_active =
         network.is_nu_active(NetworkUpgrade::Nu6_3, BlockHeight::from_u32(target_height));
-    let decomposed_pool = decompose_address(&recipient.address, network, ironwood_active)?.pool;
-    let recipient_pool = effective_recipient_pool(network, recipient, decomposed_pool);
+    let receiver = decompose_address(&recipient.address, network, ironwood_active)?;
+    check_op_return(std::slice::from_ref(recipient), [&receiver])?;
+    let recipient_pool = effective_recipient_pool(network, recipient, receiver.pool);
     check_device_pays(
         &[recipient_pool],
         options.hardware_signing || options.external_pczt_signing,
@@ -722,7 +757,7 @@ async fn max_from_source_pools(
     let cost = cost_per_action(network, target_height);
     drop_zec_dust(&mut input_pools, cost);
     keep_one_linkability_group(&mut input_pools);
-    let rules = solve::Rules::new(cost, revision_3(network, target_height));
+    let rules = rules_for(network, target_height, std::slice::from_ref(recipient));
     let candidates = solve::max_spend(&solver_notes(&input_pools), recipient_pool, rules);
     if is_pq_dust(candidates.deliverable, recipient_pool) {
         return Ok(SourceSetQuote {
@@ -1166,6 +1201,7 @@ pub(crate) async fn plan_one_transaction(
         .zip(decomposed.iter())
         .map(|(r, dr)| effective_recipient_pool(network, r, dr.receiver.pool))
         .collect();
+    check_op_return(&recipients, decomposed.iter().map(|paid| &paid.receiver))?;
     check_device_pays(&pool_prefs, hardware_signing || external_pczt_signing)?;
     check_pq_outputs(&pool_prefs, &recipients)?;
     let change_pools = keep_coinbase_for_shielded_only(
@@ -1311,7 +1347,7 @@ pub(crate) async fn plan_one_transaction(
     let sapling_closed = is_sapling_closed(network, target_height);
     let legacy_only_closed = u8::from(legacy_orchard_closed) * solve::CLOSED_LEGACY_ORCHARD;
     let closed_pools = (u8::from(sapling_closed) * solve::CLOSED_SAPLING) | legacy_only_closed;
-    let rules = solve::Rules::new(cost, revision_3(network, target_height));
+    let rules = rules_for(network, target_height, &recipients);
     let select = |rules: solve::Rules, closed_pools: u8| {
         solve::select_notes(
             &select_notes_input,
@@ -1451,6 +1487,11 @@ pub(crate) async fn plan_one_transaction(
             &pool_prefs,
             recipient_states.iter().map(|state| state.recipient.amount),
         )?;
+    }
+    let has_text = rules.op_return_bytes > 0;
+    // The builder gets no zero payment, and the text alone would pay nobody.
+    if has_text && recipient_states.iter().any(|r| r.recipient.amount == 0) {
+        return Err(Error::NoFeasibleSelection.into());
     }
 
     let total_output: u64 = recipient_states.iter().map(|r| r.recipient.amount).sum();
@@ -1884,6 +1925,11 @@ pub(crate) async fn plan_one_transaction(
         }
     }
 
+    // After the change: `label_transparent_outputs` counts on the payments and the change first.
+    for text in op_return_texts(&recipients) {
+        builder.add_transparent_null_data_output::<Infallible>(text.as_bytes())?;
+    }
+
     // ── Build PCZT ───────────────────────────────────────────────────────
     info!("Building");
     event!(Level::INFO, "Preparing PCZT");
@@ -1899,9 +1945,17 @@ pub(crate) async fn plan_one_transaction(
     }
 
     let wants_v5 = wants_hardware_v5(hw, hardware_signing);
-    let r = builder
-        .build_for_pczt(UnwrapErr(SysRng), &fee_rule(network, target_height))
-        .map_err(|error| build_error(wants_v5, error))?;
+    let r = if has_text && change == 0 {
+        // The planned fee may hold a surplus the standard rule would want back as change.
+        let fee_rule = fixed::FeeRule::non_standard(Zatoshis::from_u64(fee)?);
+        builder
+            .build_for_pczt(UnwrapErr(SysRng), &fee_rule)
+            .map_err(|error| build_error(wants_v5, error))
+    } else {
+        builder
+            .build_for_pczt(UnwrapErr(SysRng), &fee_rule(network, target_height))
+            .map_err(|error| build_error(wants_v5, error))
+    }?;
     let sapling_meta = &r.sapling_meta;
     let ironwood_meta = &r.ironwood_meta;
 

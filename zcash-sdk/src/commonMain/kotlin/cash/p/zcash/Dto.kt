@@ -59,6 +59,7 @@ internal data class RecipientDto(
     val amount: Long,
     val pools: Int? = null,
     val memo: String? = null,
+    val opReturn: String? = null,
 )
 
 /** ZSA fields are not exposed to Kotlin yet; rlz fills them from `Recipient::default()`. */
@@ -67,6 +68,7 @@ private fun Recipient.toDto(): RecipientDto = RecipientDto(
     amount = amount,
     pools = pools?.mask,
     memo = memo,
+    opReturn = opReturn,
 )
 
 @Serializable
@@ -97,6 +99,7 @@ internal data class TxPlanDto(
     val canSign: Boolean,
     val canBroadcast: Boolean,
     val steps: Int = 1,
+    val opReturn: String? = null,
 ) {
     fun toTransactionPlan(): TransactionPlan = TransactionPlan(
         height = height,
@@ -106,6 +109,7 @@ internal data class TxPlanDto(
         canSign = canSign,
         canBroadcast = canBroadcast,
         steps = steps,
+        opReturn = opReturn,
     )
 }
 

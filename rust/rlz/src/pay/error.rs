@@ -20,6 +20,8 @@ pub enum Error {
     HardwareIronwoodUnsupported,
     #[error("[memo-not-allowed] A transparent or post-quantum output cannot carry a memo")]
     MemoNotAllowed,
+    #[error("[op-return-not-allowed] Only a payment to a P2PKH or TEX address can carry an OP_RETURN text")]
+    OpReturnNotAllowed,
     #[error("[tx-too-large] The transaction would exceed the relay size limit")]
     TransactionTooLarge,
     #[error("[dust-output] A post-quantum output is below the dust threshold")]

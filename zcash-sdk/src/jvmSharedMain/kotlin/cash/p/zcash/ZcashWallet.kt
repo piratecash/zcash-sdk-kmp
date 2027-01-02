@@ -583,24 +583,36 @@ public class ZcashWallet private constructor(
     /** Chain tip as the configured server reports it. */
     public suspend fun latestHeight(): Int = withNative { ZcashJni.latestHeight(handle) }
 
-    /** Builds an unsigned package for [recipients]. Account-scoped, like [balance] and [addresses]. */
+    /**
+     * Builds an unsigned package for [recipients]. Account-scoped, like [balance] and [addresses].
+     *
+     * With a [Recipient.opReturn] there is one recipient, a positive amount and no device signer, or it is an
+     * [IllegalArgumentException]; a package that came out without that very text is a [ZcashException].
+     */
     public suspend fun prepare(
         account: Int,
         recipients: List<Recipient>,
         options: PaymentOptions = PaymentOptions(),
-    ): PreparedTransaction = withNative {
-        val bytes = ZcashJni.prepare(
-            handle,
-            account,
-            encodeRecipients(recipients),
-            options.sourcePools.mask.toByte(),
-            options.recipientPaysFee,
-            options.smartTransparent,
-            options.confirmations,
-            options.hardwareSigning,
-            options.externalPcztSigning,
-        )
-        PreparedTransaction(bytes)
+    ): PreparedTransaction {
+        // The caller may change its list while this suspends: the checks and the package read one copy.
+        val payees = recipients.toList()
+        val opReturn = requestedOpReturn(payees, options)
+        val prepared = withNative {
+            val bytes = ZcashJni.prepare(
+                handle,
+                account,
+                encodeRecipients(payees),
+                options.sourcePools.mask.toByte(),
+                options.recipientPaysFee,
+                options.smartTransparent,
+                options.confirmations,
+                options.hardwareSigning,
+                options.externalPcztSigning,
+            )
+            PreparedTransaction(bytes)
+        }
+        if (opReturn != null) requireOpReturn(opReturn, plan(prepared))
+        return prepared
     }
 
     /**
@@ -609,6 +621,9 @@ public class ZcashWallet private constructor(
      * which of them the quote is for. Plans with `smartTransparent = false`, so the quote replays
      * identically via `prepare(amount + fee, options.copy(sourcePools = max.sourcePools ?:
      * options.sourcePools, recipientPaysFee = true, smartTransparent = false))`.
+     *
+     * With [opReturn] the quote is for a payment that carries this [Recipient.opReturn], under its limits:
+     * transparent funds only, a P2PKH or TEX [address], no device signer.
      */
     public suspend fun maxSendable(
         account: Int,
@@ -616,18 +631,23 @@ public class ZcashWallet private constructor(
         memo: String? = null,
         options: PaymentOptions = PaymentOptions(),
         pools: PoolSet? = null,
-    ): MaxSendable = withNative {
-        parseMaxSendable(
-            ZcashJni.maxSendable(
-                handle,
-                account,
-                encodeRecipients(listOf(Recipient(address, 0L, pools = pools, memo = memo))),
-                options.sourcePools.mask.toByte(),
-                options.confirmations,
-                options.hardwareSigning,
-                options.externalPcztSigning,
+        opReturn: String? = null,
+    ): MaxSendable {
+        if (opReturn != null) requireSoftwareSigning(options)
+        val recipient = Recipient(address, 0L, pools = pools, memo = memo, opReturn = opReturn)
+        return withNative {
+            parseMaxSendable(
+                ZcashJni.maxSendable(
+                    handle,
+                    account,
+                    encodeRecipients(listOf(recipient)),
+                    options.sourcePools.mask.toByte(),
+                    options.confirmations,
+                    options.hardwareSigning,
+                    options.externalPcztSigning,
+                )
             )
-        )
+        }
     }
 
     /**
@@ -863,6 +883,7 @@ public class ZcashWallet private constructor(
     /**
      * The full send path: prepare, plan (for its height), sign, broadcast. Returns the txid, also
      * when the send is queued: the wallet then resends it until it is mined or proven never mined.
+     * A [Recipient.opReturn] is under the limits of [prepare], and is never signed without its text.
      *
      * [spendingKey] must cover every pool [account] holds a viewing key for: a key from
      * another seed or account index, and a partial key missing one of the account's pools,
@@ -1079,4 +1100,27 @@ internal fun signedSummary(
     }
     val fee = if (options.recipientPaysFee) plan.fee else 0L
     return SendSummary(recipients.map(Recipient::address), recipients.sumOf(Recipient::amount) - fee)
+}
+
+/** The text [recipients] ask for, `null` without one. Only a single payment signed in software carries a text. */
+internal fun requestedOpReturn(recipients: List<Recipient>, options: PaymentOptions): String? {
+    val opReturn = recipients.firstNotNullOfOrNull(Recipient::opReturn) ?: return null
+    require(recipients.size == 1) { "A payment with an OP_RETURN text has one recipient: ${recipients.size}" }
+    val amount = recipients.first().amount
+    require(amount > 0) { "A payment with an OP_RETURN text must be positive: $amount" }
+    requireSoftwareSigning(options)
+    return opReturn
+}
+
+private fun requireSoftwareSigning(options: PaymentOptions) {
+    require(!options.hardwareSigning && !options.externalPcztSigning) {
+        "A payment with an OP_RETURN text is signed in software only"
+    }
+}
+
+/** A swap deposit that lost its text is lost money, so such a [plan] never gets to the signer. */
+internal fun requireOpReturn(opReturn: String, plan: TransactionPlan) {
+    if (plan.opReturn != opReturn) {
+        throw ZcashException("The prepared transaction does not carry the requested OP_RETURN text")
+    }
 }

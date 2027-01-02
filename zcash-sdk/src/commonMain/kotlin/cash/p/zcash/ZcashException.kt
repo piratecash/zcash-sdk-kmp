@@ -51,6 +51,10 @@ public class ZcashException(
     public val memoNotAllowed: Boolean
         get() = "[memo-not-allowed]" in message.orEmpty()
 
+    /** Set when a payment with [Recipient.opReturn] goes to anything but a P2PKH or TEX address. */
+    public val opReturnNotAllowed: Boolean
+        get() = "[op-return-not-allowed]" in message.orEmpty()
+
     /** Set when a hardware or external signer was asked to pay a post-quantum address. */
     public val postQuantumAddress: Boolean
         get() = "[post-quantum-address]" in message.orEmpty()
