@@ -7,9 +7,9 @@ Cargo workspace holding our copy of zkool's Rust core and the JNI bridge on top 
 Vendored from upstream zkool2 (https://github.com/hhanh00/zkool2, `rust/`), then gated
 locally. Nearly every local change is additive — `#[cfg(feature = ...)]` lines,
 `optional = true` dependency flags, two visibility narrowings, and the tests that pin the
-`nym` guards — so a re-vendor stays a merge, not a rewrite. One change is **not** additive:
-the plaintext seed write is gone, which diverges from upstream behaviour. See
-[Local changes](#local-changes).
+transport-2 / `nym://` guards — so a re-vendor stays a merge, not a rewrite. Some changes are
+**not** additive: the nym transport is removed, and the plaintext seed write and stored
+spending keys are gone. See [Local changes](#local-changes).
 
 The workspace `Cargo.toml` is upstream's **root** manifest, not the crate manifest: all
 13 forked git dependencies live in its `[patch.crates-io]`, and patches only apply from a
@@ -67,35 +67,46 @@ second `librlz.so` we do not need. `CargoNdkTask` drops it rather than patching 
 
 | Feature | Pulls in | On in the artifact |
 | --- | --- | --- |
-| `flutter` | `flutter_rust_bridge` + `plugin`, `contacts`, `raptor`, `nym`; regenerate `frb_generated.rs` first, it still names the removed voting API | no |
+| `flutter` | `flutter_rust_bridge` + `plugin`, `contacts`, `raptor`; regenerate `frb_generated.rs` first, it still names the removed voting API and `is_valid_nym_url` | no |
 | `plugin` | `rhai`, `zip` | no |
 | `contacts` | `vcard4` | no |
 | `raptor` | `raptorq`, `qrcode` | no |
-| `nym` | `nym-smolmix`, `nym-sdk`, `nym-network-defaults`, `bincode1`, `uuid` | no |
 | `ledger` / `zemu` | `hidapi`, `ledger-transport`(`-zemu`) | no |
 | `graphql` | juniper/warp stack | no |
 
 `arti-client` (Tor) stays unconditional: `Coin.transport == 1` routes the whole gRPC
 channel through it, and Tor is a shipped pcash feature.
 
-With `nym` off, transport `2` and `nym://` URLs are **rejected**, never downgraded to
-clear-net — `Coin::set_transport`, `Coin::client`, and `ZebraClient::jsonrpc_impl` each
-carry an explicit `bail!`, pinned by tests that assert the guard's own message.
+Nym was removed, so transport `2` and `nym://` URLs are **rejected** unconditionally, never
+downgraded to clear-net — `Coin::set_transport`, `Coin::server_target` (behind `check_server`,
+`client` and `mempool_client`), `ZebraClient::new` and `ZebraClient::jsonrpc_impl` each carry
+an explicit `bail!`, pinned by tests that assert the guard's own message. The `nym://` error
+never repeats the URL: it may carry credentials.
 
 ## Local changes
 
-`cargo check -p rlz --no-default-features` is green, as is one build per feature.
+`cargo check -p rlz --no-default-features` is green, as is one build per feature except
+`flutter` (its bindings need regenerating, see above) and `graphql`, which already fails on its own
+(`graphql/mutation.rs`, `BroadcastOutcome` vs `String`).
 
 - `rlz/Cargo.toml` — `default = []`; eleven dependencies made `optional`. `httparse` stays
   unconditional: the Tor path shares it.
-- `#[cfg(feature = ...)]` on the `plugin` / `contacts` / `raptor` / `nym` modules
+- `#[cfg(feature = ...)]` on the `plugin` / `contacts` / `raptor` modules
   and on the flutter-only bindings (`api/vault.rs`, `vault/dart.rs`, the ledger signing
   entry point, the `StreamSink` imports).
-- `net::is_nym_url` + `NYM_URL_SCHEME` live ungated in `net/mod.rs`: the classification must
-  exist with `nym` off, otherwise a `nym://` URL would reach tonic and connect in the clear.
+- `net::is_nym_url` + `NYM_URL_SCHEME` stay in `net/mod.rs`: without the classification a
+  `nym://` URL would reach tonic and connect in the clear.
 - **Visibility narrowed** — `lwd::compact_tx_streamer_client` and the `GRPCClient` alias are
   `pub(crate)`. `lwd.rs` is prost-generated: regenerating it restores `pub` and reopens a
   gRPC door that bypasses `Coin::client`. Re-apply after any regeneration.
+
+### Not additive — the nym transport is removed
+
+Upstream's optional `nym` feature (`net/nym.rs`, `net/nym_service.rs`, the `nym-*` crates, their
+`[patch.crates-io]` git pins, `bincode1`, `uuid`, `api::network::is_valid_nym_url`) is deleted.
+Its git pin required `getrandom =0.3.3`, which no lock can resolve together with arti 0.49
+(`tor-llcrypto` needs `^0.3.4`), and nothing we ship enabled it. A re-vendor must strip nym
+again unless upstream's nym resolves with arti 0.49.
 
 ### Not additive — the plaintext seed write is gone
 

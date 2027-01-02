@@ -203,8 +203,19 @@ pub fn is_valid_sapling_key(network: &Network, key: &str) -> bool {
     is_sapling_esk(network, key) || is_sapling_efvk(network, key)
 }
 
+pub fn decode_supported_ufvk(network: &Network, key: &str) -> Option<UnifiedFullViewingKey> {
+    let ufvk = UnifiedFullViewingKey::decode(network, key).ok()?;
+    if ufvk.expiry_height().is_some() || ufvk.expiry_time().is_some() {
+        return None;
+    }
+    if !ufvk.has_sapling() && !ufvk.has_orchard() {
+        return None;
+    }
+    Some(ufvk)
+}
+
 pub fn is_valid_ufvk(network: &Network, key: &str) -> bool {
-    UnifiedFullViewingKey::decode(network, key).is_ok()
+    decode_supported_ufvk(network, key).is_some()
 }
 
 pub fn is_valid_transparent_address(network: &Network, address: &str) -> bool {
@@ -300,7 +311,9 @@ mod tests {
 
         encode_extended_spending_key(
             zcash_keys::constants::hrp_sapling_extended_spending_key(network.network_type()),
-            crate::account::tests::test_usk(0).sapling(),
+            crate::account::tests::test_usk(0)
+                .sapling()
+                .expect("sapling"),
         )
     }
 

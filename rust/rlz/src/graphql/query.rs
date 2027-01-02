@@ -384,6 +384,7 @@ pub async fn prepare_tx(
             price: None,
             asset_base,
             asset_name,
+            op_return: None,
         });
     }
     let network = coin.network();

@@ -6,21 +6,41 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc::channel;
 use tokio::sync::MutexGuard;
 use tracing::debug;
+use zcash_keys::address::TransparentReceiver;
 use zcash_transparent::address::TransparentAddress;
 
+use crate::pq::{history_start, stored_receiver, transparent_outputs, PQ_SCOPE};
+
+use crate::account::refresh_ephemeral_addresses;
 use crate::api::account::get_ledger;
 use crate::api::coin::{acquire_with_retry, Coin, Network, DB_STATS};
-use crate::api::sync::{CANCEL_SYNC, SYNCING};
+use crate::api::sync::{lookup_cancellation, CANCEL_SYNC, SYNCING};
 use crate::budget::merge_pending_txs;
 
 use crate::db::{
-    advance_backfilled_height, highest_stored_dindex, raise_catch_up_debt, store_block_header,
-    taddress_scope_dindex, transparent_address_is_used, transparent_address_row,
-    transparent_addresses_to_scan, transparent_backfilled_height, transparent_incarnation,
-    transparent_trim_counter, write_transparent_coverage,
+    advance_backfilled_height, count_used_transparent_addresses, highest_stored_dindex,
+    raise_catch_up_debt, store_block_header, taddress_scope_dindex, transparent_address_is_used,
+    transparent_address_row, transparent_addresses_to_scan, transparent_backfilled_height,
+    transparent_incarnation, transparent_trim_counter, write_transparent_coverage,
 };
+use crate::details::PrivateDetails;
 use crate::io::SyncHeight;
+use crate::memo::store_summary;
+use crate::net::pir::{
+    Line, PirMode, PrivateLookupFailed, PublicAddressQuery, PublicLookupConsent, PublicTxQuery,
+};
+use crate::net::transparent_pir::PrivateHistory;
+use crate::net::{is_nym_url, STREAM_STATS};
+use crate::pay::delivery::deliver_kept_sends;
+use crate::pay::zip320::{describe_children, write_mined_parent_notes};
+use crate::warp::sync::{fetch_subtree_roots, PendingOutput, ScanMessage, ScanWait};
 use crate::{Client, Sink};
+use fetch::{block_stream, fetch_config, BlockDownload, ClientFactory, FetchPlan};
+use rand::{rngs::StdRng, seq::SliceRandom as _, Rng, RngExt as _, SeedableRng as _};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{collections::HashSet, mem, time::Duration};
 
 use crate::{
@@ -41,7 +61,9 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use zcash_keys::encoding::AddressCodec;
-use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+use zcash_protocol::consensus::{NetworkUpgrade, Parameters, COINBASE_MATURITY_BLOCKS};
+
+pub mod fetch;
 
 pub const DEFAULT_ACTIONS_PER_SYNC: u32 = 10000u32;
 pub const DEFAULT_TRANSPARENT_LIMIT: u32 = 100u32;
@@ -79,6 +101,169 @@ pub struct AccountKeyCache {
     pub orchard: HashMap<u32, OrchardAccountKeys>,
 }
 
+/// Where a pass learns the history of the wallet's own addresses.
+pub(crate) enum AddressSource {
+    Public(PublicAddressQuery),
+    Private(Box<PrivateHistory>),
+}
+
+/// What one pass may ask the wallet's server about its own addresses and transactions.
+pub struct Lookups {
+    pub(crate) addresses: AddressSource,
+    pub(crate) transactions: Option<PublicTxQuery>,
+    /// Instead of `transactions` when the setting is on.
+    pub(crate) details: Option<PrivateDetails>,
+    cancel: CancellationToken,
+}
+
+impl Lookups {
+    pub(crate) fn new(coin: &Coin, consent: Option<PublicLookupConsent>) -> Self {
+        let setting = &coin.private_lookup;
+        let cancel = lookup_cancellation();
+        let line = Line::new(coin, cancel.clone());
+        let addresses = match setting.address_query(consent) {
+            Some(query) => AddressSource::Public(query),
+            None => AddressSource::Private(Box::new(PrivateHistory::new(coin, line.clone()))),
+        };
+        Self {
+            addresses,
+            transactions: setting.tx_query(),
+            details: (setting.mode() != PirMode::Off)
+                .then(|| PrivateDetails::new(setting.clone(), line)),
+            cancel,
+        }
+    }
+
+    /// A cancellation sent before this subscription does not reach it, but the token remembers it.
+    fn listen(&self, tx_cancel: &broadcast::Sender<()>) -> Result<broadcast::Receiver<()>> {
+        let rx_cancel = tx_cancel.subscribe();
+        anyhow::ensure!(!self.cancel.is_cancelled(), "sync cancelled");
+        Ok(rx_cancel)
+    }
+}
+
+impl AddressSource {
+    /// Looks every address of `accounts` and the `candidates` to become one up when the source is
+    /// private. Returns the height the caller can go up to.
+    async fn refresh(
+        &mut self,
+        network: &Network,
+        connection: &mut SqliteConnection,
+        client: &mut Client,
+        accounts: &[u32],
+        candidates: &[(TransparentReceiver, u32)],
+        target: u32,
+    ) -> Result<u32> {
+        let Self::Private(history) = self else {
+            return Ok(target);
+        };
+        let mut addresses = own_addresses(network, connection, accounts).await?;
+        for candidate in candidates {
+            if !addresses.iter().any(|(own, _)| *own == candidate.0) {
+                addresses.push(*candidate);
+            }
+        }
+        let hash = tokio::select! {
+            _ = history.cancelled() => anyhow::bail!("private lookup cancelled"),
+            hash = timely_anchor(client, target) => hash?,
+        };
+        history
+            .refresh(connection, client, &addresses, (target, &hash), unix_now()?)
+            .await
+    }
+
+    /// The part of the way up to `height` where the history of `address` is known.
+    fn known_through(&self, address: &TransparentReceiver, height: u32) -> Result<u32> {
+        match self {
+            Self::Public(_) => Ok(height),
+            Self::Private(history) => Ok(history.through(address)?.unwrap_or_default().min(height)),
+        }
+    }
+
+    /// The chain that history up to `height` is read from.
+    async fn chain_mark(
+        &self,
+        client: &mut Client,
+        height: u32,
+        rx_cancel: &mut broadcast::Receiver<()>,
+    ) -> Result<ChainMark> {
+        match self {
+            Self::Public(_) => {
+                let hash = chain_anchor(client, height, rx_cancel).await?;
+                Ok(ChainMark { height, hash })
+            }
+            Self::Private(history) => ChainMark::of(history),
+        }
+    }
+
+    fn event_heights(&self, lo: u32, hi: u32) -> HashSet<u32> {
+        match self {
+            Self::Public(_) => HashSet::new(),
+            Self::Private(history) => history.event_heights(lo, hi),
+        }
+    }
+}
+
+/// Every transparent and post-quantum address of `accounts`, from the height its history starts at.
+async fn own_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    accounts: &[u32],
+) -> Result<Vec<(TransparentReceiver, u32)>> {
+    let mut addresses = vec![];
+    for &account in accounts {
+        let rows: Vec<(u32, String)> = sqlx::query_as(
+            "SELECT id_taddress, address FROM transparent_address_accounts WHERE account = ?",
+        )
+        .bind(account)
+        .fetch_all(&mut *connection)
+        .await?;
+        for (id_taddress, address) in rows {
+            let floor = history_floor(network, connection, account, id_taddress).await?;
+            addresses.push((stored_receiver(network, &address)?, floor));
+        }
+    }
+    Ok(addresses)
+}
+
+/// A block of the chain some history was read from.
+struct ChainMark {
+    height: u32,
+    hash: Vec<u8>,
+}
+
+impl ChainMark {
+    fn of(history: &PrivateHistory) -> Result<Self> {
+        let (height, hash) = history
+            .reached()
+            .cloned()
+            .context("no private lookup has been made")?;
+        Ok(Self { height, hash })
+    }
+
+    /// `hash` is what the wallet's server has at the mark's height now.
+    fn ensure_is(&self, hash: &[u8]) -> Result<()> {
+        if hash != self.hash {
+            anyhow::bail!("chain reorganised during the transparent walk");
+        }
+        Ok(())
+    }
+
+    /// [`Self::ensure_is`] with what the server has right now.
+    async fn ensure_kept(
+        &self,
+        client: &mut Client,
+        cancellation_token: &CancellationToken,
+    ) -> Result<(), BackfillError> {
+        let hash = tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Err(BackfillError::Cancelled),
+            hash = timely_anchor(client, self.height) => hash.map_err(db_error)?,
+        };
+        self.ensure_is(&hash).map_err(db_error)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
     progress: S,
@@ -90,6 +275,36 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
     noskip_details: bool,
     c: &Coin,
 ) -> Result<u32> {
+    synchronize_with(
+        progress,
+        accounts,
+        current_height,
+        actions_per_sync,
+        transparent_limit,
+        checkpoint_age,
+        noskip_details,
+        c,
+        BlockDownload::default(),
+        None,
+    )
+    .await
+}
+
+/// [`synchronize_impl`] with the caller's limits on the compact-block download and the user's
+/// leave to look addresses up in public. Returns the height the pass went up to.
+#[allow(clippy::too_many_arguments)]
+pub async fn synchronize_with<S: Sink<SyncProgress> + Send + 'static>(
+    progress: S,
+    accounts: Vec<u32>,
+    current_height: u32,
+    actions_per_sync: u32,
+    transparent_limit: u32,
+    checkpoint_age: u32,
+    noskip_details: bool,
+    c: &Coin,
+    download: BlockDownload,
+    consent: Option<PublicLookupConsent>,
+) -> Result<u32> {
     if accounts.is_empty() {
         return Ok(current_height);
     }
@@ -98,13 +313,12 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
         return Ok(current_height);
     };
 
-    let (tx_cancel, _rx_cancel) = broadcast::channel::<()>(1);
+    let (tx_cancel, mut rx_cancel) = broadcast::channel::<()>(1);
     {
         let mut cancel = CANCEL_SYNC.lock().await;
         *cancel = Some(tx_cancel.clone());
     }
 
-    let network = c.network();
     let mut connection = c.get_connection().await?;
     let progress2 = progress.clone();
 
@@ -120,11 +334,19 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
                 let _ = progress.send(p).await;
             }
         });
-        let pool = c.get_pool()?;
-        let mut client = c.client().await?;
-        sync_height_ranges(
-            &network,
-            &pool,
+        // Before the connection: a cancellation while it is set up must reach them.
+        let mut lookups = Lookups::new(c, consent);
+        let mut client = tokio::select! {
+            biased;
+            _ = rx_cancel.recv() => anyhow::bail!("sync cancelled"),
+            client = c.client() => client?,
+        };
+        let fetch = more_clients(c).map(|factory| FetchPlan {
+            factory,
+            config: fetch_config(&download),
+        });
+        run_pass(
+            c,
             &mut connection,
             &mut client,
             &accounts,
@@ -132,36 +354,148 @@ pub async fn synchronize_impl<S: Sink<SyncProgress> + Send + 'static>(
             actions_per_sync,
             transparent_limit,
             noskip_details,
+            &mut lookups,
             &tx_progress,
             &tx_cancel,
+            fetch.as_ref(),
         )
-        .await?;
-
-        for account in accounts.iter() {
-            merge_pending_txs(&mut connection, *account, current_height).await?;
-        }
-
-        Ok::<_, anyhow::Error>(())
+        .await
     };
 
-    match res.await {
-        Ok(_) => {}
+    let reached = match res.await {
+        Ok(reached) => reached,
         Err(e) => {
             debug!("Error during sync: {:?}", e);
             progress2.send_error(e).await;
+            current_height
         }
-    }
+    };
 
     {
         let mut cancel = CANCEL_SYNC.lock().await;
         *cancel = None;
     }
 
-    Ok(current_height)
+    Ok(reached)
 }
 
+/// Everything a pass asks and writes, apart from the process-wide locks, so that it can run
+/// against any `LwdServer`.
+#[allow(clippy::too_many_arguments)]
+async fn run_pass(
+    c: &Coin,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    current_height: u32,
+    actions_per_sync: u32,
+    transparent_limit: u32,
+    noskip_details: bool,
+    lookups: &mut Lookups,
+    tx_progress: &Sender<SyncProgress>,
+    tx_cancel: &broadcast::Sender<()>,
+    fetch: Option<&FetchPlan>,
+) -> Result<u32> {
+    let network = c.network();
+    let now = unix_now()?;
+    let passed = async {
+        let reached = sync_height_ranges(
+            &network,
+            &c.get_pool()?,
+            &mut *connection,
+            &mut *client,
+            accounts,
+            current_height,
+            actions_per_sync,
+            transparent_limit,
+            lookups,
+            tx_progress,
+            tx_cancel,
+            fetch,
+        )
+        .await?;
+        let mut rx_cancel = lookups.listen(tx_cancel)?;
+        finish_ingest_and_deliver(
+            &network,
+            &mut *connection,
+            &mut *client,
+            &c.url,
+            accounts,
+            reached,
+            noskip_details,
+            lookups,
+            now,
+            &mut rx_cancel,
+        )
+        .await?;
+        if let AddressSource::Public(_) = lookups.addresses {
+            let mut rng = StdRng::from_rng(&mut rand::rng());
+            let mut rx_cancel = lookups.listen(tx_cancel)?;
+            run_ephemeral_checks(
+                &network,
+                &mut *connection,
+                &mut *client,
+                accounts,
+                lookups,
+                now,
+                &mut rng,
+                &mut rx_cancel,
+            )
+            .await?;
+        }
+        Ok(reached)
+    }
+    .await;
+
+    if passed
+        .as_ref()
+        .is_err_and(|e: &anyhow::Error| e.is::<PrivateLookupFailed>())
+    {
+        // A payment must not expire because of a search server; resending it names no address.
+        for &account in accounts {
+            let sent = deliver_kept_sends(
+                &network,
+                connection,
+                client,
+                account,
+                current_height,
+                lookups,
+                now,
+            )
+            .await;
+            if let Err(error) = sent {
+                debug!("Kept sends of {account} not resent: {error:#}");
+            }
+        }
+    }
+    passed
+}
+
+fn unix_now() -> Result<i64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
+}
+
+/// More connections for the block download: only a direct lightwalletd gets them. Each one is a
+/// new connection to this pass's server.
+fn more_clients(coin: &Coin) -> Option<ClientFactory> {
+    let eligible = coin.server_type == 0 && coin.transport == 0 && !is_nym_url(&coin.url);
+    eligible.then(|| {
+        let coin = coin.clone();
+        Arc::new(move || {
+            let coin = coin.clone();
+            Box::pin(async move { coin.client().await })
+                as Pin<Box<dyn Future<Output = Result<Client>> + Send>>
+        }) as ClientFactory
+    })
+}
+
+/// A reorg is rewound and committed before its error surfaces, so another pass resumes below the
+/// fork. Only a reorg that keeps recurring reaches the caller.
+const REORG_RETRIES: u32 = 2;
+
 /// One sync cycle: recovery, then every height range the accounts need, transparent pass before
-/// shielded pass. Separate from `synchronize_impl` so the cycle can run against any `LwdServer`.
+/// shielded pass, run again after a reorg. Separate from `synchronize_impl` so the cycle can run
+/// against any `LwdServer`. Returns the height the accounts were synced up to.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sync_height_ranges(
     network: &Network,
@@ -172,11 +506,77 @@ pub(crate) async fn sync_height_ranges(
     current_height: u32,
     actions_per_sync: u32,
     transparent_limit: u32,
-    noskip_details: bool,
+    lookups: &mut Lookups,
     tx_progress: &Sender<SyncProgress>,
     tx_cancel: &broadcast::Sender<()>,
-) -> Result<()> {
+    fetch: Option<&FetchPlan>,
+) -> Result<u32> {
+    let mut rx_cancel = tx_cancel.subscribe();
+    let mut retries = 0;
+    loop {
+        match sync_height_ranges_once(
+            network,
+            pool,
+            &mut *connection,
+            &mut *client,
+            accounts,
+            current_height,
+            actions_per_sync,
+            transparent_limit,
+            &mut *lookups,
+            tx_progress,
+            tx_cancel,
+            fetch,
+        )
+        .await
+        {
+            Err(error) if retry_after_reorg(&error, &mut retries, &mut rx_cancel) => {
+                debug!("Syncing again after {error:#}");
+            }
+            result => return result,
+        }
+    }
+}
+
+fn retry_after_reorg(
+    error: &anyhow::Error,
+    retries: &mut u32,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> bool {
+    let reorg = error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref(), Some(SyncError::Reorg(_))));
+    let cancelled = !matches!(
+        rx_cancel.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    );
+    if !reorg || cancelled || *retries >= REORG_RETRIES {
+        return false;
+    }
+    *retries += 1;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_height_ranges_once(
+    network: &Network,
+    pool: &SqlitePool,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    current_height: u32,
+    actions_per_sync: u32,
+    transparent_limit: u32,
+    lookups: &mut Lookups,
+    tx_progress: &Sender<SyncProgress>,
+    tx_cancel: &broadcast::Sender<()>,
+    fetch: Option<&FetchPlan>,
+) -> Result<u32> {
     recover_from_partial_sync(&mut *connection, accounts).await?;
+    let current_height = lookups
+        .addresses
+        .refresh(network, connection, client, accounts, &[], current_height)
+        .await?;
 
     let mut account_heights = HashMap::new();
     let mut account_use_internal = HashMap::<u32, bool>::new();
@@ -248,13 +648,14 @@ pub(crate) async fn sync_height_ranges(
                 "Skipping sync: start_height ({}) > end_height ({}), wallet is ahead of network",
                 start_height, end_height
             );
-            return Ok(());
+            return Ok(current_height);
         }
 
         let account_ids = accounts_to_sync
             .iter()
             .map(|(account, _)| *account)
             .collect::<Vec<_>>();
+        let rx_cancel = lookups.listen(tx_cancel)?;
         transparent_sync(
             network,
             &mut *connection,
@@ -263,7 +664,8 @@ pub(crate) async fn sync_height_ranges(
             start_height,
             end_height,
             transparent_limit,
-            tx_cancel.subscribe(),
+            lookups,
+            rx_cancel,
         )
         .await?;
 
@@ -275,27 +677,24 @@ pub(crate) async fn sync_height_ranges(
             start_height,
             end_height,
             actions_per_sync,
+            lookups.addresses.event_heights(start_height, end_height),
+            lookups.details.is_some(),
             tx_progress.clone(),
-            tx_cancel.subscribe(),
+            lookups.listen(tx_cancel)?,
+            fetch.cloned(),
         )
         .await?;
 
-        let heights_without_time =
-            get_heights_without_time(&mut *connection, start_height, end_height).await?;
-        fill_missing_block_times(
-            &mut *connection,
-            &mut *client,
-            network,
-            heights_without_time,
-        )
-        .await?;
+        if let Some(query) = &lookups.transactions {
+            // Private passes leave transactions below this range without a time.
+            let heights =
+                heights_of_transactions_without_time(connection, None, 1, end_height).await?;
+            fill_missing_block_times(connection, client, network, query, heights).await?;
+        }
+        fill_synced_block_headers(connection, client, network).await?;
 
         for (account, _) in &accounts_to_sync {
             account_heights.insert(*account, end_height);
-            if !noskip_details {
-                crate::memo::fetch_tx_details(network, &mut *connection, &mut *client, *account)
-                    .await?;
-            }
         }
         debug!(
             "Sync completed for height range {}-{}",
@@ -303,25 +702,28 @@ pub(crate) async fn sync_height_ranges(
         );
     }
 
-    Ok(())
+    Ok(current_height)
 }
 
 /// One address's window, decoded and ready to write. Nothing is read from the server while the
 /// ingest transaction is open, so a caller that drops the walk cannot take a report down with it.
 #[derive(Default)]
-struct WindowRows {
-    transactions: Vec<(Vec<u8>, u32)>,
-    /// Transaction, height, nullifier, value.
-    notes: Vec<(Vec<u8>, u32, Vec<u8>, i64)>,
+pub(crate) struct WindowRows {
+    pub(crate) transactions: Vec<(Vec<u8>, u32)>,
+    /// Transaction, height, nullifier, value, whether it is a coinbase output.
+    pub(crate) notes: Vec<(Vec<u8>, u32, Vec<u8>, i64, bool)>,
     /// Transaction, height, the outpoint a transparent input spends.
-    vins: Vec<(Vec<u8>, u32, Vec<u8>)>,
+    pub(crate) vins: Vec<(Vec<u8>, u32, Vec<u8>)>,
+    /// Transaction, height, fee; only from a private lookup.
+    pub(crate) fees: Vec<(Vec<u8>, u32, u64)>,
 }
 
 impl WindowRows {
     fn at_or_below(mut self, height: u32) -> Self {
         self.transactions.retain(|(_, h)| *h <= height);
-        self.notes.retain(|(_, h, _, _)| *h <= height);
+        self.notes.retain(|(_, h, ..)| *h <= height);
         self.vins.retain(|(_, h, _)| *h <= height);
+        self.fees.retain(|(_, h, _)| *h <= height);
         self
     }
 }
@@ -334,8 +736,14 @@ impl WindowRows {
 /// would certify the range that carried it. A replayed `first` was already owed in `unsettled` by
 /// `fetch_window`; only what this function pulls off the stream itself is recorded here.
 #[allow(clippy::too_many_arguments)]
+/// A failure of the history request, opening it or reading its stream: tonic delivers a refusal
+/// either way.
+fn history_error(error: anyhow::Error) -> BackfillError {
+    BackfillError::Fetch(crate::pq::mark_refusal(error))
+}
+
 async fn drain_transparent_window(
-    my_address: &TransparentAddress,
+    my_address: &TransparentReceiver,
     first: Option<Result<(u32, zcash_primitives::transaction::Transaction, usize)>>,
     txs: &mut Receiver<Result<(u32, zcash_primitives::transaction::Transaction, usize)>>,
     lo: u32,
@@ -351,7 +759,7 @@ async fn drain_transparent_window(
                 None => break,
             },
         };
-        let (height, transaction, _) = item.map_err(BackfillError::Fetch)?;
+        let (height, transaction, _) = item.map_err(history_error)?;
         // The height is the server's word: a note, a marker or a catch-up debt written from a
         // height nobody asked for would outlive the endpoint that lied about it.
         if !(lo..=hi).contains(&height) {
@@ -370,10 +778,10 @@ async fn drain_transparent_window(
         let Some(transparent_bundle) = transaction.transparent_bundle() else {
             continue;
         };
-        for vin in transparent_bundle.vin.iter() {
+        let coinbase = zcash_primitives::transaction::coinbase::is_coinbase(&transaction);
+        for prevout in transparent_bundle.prevouts() {
             // The "nullifier" of a transparent input is the outpoint it spends.
-            let mut nf = vec![];
-            vin.prevout().write(&mut nf).map_err(db_error)?;
+            let nf = crate::keys::outpoint_bytes(prevout);
             rows.vins.push((txid.clone(), height, nf));
             if rows.vins.len() > MAX_BUFFERED_VINS {
                 return Err(BackfillError::WindowFull(anyhow::anyhow!(
@@ -381,14 +789,14 @@ async fn drain_transparent_window(
                 )));
             }
         }
-        for (i, vout) in transparent_bundle.vout.iter().enumerate() {
-            if vout.recipient_address().as_ref() != Some(my_address) {
+        for (index, value, receiver) in transparent_outputs(transparent_bundle) {
+            if receiver != *my_address {
                 continue;
             }
             let mut nf = txid.clone();
-            nf.extend_from_slice(&(i as u32).to_le_bytes());
+            nf.extend_from_slice(&index.to_le_bytes());
             rows.notes
-                .push((txid.clone(), height, nf, vout.value().into_u64() as i64));
+                .push((txid.clone(), height, nf, value as i64, coinbase));
             if rows.notes.len() > MAX_BUFFERED_NOTES {
                 return Err(BackfillError::WindowFull(anyhow::anyhow!(
                     "the server streamed more transparent outputs than one window can buffer"
@@ -429,10 +837,12 @@ async fn write_transparent_window(
             .map_err(db_error)?;
     }
 
-    for (txid, height, nf, value) in &rows.notes {
-        sqlx::query(
-            "INSERT INTO notes (account, height, pool, tx, taddress, nullifier, value)
-            SELECT ?, ?, 0, tx.id_tx, ?, ?, ? FROM transactions tx WHERE tx.txid = ?
+    write_unknown_fees(connection, account, rows).await?;
+
+    for (txid, height, nf, value, coinbase) in &rows.notes {
+        let inserted = sqlx::query(
+            "INSERT INTO notes (account, height, pool, tx, taddress, nullifier, value, coinbase)
+            SELECT ?, ?, 0, tx.id_tx, ?, ?, ?, ? FROM transactions tx WHERE tx.txid = ?
             AND account = ? ON CONFLICT DO NOTHING",
         )
         .bind(account)
@@ -440,11 +850,17 @@ async fn write_transparent_window(
         .bind(address_row.0)
         .bind(nf)
         .bind(value)
+        .bind(coinbase)
         .bind(txid)
         .bind(account)
         .execute(&mut *connection)
         .await
         .map_err(db_error)?;
+        if inserted.rows_affected() > 0 {
+            redo_details(connection, account, txid)
+                .await
+                .map_err(db_error)?;
+        }
     }
 
     for (txid, height, nf) in &rows.vins {
@@ -458,7 +874,7 @@ async fn write_transparent_window(
         .map_err(db_error)?;
 
         if let Some((id, amount)) = row {
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO spends (account, id_note, pool, tx, height, value)
                 SELECT ?, ?, 0, tx.id_tx, ?, ? FROM transactions tx WHERE tx.txid = ?
                 AND account = ? ON CONFLICT DO NOTHING",
@@ -472,9 +888,41 @@ async fn write_transparent_window(
             .execute(&mut *connection)
             .await
             .map_err(db_error)?;
+            if inserted.rows_affected() > 0 {
+                redo_details(connection, account, txid)
+                    .await
+                    .map_err(db_error)?;
+            }
         }
     }
 
+    Ok(())
+}
+
+/// A late note or spend changes the summary the transaction's details produced.
+async fn write_unknown_fees(
+    connection: &mut SqliteConnection,
+    account: u32,
+    rows: &WindowRows,
+) -> Result<(), BackfillError> {
+    for (txid, _, fee) in &rows.fees {
+        sqlx::query("UPDATE transactions SET fee = ? WHERE account = ? AND txid = ? AND fee = 0")
+            .bind(*fee as i64)
+            .bind(account)
+            .bind(txid)
+            .execute(&mut *connection)
+            .await
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+async fn redo_details(connection: &mut SqliteConnection, account: u32, txid: &[u8]) -> Result<()> {
+    sqlx::query("UPDATE transactions SET details = FALSE WHERE account = ? AND txid = ?")
+        .bind(account)
+        .bind(txid)
+        .execute(connection)
+        .await?;
     Ok(())
 }
 
@@ -488,23 +936,31 @@ async fn sync_address_window(
     client: &mut Client,
     account: u32,
     address_row: &(u32, String),
-    my_address: &TransparentAddress,
+    my_address: &TransparentReceiver,
     start_height: u32,
     end_height: u32,
+    lookups: &Lookups,
     rx_cancel: &mut broadcast::Receiver<()>,
 ) -> Result<(), BackfillError> {
-    let mut txs = client
-        .taddress_txs(network, &address_row.1, start_height, end_height)
-        .await
-        .map_err(BackfillError::Fetch)?
-        .into_inner();
-
-    let rows = tokio::select! {
-        _ = rx_cancel.recv() => {
-            debug!("Canceling sync");
-            return Err(BackfillError::Cancelled);
+    let rows = match &lookups.addresses {
+        AddressSource::Private(history) => history
+            .rows(my_address, start_height, end_height)
+            .map_err(db_error)?,
+        AddressSource::Public(query) => {
+            query.check().map_err(db_error)?;
+            let mut txs = client
+                .taddress_txs(network, &address_row.1, start_height, end_height)
+                .await
+                .map_err(history_error)?
+                .into_inner();
+            tokio::select! {
+                _ = rx_cancel.recv() => {
+                    debug!("Canceling sync");
+                    return Err(BackfillError::Cancelled);
+                }
+                result = drain_transparent_window(my_address, None, &mut txs, start_height, end_height) => result?,
+            }
         }
-        result = drain_transparent_window(my_address, None, &mut txs, start_height, end_height) => result?,
     };
     let mut db_tx = connection.begin().await.map_err(db_error)?;
     let used = !rows.transactions.is_empty();
@@ -513,11 +969,17 @@ async fn sync_address_window(
 
     // From the database, not from this stream: an earlier pass can have committed a transaction it
     // never managed to date, and this pass moves the marker past it.
-    let heights =
-        heights_of_transactions_without_time(connection, Some(account), start_height, end_height)
-            .await
-            .map_err(db_error)?;
-    fill_missing_block_times(connection, client, network, heights).await?;
+    if let Some(query) = &lookups.transactions {
+        let heights = heights_of_transactions_without_time(
+            connection,
+            Some(account),
+            start_height,
+            end_height,
+        )
+        .await
+        .map_err(db_error)?;
+        fill_missing_block_times(connection, client, network, query, heights).await?;
+    }
 
     Ok(())
 }
@@ -560,21 +1022,22 @@ async fn sync_address_range(
     client: &mut Client,
     account: u32,
     address_row: &(u32, String),
-    my_address: &TransparentAddress,
+    my_address: &TransparentReceiver,
     marker: Option<u32>,
     start_height: u32,
     end_height: u32,
-    anchor: &[u8],
+    chain: &ChainMark,
+    lookups: &Lookups,
     rx_cancel: &mut broadcast::Receiver<()>,
 ) -> Result<()> {
     // A row that fell behind the pool owes `(marker, pool]` too; from the driver's height the
     // marker write would be non-contiguous and dropped, and the row could never catch up. History
-    // cannot predate the account, so a marker clamped to 0 by `reset_sync` still starts at birth.
-    let birth_height = get_birth_height(connection, account).await?;
+    // cannot predate its floor, so a marker clamped to 0 by `reset_sync` still starts there.
+    let birth_height = history_floor(network, connection, account, address_row.0).await?;
     let lo = marker
         .map_or(start_height, |marker| start_height.min(marker + 1))
         .max(birth_height);
-    let seam = account_seam(connection, account).await?;
+    let seam = account_seam(connection, account).await?.min(end_height);
     if lo <= seam {
         let mut tx = connection.begin().await?;
         walk_windows(
@@ -587,12 +1050,11 @@ async fn sync_address_range(
             my_address,
             lo,
             seam,
+            lookups,
             rx_cancel,
         )
         .await?;
-        if chain_anchor(client, end_height, rx_cancel).await? != anchor {
-            anyhow::bail!("chain reorganised during the transparent walk");
-        }
+        chain.ensure_is(&chain_anchor(client, chain.height, rx_cancel).await?)?;
         tx.commit().await?;
     }
     walk_windows(
@@ -605,6 +1067,7 @@ async fn sync_address_range(
         my_address,
         lo.max(seam + 1),
         end_height,
+        lookups,
         rx_cancel,
     )
     .await
@@ -618,9 +1081,10 @@ async fn walk_windows(
     account: u32,
     birth_height: u32,
     address_row: &(u32, String),
-    my_address: &TransparentAddress,
+    my_address: &TransparentReceiver,
     mut lo: u32,
     end_height: u32,
+    lookups: &Lookups,
     rx_cancel: &mut broadcast::Receiver<()>,
 ) -> Result<()> {
     let mut window = end_height.saturating_sub(lo).saturating_add(1);
@@ -638,6 +1102,7 @@ async fn walk_windows(
                 my_address,
                 lo,
                 hi,
+                lookups,
                 rx_cancel,
             ),
         )
@@ -686,12 +1151,332 @@ async fn chain_anchor(
 ) -> Result<Vec<u8>> {
     tokio::select! {
         _ = rx_cancel.recv() => anyhow::bail!("chain anchor read cancelled"),
-        anchor = tokio::time::timeout(WINDOW_TIMEOUT, client.chain_anchor(height)) => {
-            anchor.map_err(|_| anyhow::anyhow!("chain anchor read at {height} timed out after {WINDOW_TIMEOUT:?}"))?
-        }
+        anchor = timely_anchor(client, height) => anchor,
     }
 }
 
+async fn timely_anchor(client: &mut Client, height: u32) -> Result<Vec<u8>> {
+    tokio::time::timeout(WINDOW_TIMEOUT, client.chain_anchor(height))
+        .await
+        .with_context(|| {
+            format!("chain anchor read at {height} timed out after {WINDOW_TIMEOUT:?}")
+        })?
+}
+
+/// Every ephemeral address is checked about once in this many seconds.
+const EPHEMERAL_CHECK_PERIOD: f64 = 24.0 * 60.0 * 60.0;
+/// A check missed by more than this many seconds is rescheduled rather than run late.
+const EPHEMERAL_CHECK_GRACE: i64 = 60 * 60;
+
+/// Ephemeral addresses stay out of the bulk scan, which would link them to each other and to the
+/// account: each is checked alone at a random time instead, at most one per pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_ephemeral_checks<R: Rng + ?Sized>(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    lookups: &Lookups,
+    now: i64,
+    rng: &mut R,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    if let Some(due) = next_due_ephemeral_check(connection, accounts, now).await? {
+        check_ephemeral_address(network, connection, client, due, lookups, rx_cancel).await?;
+    }
+    let mut rows = vec![];
+    for &account in accounts {
+        refresh_ephemeral_addresses(network, connection, account).await?;
+        let times: Vec<(u32, Option<i64>)> = sqlx::query_as(
+            "SELECT id_taddress, next_check_time FROM transparent_address_accounts
+            WHERE account = ? AND scope = 2 ORDER BY id_taddress",
+        )
+        .bind(account)
+        .fetch_all(&mut *connection)
+        .await?;
+        rows.extend(times);
+    }
+    schedule_ephemeral_checks(connection, rows, now, rng).await
+}
+
+/// `(account, id_taddress, address)` of the earliest check due within the grace period. An address
+/// an unexpired transaction touches is skipped: its funds are still passing through.
+async fn next_due_ephemeral_check(
+    connection: &mut SqliteConnection,
+    accounts: &[u32],
+    now: i64,
+) -> Result<Option<(u32, u32, String)>> {
+    let mut due: Option<(i64, u32, u32, String)> = None;
+    for &account in accounts {
+        let tip = account_seam(connection, account).await?;
+        let row: Option<(i64, u32, String)> = sqlx::query_as(
+            "SELECT ta.next_check_time, ta.id_taddress, ta.address
+            FROM transparent_address_accounts ta
+            WHERE ta.account = ?1 AND ta.scope = 2
+                AND ta.next_check_time <= ?2 AND ta.next_check_time > ?2 - ?3
+                AND NOT EXISTS (SELECT 1 FROM transactions t
+                    WHERE t.account = ?1 AND t.expiry_height > ?4
+                        AND (t.id_tx IN (SELECT o.tx FROM outputs o WHERE o.address = ta.address)
+                            OR t.id_tx IN (SELECT n.tx FROM notes n WHERE n.taddress = ta.id_taddress)))
+            ORDER BY ta.next_check_time LIMIT 1",
+        )
+        .bind(account)
+        .bind(now)
+        .bind(EPHEMERAL_CHECK_GRACE)
+        .bind(tip)
+        .fetch_optional(&mut *connection)
+        .await?;
+        if let Some((time, id_taddress, address)) = row {
+            if due.as_ref().is_none_or(|earliest| time < earliest.0) {
+                due = Some((time, account, id_taddress, address));
+            }
+        }
+    }
+    Ok(due.map(|(_, account, id_taddress, address)| (account, id_taddress, address)))
+}
+
+/// Walks one ephemeral address from its first known activity to the seam.
+async fn check_ephemeral_address(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    (account, id_taddress, address): (u32, u32, String),
+    lookups: &Lookups,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    let my_address = stored_receiver(network, &address)?;
+    let seam = account_seam(connection, account).await?;
+    let seam = lookups.addresses.known_through(&my_address, seam)?;
+    let first_activity: Option<u32> = sqlx::query_scalar(
+        "SELECT MIN(height) FROM (
+            SELECT height FROM outputs WHERE account = ?1 AND address = ?2
+            UNION ALL SELECT height FROM notes WHERE taddress = ?3)",
+    )
+    .bind(account)
+    .bind(&address)
+    .bind(id_taddress)
+    .fetch_one(&mut *connection)
+    .await?;
+    let before = ephemeral_address_txs(connection, id_taddress).await?;
+    let chain = lookups
+        .addresses
+        .chain_mark(client, seam, rx_cancel)
+        .await?;
+    sync_address_range(
+        network,
+        connection,
+        client,
+        account,
+        &(id_taddress, address),
+        &my_address,
+        None,
+        first_activity.unwrap_or_default(),
+        seam,
+        &chain,
+        lookups,
+        rx_cancel,
+    )
+    .await?;
+    // A late note or spend changes the summary the transaction's details produced.
+    for id_tx in ephemeral_address_txs(connection, id_taddress).await? {
+        if !before.contains(&id_tx) {
+            store_summary(connection, id_tx, false).await?;
+        }
+    }
+    if lookups.transactions.is_none() {
+        describe_children(network, connection, account).await?;
+    }
+    mark_ephemeral_checked(connection, id_taddress, seam).await
+}
+
+async fn mark_ephemeral_checked(
+    connection: &mut SqliteConnection,
+    id_taddress: u32,
+    height: u32,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET checked_height = ?, next_check_time = NULL
+        WHERE id_taddress = ?",
+    )
+    .bind(height)
+    .bind(id_taddress)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// What the private lookup knows of the ephemeral addresses goes into the wallet at once: nobody
+/// learns that they belong together. An address the gap grows by is looked up as well.
+async fn record_ephemeral_history(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    current_height: u32,
+    lookups: &mut Lookups,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    while let AddressSource::Private(history) = &lookups.addresses {
+        for &account in accounts {
+            write_mined_parent_notes(connection, account).await?;
+            for address in ephemeral_addresses(connection, account).await? {
+                record_ephemeral_address(
+                    network, connection, client, account, address, history, lookups, rx_cancel,
+                )
+                .await?;
+            }
+            refresh_ephemeral_addresses(network, connection, account).await?;
+        }
+        let own = own_addresses(network, connection, accounts).await?;
+        if history.covers(&own)? {
+            break;
+        }
+        lookups
+            .addresses
+            .refresh(network, connection, client, accounts, &[], current_height)
+            .await?;
+    }
+    Ok(())
+}
+
+struct EphemeralAddress {
+    id_taddress: u32,
+    address: String,
+    checked_height: Option<u32>,
+    /// [`track_payments`](crate::pay::zip320::track_payments) looks for the child itself.
+    pending_payment: bool,
+}
+
+async fn ephemeral_addresses(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<Vec<EphemeralAddress>> {
+    let rows: Vec<(u32, String, Option<u32>, bool)> = sqlx::query_as(
+        "SELECT ta.id_taddress, ta.address, ta.checked_height,
+            EXISTS (SELECT 1 FROM zip320_payments z WHERE z.account = ta.account
+                AND z.ephemeral_index = ta.dindex AND z.state = 'pending')
+        FROM transparent_address_accounts ta WHERE ta.account = ? AND ta.scope = 2",
+    )
+    .bind(account)
+    .fetch_all(connection)
+    .await?;
+    let addresses =
+        rows.into_iter()
+            .map(
+                |(id_taddress, address, checked_height, pending_payment)| EphemeralAddress {
+                    id_taddress,
+                    address,
+                    checked_height,
+                    pending_payment,
+                },
+            );
+    Ok(addresses.collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_ephemeral_address(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    row: EphemeralAddress,
+    history: &PrivateHistory,
+    lookups: &Lookups,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    let receiver = stored_receiver(network, &row.address)?;
+    let Some(through) = history.through(&receiver)? else {
+        return Ok(());
+    };
+    if row.pending_payment {
+        let rows = history.rows(&receiver, 0, through)?;
+        return Ok(write_unknown_fees(connection, account, &rows).await?);
+    }
+    let seam = account_seam(connection, account).await?.min(through);
+    // The search server may be behind what was checked already.
+    if row.checked_height.is_some_and(|checked| checked >= seam) {
+        return Ok(());
+    }
+    let from = row.checked_height.map_or(0, |checked| checked + 1);
+    if history.rows(&receiver, from, seam)?.transactions.is_empty() {
+        return mark_ephemeral_checked(connection, row.id_taddress, seam).await;
+    }
+    let due = (account, row.id_taddress, row.address);
+    check_ephemeral_address(network, connection, client, due, lookups, rx_cancel).await
+}
+
+/// Writes what a check of an ephemeral address would find, already known from a payment, and has
+/// the summaries of the transactions it touches redone.
+pub(crate) async fn write_ephemeral_rows(
+    connection: &mut SqliteConnection,
+    account: u32,
+    address_row: &(u32, String),
+    rows: &WindowRows,
+) -> Result<()> {
+    let mut db_tx = connection.begin().await?;
+    write_transparent_window(&mut db_tx, account, address_row, rows, true).await?;
+    for (txid, _) in &rows.transactions {
+        let id_tx: u32 =
+            sqlx::query_scalar("SELECT id_tx FROM transactions WHERE account = ? AND txid = ?")
+                .bind(account)
+                .bind(txid)
+                .fetch_one(&mut *db_tx)
+                .await?;
+        store_summary(&mut db_tx, id_tx, false).await?;
+    }
+    db_tx.commit().await?;
+    Ok(())
+}
+
+/// Transactions that pay or spend a note of the address.
+async fn ephemeral_address_txs(
+    connection: &mut SqliteConnection,
+    id_taddress: u32,
+) -> Result<Vec<u32>> {
+    let txs = sqlx::query_scalar(
+        "SELECT tx FROM notes WHERE taddress = ?1
+        UNION SELECT s.tx FROM spends s JOIN notes n ON n.id_note = s.id_note WHERE n.taddress = ?1",
+    )
+    .bind(id_taddress)
+    .fetch_all(connection)
+    .await?;
+    Ok(txs)
+}
+
+/// Gives every unscheduled or long-missed address a time, in random order, each an exponential
+/// delay after the previous one: on average every address once per `EPHEMERAL_CHECK_PERIOD`.
+async fn schedule_ephemeral_checks<R: Rng + ?Sized>(
+    connection: &mut SqliteConnection,
+    mut rows: Vec<(u32, Option<i64>)>,
+    now: i64,
+    rng: &mut R,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let interval = EPHEMERAL_CHECK_PERIOD / rows.len() as f64;
+    let mut check_time = rows
+        .iter()
+        .filter_map(|(_, time)| *time)
+        .fold(now, i64::max);
+    rows.shuffle(rng);
+    for (id_taddress, time) in rows {
+        if time.is_some_and(|time| time > now - EPHEMERAL_CHECK_GRACE) {
+            continue;
+        }
+        check_time += (-(1.0 - rng.random::<f64>()).ln() * interval).round() as i64;
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = ? WHERE id_taddress = ?",
+        )
+        .bind(check_time)
+        .bind(id_taddress)
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn transparent_sync(
     network: &Network,
     connection: &mut SqliteConnection,
@@ -700,6 +1485,7 @@ pub(crate) async fn transparent_sync(
     start_height: u32,
     end_height: u32,
     limit: u32,
+    lookups: &Lookups,
     mut rx_cancel: broadcast::Receiver<()>,
 ) -> Result<()> {
     let mut addresses = vec![];
@@ -726,9 +1512,12 @@ pub(crate) async fn transparent_sync(
 
     // Two reads of the backend's chain bracket the walk: a fork landing between two windows can
     // move a payment into a range already answered, and the pool must not pass it.
-    let anchor = chain_anchor(client, end_height, &mut rx_cancel).await?;
+    let chain = lookups
+        .addresses
+        .chain_mark(client, end_height, &mut rx_cancel)
+        .await?;
     for (account, address_row) in addresses.iter() {
-        let my_address = TransparentAddress::decode(network, &address_row.1)?;
+        let my_address = stored_receiver(network, &address_row.1)?;
         debug!(
             "transparent_sync: scanning account {} address {}",
             account, address_row.1
@@ -744,14 +1533,13 @@ pub(crate) async fn transparent_sync(
             marker,
             start_height,
             end_height,
-            &anchor,
+            &chain,
+            lookups,
             &mut rx_cancel,
         )
         .await?;
     }
-    if chain_anchor(client, end_height, &mut rx_cancel).await? != anchor {
-        anyhow::bail!("chain reorganised during the transparent walk");
-    }
+    chain.ensure_is(&chain_anchor(client, chain.height, &mut rx_cancel).await?)?;
 
     // Only once every address of the range has been scanned: moving the height earlier strands
     // whatever a mid-account failure left unscanned, and that range is never requested again.
@@ -774,6 +1562,187 @@ pub(crate) async fn transparent_sync(
     }
     db_tx.commit().await?;
 
+    Ok(())
+}
+
+/// The lowest height an address can have history at: the account's birth, and for a
+/// post-quantum address no earlier than NU8.
+async fn history_floor(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    account: u32,
+    id_taddress: u32,
+) -> Result<u32> {
+    let birth = get_birth_height(connection, account).await?;
+    let (scope, _) = taddress_scope_dindex(connection, id_taddress).await?;
+    if scope != PQ_SCOPE {
+        return Ok(birth);
+    }
+    let start = history_start(network).context("post-quantum address without NU8")?;
+    Ok(birth.max(start))
+}
+
+/// Walks each account's post-quantum address from its own marker to the seam, apart from the
+/// sync height: an address registered late still gets its history from NU8. A server that
+/// refuses the lookup is skipped until it is set again, and no marker moves.
+pub(crate) async fn pq_history_sync(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    server: &str,
+    accounts: &[u32],
+    lookups: &Lookups,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    let public = matches!(lookups.addresses, AddressSource::Public(_));
+    for &account in accounts {
+        if public && !crate::pq::history_available(server) {
+            return Ok(());
+        }
+        let Some(row) = transparent_address_row(connection, account, PQ_SCOPE, 0).await? else {
+            continue;
+        };
+        let floor = history_floor(network, connection, account, row.0).await?;
+        let marker = transparent_backfilled_height(connection, row.0).await?;
+        let start = marker.map_or(floor, |marker| (marker + 1).max(floor));
+        let receiver = stored_receiver(network, &row.1)?;
+        let seam = account_seam(connection, account).await?;
+        let seam = lookups.addresses.known_through(&receiver, seam)?;
+        if start > seam {
+            continue;
+        }
+        let chain = lookups
+            .addresses
+            .chain_mark(client, seam, rx_cancel)
+            .await?;
+        let walked = sync_address_range(
+            network, connection, client, account, &row, &receiver, marker, start, seam, &chain,
+            lookups, rx_cancel,
+        )
+        .await;
+        match walked {
+            Err(error) if crate::pq::record_refusal(server, &error) => return Ok(()),
+            walked => walked?,
+        }
+    }
+    Ok(())
+}
+
+/// Everything after the range passes. The one details pass runs after all ingest: the PQ walk
+/// lands notes and spends in transactions the range passes already saw, also at an unmoved tip.
+/// A details failure does not hold back delivery, so a queued send is not left to expire; only a
+/// server that stopped answering skips it, as every broadcast would wait out its deadline.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_ingest_and_deliver(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    server: &str,
+    accounts: &[u32],
+    current_height: u32,
+    noskip_details: bool,
+    lookups: &mut Lookups,
+    now: i64,
+    rx_cancel: &mut broadcast::Receiver<()>,
+) -> Result<()> {
+    pq_history_sync(
+        network, connection, client, server, accounts, lookups, rx_cancel,
+    )
+    .await?;
+    record_ephemeral_history(
+        network,
+        connection,
+        client,
+        accounts,
+        current_height,
+        lookups,
+        rx_cancel,
+    )
+    .await?;
+    for &account in accounts {
+        date_from_headers(connection, account).await?;
+    }
+    let details = if noskip_details {
+        Ok(())
+    } else {
+        fetch_details(
+            network,
+            connection,
+            client,
+            accounts,
+            current_height,
+            lookups,
+        )
+        .await
+    };
+    if details
+        .as_ref()
+        .is_err_and(crate::memo::server_stopped_answering)
+    {
+        return details;
+    }
+    for &account in accounts {
+        merge_pending_txs(connection, account, current_height).await?;
+        crate::pay::reserve::drop_settled_send_returns(connection, account, current_height).await?;
+        deliver_kept_sends(
+            network,
+            connection,
+            client,
+            account,
+            current_height,
+            lookups,
+            now,
+        )
+        .await?;
+    }
+    // Last, because each lookup takes seconds and a kept send must not wait for them.
+    if let Some(private) = lookups.details.as_ref().filter(|_| !noskip_details) {
+        // A consent means that the search server has just failed.
+        if matches!(lookups.addresses, AddressSource::Private(_)) {
+            let fetch = private.fetch(network, connection, client, accounts, current_height);
+            Box::pin(fetch).await?;
+        }
+        return details;
+    }
+    // TEX tracking in delivery may have fetched the details the pass missed.
+    match details {
+        Err(_) if !details_pending(connection, accounts).await? => Ok(()),
+        details => details,
+    }
+}
+
+async fn details_pending(connection: &mut SqliteConnection, accounts: &[u32]) -> Result<bool> {
+    for &account in accounts {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE account = ? AND details = FALSE)",
+        )
+        .bind(account)
+        .fetch_one(&mut *connection)
+        .await?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn fetch_details(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    accounts: &[u32],
+    scanned: u32,
+    lookups: &Lookups,
+) -> Result<()> {
+    for &account in accounts {
+        match &lookups.details {
+            Some(private) => private.settle(connection, account, scanned).await?,
+            None => {
+                let query = lookups.transactions.as_ref();
+                crate::memo::fetch_tx_details(network, connection, client, account, query).await?
+            }
+        }
+    }
     Ok(())
 }
 
@@ -904,7 +1873,7 @@ fn resolve_diversifier_index(
 async fn commit_warp_messages(
     network: &Network,
     writer_connection: &mut SqliteConnection,
-    messages: &mut Vec<WarpSyncMessage>,
+    messages: &mut Vec<ScanMessage>,
     tx_progress: &Sender<SyncProgress>,
     key_cache: &AccountKeyCache,
 ) -> Result<()> {
@@ -920,14 +1889,14 @@ async fn commit_warp_messages(
 async fn write_warp_messages(
     network: &Network,
     writer_connection: &mut SqliteConnection,
-    mut rx_messages: Receiver<WarpSyncMessage>,
+    mut rx_messages: Receiver<ScanMessage>,
     tx_progress: &Sender<SyncProgress>,
     key_cache: &AccountKeyCache,
 ) -> Result<()> {
     debug!("[db handler] starting");
     let mut messages = vec![];
     while let Some(message) = rx_messages.recv().await {
-        if matches!(message, WarpSyncMessage::Commit) {
+        if matches!(message, ScanMessage::Warp(WarpSyncMessage::Commit)) {
             commit_warp_messages(
                 network,
                 writer_connection,
@@ -953,6 +1922,7 @@ async fn write_warp_messages(
     check_witness_consistency(writer_connection).await
 }
 
+/// `own_heights`: more blocks whose headers are kept, to date transactions written after the scan.
 #[allow(clippy::too_many_arguments)]
 pub async fn shielded_sync(
     network: &Network,
@@ -962,8 +1932,11 @@ pub async fn shielded_sync(
     start: u32,
     end: u32,
     actions_per_sync: u32,
+    own_heights: HashSet<u32>,
+    keep_pending: bool,
     tx_progress: Sender<SyncProgress>,
     rx_cancel: broadcast::Receiver<()>,
+    fetch: Option<FetchPlan>,
 ) -> Result<()> {
     let activation_height: u32 = network
         .activation_height(NetworkUpgrade::Sapling)
@@ -974,16 +1947,28 @@ pub async fn shielded_sync(
 
     let accounts = accounts.to_vec();
     let (s, o, i) = get_tree_state(network, client, start - 1).await?;
+    let subtree_roots = fetch_subtree_roots(client, [&s, &o, &i], end.saturating_sub(start)).await;
 
     debug!("get compact block range");
-    let blocks = get_compact_block_range(network, client, start, end).await?;
+    let scan_wait = ScanWait::new();
+    let blocks = block_stream(
+        network,
+        client,
+        start,
+        end,
+        fetch.as_ref(),
+        &STREAM_STATS,
+        Some(scan_wait.clone()),
+    )
+    .await?;
     debug!("got streaming blocks");
-    let (tx_messages, rx_messages) = channel::<WarpSyncMessage>(100);
+    let (tx_messages, rx_messages) = channel::<ScanMessage>(100);
 
     let mut connection = acquire_with_retry(pool, &DB_STATS).await?;
     // get the list of transaction heights for which the time is 0
     // because raw transactions do not have timestamp (it comes from the block header)
-    let heights_without_time = get_heights_without_time(&mut connection, start, end).await?;
+    let mut heights_without_time = get_heights_without_time(&mut connection, start, end).await?;
+    heights_without_time.extend(own_heights);
 
     let mut writer_connection = acquire_with_retry(pool, &DB_STATS).await?;
     // Key derivations happen once upfront — no per-note DB queries in the hot path.
@@ -1006,14 +1991,18 @@ pub async fn shielded_sync(
             &s,
             &o,
             &i,
+            subtree_roots,
+            keep_pending,
             tx_messages,
             rx_cancel,
+            fetch,
+            scan_wait,
         )
         .await
         {
             tracing::error!("Error during warp sync: {:?}", error);
             error_sender
-                .send(WarpSyncMessage::Error(error))
+                .send(WarpSyncMessage::Error(error).into())
                 .await
                 .context("sending warp sync error")?;
         }
@@ -1033,14 +2022,41 @@ pub async fn shielded_sync(
     sync_result
 }
 
+async fn store_pending_output(
+    connection: &mut SqliteConnection,
+    output: &PendingOutput,
+) -> Result<()> {
+    let Some(data) = output.data.to_bytes() else {
+        tracing::warn!("action {} has an unexpected form", output.vout);
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT OR IGNORE INTO pending_outputs(account, tx, pool, vout, data)
+        SELECT account, id_tx, ?, ?, ? FROM transactions
+        WHERE account = ? AND txid = ? AND NOT details",
+    )
+    .bind(output.pool)
+    .bind(output.vout)
+    .bind(data)
+    .bind(output.account)
+    .bind(&output.txid)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 async fn handle_message(
     network: &Network,
     db_tx: &mut sqlx::Transaction<'_, Sqlite>,
-    msg: WarpSyncMessage,
+    msg: ScanMessage,
     tx_progress: &Sender<SyncProgress>,
     key_cache: &AccountKeyCache,
 ) -> Result<()> {
     tracing::debug!(target: "warp", "Warp Message: {msg:?}");
+    let msg = match msg {
+        ScanMessage::Warp(msg) => msg,
+        ScanMessage::Pending(output) => return store_pending_output(db_tx, &output).await,
+    };
     match msg {
         WarpSyncMessage::Issuance(iss) => {
             sqlx::query(
@@ -1125,8 +2141,8 @@ async fn handle_message(
 
             let r = sqlx::query
                     ("INSERT INTO notes
-                        (account, height, pool, scope, tx, nullifier, value, cmx, position, diversifier, rcm, rho, id_asset, diversifier_index)
-                        SELECT t.account, ?, ?, ?, t.id_tx, ?, ?, ?, ?, ?, ?, ?, a.id_asset, ?
+                        (account, height, pool, scope, tx, nullifier, value, cmx, position, diversifier, rcm, rho, id_asset, diversifier_index, output_index)
+                        SELECT t.account, ?, ?, ?, t.id_tx, ?, ?, ?, ?, ?, ?, ?, a.id_asset, ?, ?
                         FROM transactions t
                         LEFT JOIN assets a ON a.asset_base = ?
                         WHERE t.account = ? AND t.txid = ?")
@@ -1141,6 +2157,7 @@ async fn handle_message(
                     .bind(&note.rcm)
                     .bind(&note.rho)
                     .bind(diversifier_index)
+                    .bind(note.vout)
                     .bind(&note.asset_base)
                     .bind(note.account)
                     .bind(&note.txid)
@@ -1293,6 +2310,8 @@ pub async fn trim_sync_data(
     for statement in [
         "DELETE FROM notes WHERE height > ? AND account = ?",
         "DELETE FROM spends WHERE height > ? AND account = ?",
+        "DELETE FROM pending_outputs WHERE tx IN
+            (SELECT id_tx FROM transactions WHERE height > ? AND account = ?)",
         "DELETE FROM transactions WHERE height > ? AND account = ?",
         "DELETE FROM witnesses WHERE height > ? AND account = ?",
         "DELETE FROM outputs WHERE height > ? AND account = ?",
@@ -1317,6 +2336,24 @@ pub async fn trim_sync_data(
     .execute(&mut *db_tx)
     .await?;
     trimmed |= clamp.rows_affected() > 0;
+    // A check of an ephemeral address proves nothing past the trim: that chain may be gone.
+    sqlx::query(
+        "UPDATE transparent_address_accounts SET checked_height = ?1
+        WHERE account = ?2 AND checked_height > ?1",
+    )
+    .bind(height)
+    .bind(account)
+    .execute(&mut *db_tx)
+    .await?;
+    // A TEX child pays an external address no rescan sees: only its lookup finds it again.
+    sqlx::query(
+        "UPDATE zip320_payments SET state = 'pending'
+        WHERE account = ?1 AND state = 'delivered' AND NOT EXISTS (SELECT 1 FROM transactions t
+            WHERE t.account = ?1 AND t.txid = child_txid)",
+    )
+    .bind(account)
+    .execute(&mut *db_tx)
+    .await?;
 
     if trimmed {
         sqlx::query(
@@ -1373,27 +2410,15 @@ pub async fn check_witness_consistency(_connection: &mut SqliteConnection) -> Re
     Ok(())
 }
 
-// for each account, find the latest checkpoint before the given height
-// and trim the synchronization data to that height
+// trim the account's synchronization data to a height below the given one that a scan can resume from
 pub async fn rewind_sync(
     network: &Network,
     connection: &mut SqliteConnection,
     account: u32,
     height: u32,
 ) -> Result<()> {
-    let prev_height =
-        sqlx::query("SELECT MAX(height) FROM witnesses WHERE height < ? AND account = ?")
-            .bind(height)
-            .bind(account)
-            .map(|row: SqliteRow| {
-                let height: Option<u32> = row.get(0);
-                height
-            })
-            .fetch_one(&mut *connection)
-            .await?;
-
-    if let Some(prev_height) = prev_height {
-        trim_sync_data(&mut *connection, account, prev_height).await?;
+    if let Some(point) = rewind_point(&mut *connection, account, height).await? {
+        trim_sync_data(&mut *connection, account, point).await?;
         // A walk already in flight was started against the chain this rewind discards.
         crate::db::retire_transparent_walks(&mut *connection, account).await?;
     } else {
@@ -1407,6 +2432,32 @@ pub async fn rewind_sync(
         .await?;
 
     Ok(())
+}
+
+/// The scan resumes above this height and needs a witness there for every shielded note unspent at
+/// it. The latest checkpoint has them; with no such note, a depth usual reorgs never reach will do.
+async fn rewind_point(
+    connection: &mut SqliteConnection,
+    account: u32,
+    height: u32,
+) -> Result<Option<u32>> {
+    let point = sqlx::query_scalar(
+        "SELECT MAX(point) FROM (
+            SELECT MAX(height) AS point FROM witnesses WHERE account = ?1 AND height < ?2
+            UNION ALL
+            SELECT ?3 WHERE ?3 >= (SELECT birth FROM accounts WHERE id_account = ?1)
+                AND ?3 <= (SELECT MIN(height) FROM sync_heights WHERE account = ?1)
+                AND NOT EXISTS (SELECT 1 FROM notes n
+                    WHERE n.account = ?1 AND n.pool > 0 AND n.height <= ?3
+                    AND NOT EXISTS (SELECT 1 FROM spends s
+                        WHERE s.id_note = n.id_note AND s.height <= ?3)))",
+    )
+    .bind(account)
+    .bind(height)
+    .bind(height.checked_sub(COINBASE_MATURITY_BLOCKS))
+    .fetch_one(connection)
+    .await?;
+    Ok(point)
 }
 
 pub async fn prune_old_checkpoints(
@@ -1465,7 +2516,7 @@ pub async fn get_db_height(connection: &mut SqliteConnection, account: u32) -> R
 /// is one answer carrying more transactions, inputs or outputs than a single window may buffer,
 /// which narrowing is the only thing that fixes; `Cancelled` is the caller's cancellation token firing mid-ingest, which the
 /// walk turns into a clean stop rather than an error.
-enum BackfillError {
+pub(crate) enum BackfillError {
     Fetch(anyhow::Error),
     Db(anyhow::Error),
     Timeout { lo: u32, hi: u32 },
@@ -1526,6 +2577,12 @@ struct Fetched {
     rx: Receiver<Result<(u32, zcash_primitives::transaction::Transaction, usize)>>,
 }
 
+/// What one window of a discovery walk is written from.
+enum WindowAnswer {
+    Stream(Fetched),
+    Looked(WindowRows),
+}
+
 /// Caps how long one address's one window may hold `SYNCING` for, in a discovery walk and in the
 /// regular sync alike. Held per window rather than for a whole run, so a stalled server cannot
 /// starve `synchronize_impl`'s sync ticks or freeze address selection behind a run that may
@@ -1556,15 +2613,18 @@ const MAX_BUFFERED_NOTES: usize = 12;
 /// `drain_transparent_window`'s `first` parameter. Both awaits are cancellable: a request the
 /// server never answers would otherwise hold `SYNCING` for the whole window deadline after the
 /// caller asked to stop.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_window(
     client: &mut Client,
     network: &Network,
+    query: &PublicAddressQuery,
     taddr: &str,
     lo: u32,
     hi: u32,
     seam: u32,
     cancellation_token: &CancellationToken,
 ) -> Result<Fetched, BackfillError> {
+    query.check().map_err(db_error)?;
     tokio::select! {
         _ = cancellation_token.cancelled() => Err(BackfillError::Cancelled),
         result = async {
@@ -1585,7 +2645,7 @@ async fn fetch_window(
 
 /// `MIN(sync_heights)` — the seam. Everything above it is scratch that `recover_from_partial_sync`
 /// deletes at the head of the next sync, so discovery writes nothing there.
-async fn account_seam(connection: &mut SqliteConnection, account: u32) -> Result<u32> {
+pub(crate) async fn account_seam(connection: &mut SqliteConnection, account: u32) -> Result<u32> {
     let seam: Option<u32> =
         sqlx::query_scalar("SELECT MIN(height) FROM sync_heights WHERE account = ?")
             .bind(account)
@@ -1610,22 +2670,25 @@ async fn ingest_backfill_window(
     account: u32,
     birth_height: u32,
     address_row: &(u32, String),
-    my_address: &TransparentAddress,
+    my_address: &TransparentReceiver,
     scope: u32,
     dindex: u32,
     marker_lo: u32,
     lo: u32,
     hi: u32,
     seam: u32,
-    first: Option<Result<(u32, zcash_primitives::transaction::Transaction, usize)>>,
-    rx: &mut Receiver<Result<(u32, zcash_primitives::transaction::Transaction, usize)>>,
+    answer: WindowAnswer,
     intact: bool,
+    query: Option<&PublicTxQuery>,
     cancellation_token: &CancellationToken,
 ) -> Result<bool, BackfillError> {
-    let rows = tokio::select! {
-        _ = cancellation_token.cancelled() => Err(BackfillError::Cancelled),
-        result = drain_transparent_window(my_address, first, rx, lo, hi) => result,
-    }?;
+    let rows = match answer {
+        WindowAnswer::Looked(rows) => rows,
+        WindowAnswer::Stream(Fetched { first, mut rx, .. }) => tokio::select! {
+            _ = cancellation_token.cancelled() => Err(BackfillError::Cancelled),
+            result = drain_transparent_window(my_address, first.map(Ok), &mut rx, lo, hi) => result,
+        }?,
+    };
     let used = !rows.transactions.is_empty();
     let owed_through = rows
         .transactions
@@ -1645,10 +2708,12 @@ async fn ingest_backfill_window(
     db_tx.commit().await.map_err(db_error)?;
 
     let through = hi.min(seam);
-    let heights = heights_of_transactions_without_time(connection, Some(account), lo, through)
-        .await
-        .map_err(db_error)?;
-    fill_missing_block_times(connection, client, network, heights).await?;
+    if let Some(query) = query {
+        let heights = heights_of_transactions_without_time(connection, Some(account), lo, through)
+            .await
+            .map_err(db_error)?;
+        fill_missing_block_times(connection, client, network, query, heights).await?;
+    }
 
     if intact && through >= marker_lo {
         advance_backfilled_height(
@@ -1773,6 +2838,7 @@ async fn walk_candidate(
     taddr: &str,
     mut lo: u32,
     backfill_end: u32,
+    lookups: &Lookups,
     cancellation_token: &CancellationToken,
     mut first: Option<Fetched>,
 ) -> Result<(Option<(u32, String)>, bool), BackfillError> {
@@ -1785,6 +2851,7 @@ async fn walk_candidate(
     // committed, and a marker written over them would certify history that is gone.
     let mut trim: Option<i64> = None;
     let mut marker_lo = lo;
+    let receiver = TransparentReceiver::Legacy(*my_address);
 
     while lo <= backfill_end {
         let hi = lo.saturating_add(window - 1).min(backfill_end);
@@ -1814,18 +2881,42 @@ async fn walk_candidate(
                 row = transparent_address_row(connection, account, scope, dindex)
                     .await
                     .map_err(BackfillError::Db)?;
-                // A reply obtained under a different seam is unusable at any height: it may
-                // describe a fork a concurrent sync has since left.
-                let Fetched { first, mut rx, .. } = match first.take() {
-                    Some(fetched) if fetched.seam == seam => fetched,
-                    _ => {
-                        fetch_window(client, network, taddr, lo, hi, seam, cancellation_token)
-                            .await?
+                let answer = match &lookups.addresses {
+                    AddressSource::Private(history) => {
+                        let rows = history.rows(&receiver, lo, hi).map_err(db_error)?;
+                        let certifies = row.is_some() && lo <= seam;
+                        if certifies || !rows.transactions.is_empty() {
+                            // A concurrent sync may have left the chain they were read from.
+                            let mark = ChainMark::of(history).map_err(db_error)?;
+                            mark.ensure_kept(client, cancellation_token).await?;
+                        }
+                        WindowAnswer::Looked(rows)
                     }
+                    // A reply obtained under a different seam is unusable at any height: it may
+                    // describe a fork a concurrent sync has since left.
+                    AddressSource::Public(query) => WindowAnswer::Stream(match first.take() {
+                        Some(fetched) if fetched.seam == seam => fetched,
+                        _ => {
+                            fetch_window(
+                                client,
+                                network,
+                                query,
+                                taddr,
+                                lo,
+                                hi,
+                                seam,
+                                cancellation_token,
+                            )
+                            .await?
+                        }
+                    }),
                 };
                 // Any window that yielded something proves the address used, even if this window
                 // later fails and the walk has to narrow and retry it.
-                let found = first.is_some();
+                let found = match &answer {
+                    WindowAnswer::Stream(fetched) => fetched.first.is_some(),
+                    WindowAnswer::Looked(rows) => !rows.transactions.is_empty(),
+                };
                 used = used || found;
                 if row.is_none() && !found {
                     return Ok(None);
@@ -1854,16 +2945,16 @@ async fn walk_candidate(
                     account,
                     birth_height,
                     address_row,
-                    my_address,
+                    &receiver,
                     scope,
                     dindex,
                     marker_lo,
                     lo,
                     hi,
                     seam,
-                    first.map(Ok),
-                    &mut rx,
+                    answer,
                     intact,
+                    lookups.transactions.as_ref(),
                     cancellation_token,
                 )
                 .await
@@ -1943,6 +3034,107 @@ pub async fn discover_transparent_addresses(
     concurrency: u32,
     progress_fn: impl Fn(String),
     cancellation_token: CancellationToken,
+    lookups: &mut Lookups,
+) -> Result<u32> {
+    walk_transparent_addresses(
+        network,
+        connection,
+        client,
+        account,
+        end_height,
+        WalkExtent::GapLimit(gap_limit),
+        concurrency,
+        progress_fn,
+        cancellation_token,
+        lookups,
+    )
+    .await
+}
+
+/// [`discover_transparent_addresses`] over every index in `[from, to)` of both scopes, with no gap
+/// stop and no coverage record. Returns how many stored addresses in that range have history,
+/// read back after the walk, so a retry of a half-failed range reports everything it holds.
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_transparent_address_range(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    end_height: u32,
+    from: u32,
+    to: u32,
+    concurrency: u32,
+    cancellation_token: CancellationToken,
+    lookups: &mut Lookups,
+) -> Result<u32> {
+    walk_transparent_addresses(
+        network,
+        connection,
+        client,
+        account,
+        end_height,
+        WalkExtent::Range { from, to },
+        concurrency,
+        |_| {},
+        cancellation_token,
+        lookups,
+    )
+    .await?;
+    count_used_transparent_addresses(connection, account, from, to).await
+}
+
+/// Which indexes of each scope a discovery walk visits.
+#[derive(Clone, Copy)]
+enum WalkExtent {
+    /// From 0 until more than `gap_limit` never-stored indexes in a row, and through every stored
+    /// one. Only this walk certifies coverage: it is the one that starts at the bottom.
+    GapLimit(u32),
+    /// Every index in `[from, to)`.
+    Range { from: u32, to: u32 },
+}
+
+impl WalkExtent {
+    fn first(self) -> u32 {
+        match self {
+            WalkExtent::GapLimit(_) => 0,
+            WalkExtent::Range { from, .. } => from,
+        }
+    }
+
+    fn reaches(self, dindex: u32, gap: u32, stored_through: Option<u32>) -> bool {
+        match self {
+            // A wider earlier walk can have stored an address past where this gap would stop;
+            // leaving it unvisited would let the run certify coverage for history it never checked.
+            WalkExtent::GapLimit(gap_limit) => {
+                gap <= gap_limit || stored_through.is_some_and(|last| dindex <= last)
+            }
+            WalkExtent::Range { to, .. } => dindex < to,
+        }
+    }
+
+    /// How many indexes from `dindex` on the sequential walk is certain to reach.
+    fn certain(self, dindex: u32, gap: u32, stored_through: Option<u32>) -> u32 {
+        match self {
+            WalkExtent::GapLimit(gap_limit) => gap_limit.saturating_add(1).saturating_sub(gap).max(
+                stored_through.map_or(0, |last| last.saturating_add(1).saturating_sub(dindex)),
+            ),
+            WalkExtent::Range { to, .. } => to.saturating_sub(dindex),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn walk_transparent_addresses(
+    network: &Network,
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    account: u32,
+    end_height: u32,
+    extent: WalkExtent,
+    concurrency: u32,
+    progress_fn: impl Fn(String),
+    cancellation_token: CancellationToken,
+    lookups: &mut Lookups,
 ) -> Result<u32> {
     // The identity every later check compares against and the key material the walk derives from
     // must come from one guarded read: a delete plus a restore between them would leave the walk
@@ -1975,7 +3167,10 @@ pub async fn discover_transparent_addresses(
         )
     };
     let xvk = tk.xvk;
-    let backfill_end = end_height;
+    let private = matches!(lookups.addresses, AddressSource::Private(_));
+    let mut backfill_end = end_height;
+    let mut read_through = end_height;
+    let mut read_from: Option<ChainMark> = None;
 
     let mut n_added = 0;
     let mut covered: Vec<(u32, u32)> = vec![];
@@ -1985,24 +3180,23 @@ pub async fn discover_transparent_addresses(
     let mut width = concurrency.clamp(1, MAX_DISCOVERY_CONCURRENCY);
 
     for scope in 0..2 {
-        // A wider earlier walk can have stored an address past where this gap would stop; leaving
-        // it unvisited would let the run certify coverage for history it never checked.
         let stored_through = stored_through[scope as usize];
-        let mut dindex = 0;
+        let mut dindex = extent.first();
         let mut gap = 0;
-        while gap <= gap_limit || stored_through.is_some_and(|last| dindex <= last) {
+        while extent.reaches(dindex, gap, stored_through) {
             if cancellation_token.is_cancelled() {
                 anyhow::bail!("transparent discovery cancelled");
             }
 
             // Plan over the indexes the sequential walk is certain to reach from here, so a batch
             // never requests an address that walk would not have asked for.
-            let certain = gap_limit.saturating_add(1).saturating_sub(gap).max(
-                stored_through.map_or(0, |last| last.saturating_add(1).saturating_sub(dindex)),
-            );
+            let certain = extent.certain(dindex, gap, stored_through);
+            // An empty plan would never advance `dindex`: the walk would spin instead of ending.
+            debug_assert!(certain > 0, "a reached index must be planned");
             let mut batch: Vec<BatchEntry> = vec![];
             let mut requests = 0;
-            while (batch.len() as u32) < certain && requests < width {
+            // A private lookup takes any number of addresses at once.
+            while (batch.len() as u32) < certain && (private || requests < width) {
                 let (pk, address) = match xvk.as_ref() {
                     Some(xvk) => derive_transparent_address(xvk, scope, dindex, false)?,
                     None if hw != 0 => {
@@ -2052,11 +3246,34 @@ pub async fn discover_transparent_addresses(
                 dindex += 1;
             }
 
+            if private && requests > 0 {
+                let candidates: Vec<_> = batch
+                    .iter()
+                    .filter_map(|entry| entry.candidate.as_ref())
+                    .map(|candidate| (TransparentReceiver::Legacy(candidate.address), birth_height))
+                    .collect();
+                backfill_end = lookups
+                    .addresses
+                    .refresh(
+                        network,
+                        connection,
+                        client,
+                        &[account],
+                        &candidates,
+                        end_height,
+                    )
+                    .await?;
+                read_through = read_through.min(backfill_end);
+                if let AddressSource::Private(history) = &lookups.addresses {
+                    read_from.get_or_insert(ChainMark::of(history)?);
+                }
+            }
+
             // Ask for every candidate's whole first window at once, outside `SYNCING`. A lone
             // request is left to `walk_candidate` under the guard, so width 1 is what it was.
             let mut prefetched: Vec<Option<Result<Fetched, BackfillError>>> =
                 batch.iter().map(|_| None).collect();
-            if requests >= 2 {
+            if let (AddressSource::Public(query), 2..) = (&lookups.addresses, requests) {
                 // Read here rather than reused from planning: those guards are released between
                 // candidates, so only a fresh one states what the batch is actually requested under.
                 let batch_seam = {
@@ -2081,6 +3298,7 @@ pub async fn discover_transparent_addresses(
                             fetch_window(
                                 duplicate,
                                 network,
+                                query,
                                 &candidate.taddr,
                                 candidate.lo,
                                 backfill_end,
@@ -2153,6 +3371,7 @@ pub async fn discover_transparent_addresses(
                     &candidate.taddr,
                     candidate.lo,
                     backfill_end,
+                    lookups,
                     &cancellation_token,
                     first,
                 )
@@ -2181,6 +3400,13 @@ pub async fn discover_transparent_addresses(
     let _guard = SYNCING.lock().await;
     ensure_same_account(connection, account, &identity).await?;
     let seam_now = account_seam(connection, account).await?;
+    // An address that is not stored has no marker to show it.
+    if private && read_through < seam_now {
+        anyhow::bail!("transparent coverage incomplete: the search server is behind the wallet");
+    }
+    if let Some(mark) = &read_from {
+        mark.ensure_kept(client, &cancellation_token).await?;
+    }
     let total = covered.len();
     let mut incomplete = 0;
     for (scope, dindex) in covered {
@@ -2202,7 +3428,9 @@ pub async fn discover_transparent_addresses(
     if transparent_trim_counter(connection, account).await? != trim_at_start {
         anyhow::bail!("coverage invalidated by a trim during the walk");
     }
-    write_transparent_coverage(&mut *connection, account, gap_limit).await?;
+    if let WalkExtent::GapLimit(gap_limit) = extent {
+        write_transparent_coverage(&mut *connection, account, gap_limit).await?;
+    }
 
     Ok(n_added)
 }
@@ -2219,6 +3447,7 @@ pub async fn transparent_sweep(
     concurrency: u32,
     progress_fn: impl Fn(String) + 'static + Send,
     cancellation_token: CancellationToken,
+    mut lookups: Lookups,
     walk: MutexGuard<'static, ()>,
 ) -> Result<()> {
     let network = *network;
@@ -2234,6 +3463,7 @@ pub async fn transparent_sweep(
             concurrency,
             progress_fn,
             cancellation_token,
+            &mut lookups,
         )
         .await
     });
@@ -2265,11 +3495,52 @@ async fn heights_of_transactions_without_time(
     .collect())
 }
 
+/// Dates the wallet's own transactions at `heights`, which the server learns.
+pub(crate) async fn fill_missing_block_times(
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    network: &Network,
+    query: &PublicTxQuery,
+    heights: HashSet<u32>,
+) -> Result<(), BackfillError> {
+    for height in heights {
+        query.check().map_err(db_error)?;
+        fill_block_times(connection, client, network, [height].into()).await?;
+    }
+    Ok(())
+}
+
+/// Dates the transactions written after the scan had stored their blocks' headers.
+pub(crate) async fn date_from_headers(
+    connection: &mut SqliteConnection,
+    account: u32,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE transactions SET time = h.time FROM headers h
+        WHERE h.height = transactions.height AND account = ? AND transactions.time = 0",
+    )
+    .bind(account)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+/// The heights the accounts are synced up to say nothing of what the wallet holds.
+async fn fill_synced_block_headers(
+    connection: &mut SqliteConnection,
+    client: &mut Client,
+    network: &Network,
+) -> Result<()> {
+    let heights = synced_heights_without_time(connection).await?;
+    fill_block_times(connection, client, network, heights).await?;
+    Ok(())
+}
+
 /// Fetches the block at each of `heights` and fills in its transactions' time and its header,
 /// one DB transaction per height so a height is either fully enriched or left untouched — the
 /// network fetch itself stays outside any transaction so this never holds a write lock across a
 /// whole loop of round-trips.
-async fn fill_missing_block_times(
+async fn fill_block_times(
     connection: &mut SqliteConnection,
     client: &mut Client,
     network: &Network,
@@ -2307,29 +3578,32 @@ pub async fn get_heights_without_time(
     start: u32,
     end: u32,
 ) -> Result<HashSet<u32>> {
-    let mut tx_without_time =
-        heights_of_transactions_without_time(connection, None, start, end).await?;
+    let mut heights = heights_of_transactions_without_time(connection, None, start, end).await?;
+    heights.extend(synced_heights_without_time(connection).await?);
+    Ok(heights)
+}
 
-    let synced_heights_without_time = sqlx::query(
+async fn synced_heights_without_time(connection: &mut SqliteConnection) -> Result<HashSet<u32>> {
+    let heights: Vec<u32> = sqlx::query_scalar(
         "SELECT sh.height FROM sync_heights sh
         LEFT JOIN headers h ON sh.height = h.height
         WHERE h.time IS NULL AND sh.height > 0",
     )
-    .map(|row: SqliteRow| {
-        let height: u32 = row.get(0);
-        height
-    })
-    .fetch_all(&mut *connection)
-    .await?
-    .into_iter();
-    tx_without_time.extend(synced_heights_without_time);
-
-    Ok(tx_without_time)
+    .fetch_all(connection)
+    .await?;
+    Ok(heights.into_iter().collect())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::net::pir::{PendingAction, PirData, PrivateLookup};
+
+    /// What a pass may ask while the private lookup is off.
+    pub(crate) fn public() -> Lookups {
+        Lookups::new(&Coin::new(None), None)
+    }
+
     use crate::account::tests::{account_xpub, restore, TEST_PHRASE};
     use crate::api::sync::{file_backed_coin, LOCK_TEST_SERIAL};
     use crate::db::catch_up_owed_through;
@@ -2338,6 +3612,8 @@ mod tests {
         memory_db, set_pool_sync_height, set_pool_sync_height_for_account, ACCOUNT,
     };
     use crate::net::{BroadcastOutcome, LwdServer};
+    use crate::pq::PQ_SCOPE;
+    use crate::sync::fetch::tests::Fake;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2345,8 +3621,13 @@ mod tests {
     use tokio::sync::Notify;
     use tokio_stream::wrappers::ReceiverStream;
     use tonic::async_trait;
-    use zcash_primitives::transaction::Transaction;
+    use zcash_primitives::transaction::{Transaction, TransactionData};
     use zcash_protocol::consensus::BranchId;
+    use zcash_protocol::value::{ZatBalance, Zatoshis};
+    use zcash_transparent::{
+        address::Script as TransparentScript,
+        bundle::{pq, Authorized, Bundle, OutPoint, TxIn, TxOut},
+    };
 
     /// Moves the seam. Discovery writes nothing above `MIN(sync_heights)` by design, so a fixture
     /// whose payments sit above the birth height needs the account's pools up there first.
@@ -2394,7 +3675,7 @@ mod tests {
             .await
             .expect("queue reorg");
         sender
-            .send(WarpSyncMessage::Error(SyncError::Reorg(2_000_004)))
+            .send(WarpSyncMessage::Error(SyncError::Reorg(2_000_004)).into())
             .await
             .expect("queue error");
         drop(sender);
@@ -2421,6 +3702,90 @@ mod tests {
             .await
             .expect("transaction count");
         assert_eq!(0, transactions);
+    }
+
+    #[tokio::test]
+    async fn write_warp_messages_keeps_the_place_of_a_note_and_the_outputs_to_look_up() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        sqlx::query(
+            "INSERT INTO transactions(account, txid, height, time, details)
+            VALUES (?, x'09', 2000001, 0, TRUE)",
+        )
+        .bind(account)
+        .execute(&mut connection)
+        .await
+        .expect("a transaction with details");
+        let key_cache = preload_account_key_cache(&mut connection)
+            .await
+            .expect("key cache");
+        let (tx_progress, _rx_progress) = channel(1);
+        let (sender, receiver) = channel(10);
+        let transaction = zcash_trees::types::Transaction {
+            account,
+            txid: vec![7],
+            height: 2_000_002,
+            ..Default::default()
+        };
+        let note = zcash_trees::types::Note {
+            account,
+            txid: vec![7],
+            height: 2_000_002,
+            pool: 3,
+            vout: 2,
+            nf: vec![1; 32],
+            ..Default::default()
+        };
+        let pending = |txid, vout, data| {
+            ScanMessage::Pending(crate::warp::sync::PendingOutput {
+                account,
+                txid: vec![txid],
+                pool: 1,
+                vout,
+                data,
+            })
+        };
+        let malformed = PirData::Action(PendingAction {
+            position: 1,
+            compact: Default::default(),
+        });
+        for message in [
+            WarpSyncMessage::Transaction(transaction).into(),
+            WarpSyncMessage::Note(note).into(),
+            pending(7, 0, PirData::PublicOnly),
+            pending(7, 0, PirData::PublicOnly),
+            pending(7, 1, malformed),
+            pending(9, 0, PirData::PublicOnly),
+            WarpSyncMessage::Commit.into(),
+        ] {
+            sender.send(message).await.expect("queue");
+        }
+        drop(sender);
+
+        write_warp_messages(
+            &Network::Main,
+            &mut connection,
+            receiver,
+            &tx_progress,
+            &key_cache,
+        )
+        .await
+        .expect("written");
+
+        let place: Vec<Option<u32>> = sqlx::query_scalar("SELECT output_index FROM notes")
+            .fetch_all(&mut connection)
+            .await
+            .expect("notes");
+        let kept: Vec<(Vec<u8>, u32)> = sqlx::query_as(
+            "SELECT txid, vout FROM pending_outputs JOIN transactions ON id_tx = tx",
+        )
+        .fetch_all(&mut connection)
+        .await
+        .expect("pending outputs");
+        assert_eq!(place, [Some(2)]);
+        assert_eq!(kept, [(vec![7], 0)]);
     }
 
     /// `transparent_sync` commits pool 0 for the whole range before the shielded pass runs, so a
@@ -2495,6 +3860,25 @@ mod tests {
         assert_eq!(
             tcov_trim(&mut connection, ACCOUNT).await,
             Some("1".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn trim_sync_data_drops_pending_outputs_of_the_transactions_it_deletes() {
+        let mut connection = memory_db().await;
+        for (id_tx, height, account) in
+            [(1, 200, ACCOUNT), (2, 201, ACCOUNT), (3, 201, ACCOUNT + 1)]
+        {
+            crate::db::tests::insert_pending_output(&mut connection, account, id_tx, height).await;
+        }
+
+        trim_sync_data(&mut connection, ACCOUNT, 200)
+            .await
+            .expect("trim");
+
+        assert_eq!(
+            crate::db::tests::pending_output_txs(&mut connection).await,
+            [1, 3]
         );
     }
 
@@ -2668,6 +4052,7 @@ mod tests {
             &mut connection,
             &mut client,
             &Network::Main,
+            &PrivateLookup::default().tx_query().expect("off"),
             HashSet::from([100]),
         )
         .await;
@@ -2733,6 +4118,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             rx_cancel,
         )
         .await
@@ -2783,6 +4169,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             rx_cancel,
         )
         .await
@@ -2825,6 +4212,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             cancellation,
         )
         .await;
@@ -2973,6 +4361,7 @@ mod tests {
                 101,
                 200,
                 10,
+                &public(),
                 cancellation,
             )
             .await;
@@ -3034,6 +4423,7 @@ mod tests {
                 2_000_000,
                 2_002_999,
                 10,
+                &public(),
                 cancellation,
             )
             .await;
@@ -3185,7 +4575,7 @@ mod tests {
 
     /// A v4 transaction with one P2PKH vout paying `address` — the smallest transaction the
     /// ingestion match (`vout.recipient_address() == my_address`) can actually recognize.
-    fn transaction_paying(address: &str, value: u64) -> Transaction {
+    pub(crate) fn transaction_paying(address: &str, value: u64) -> Transaction {
         transaction_paying_outputs(address, value, 1)
     }
 
@@ -3213,7 +4603,7 @@ mod tests {
 
     /// A v4 transaction with one input spending `(txid, vout_index)` — what ingestion reads
     /// `vin.prevout` from to write the `spends` row.
-    fn transaction_spending(txid: &[u8], vout_index: u32) -> Transaction {
+    pub(crate) fn transaction_spending(txid: &[u8], vout_index: u32) -> Transaction {
         let mut raw = hex::decode("0400008085202f89").expect("hex");
         raw.push(0x01); // nIn
         raw.extend_from_slice(txid);
@@ -3335,6 +4725,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             rx_cancel,
         )
         .await
@@ -3463,6 +4854,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             rx_cancel,
         )
         .await;
@@ -3508,6 +4900,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             rx_cancel,
         )
         .await
@@ -3559,6 +4952,7 @@ mod tests {
             101,
             200,
             10,
+            &public(),
             rx_cancel,
         )
         .await;
@@ -3601,6 +4995,7 @@ mod tests {
                 101,
                 200,
                 10,
+                &public(),
                 cancellation,
             )
             .await;
@@ -3957,6 +5352,7 @@ mod tests {
             concurrency,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -3984,6 +5380,12 @@ mod tests {
             after: Duration,
         },
         Fail,
+        /// Refuses the address the way a lightwalletd without post-quantum support does.
+        Refuses,
+        /// These transactions, whatever the requested range.
+        Sends(Vec<(u32, Transaction)>),
+        /// Opens the stream, then ends it with this status, as tonic delivers a refusal.
+        EndsStreamWith(tonic::Code),
         /// Accepts the request and never answers it.
         Stall,
         /// Cancels the walk, then never answers.
@@ -4034,6 +5436,10 @@ mod tests {
         reject_above: Option<u32>,
         /// Senders of stalled streams, kept alive so their receivers never see EOF.
         stalled: Arc<Mutex<Vec<Sender<Result<(u32, Transaction, usize)>>>>>,
+        /// Answers every block-time read with `InvalidArgument` while set.
+        blocks_refuse: Arc<AtomicBool>,
+        /// Every transaction a `Sends` reply handed out, served again by txid.
+        served: Arc<Mutex<HashMap<Vec<u8>, (u32, Transaction)>>>,
     }
 
     impl ScriptedServer {
@@ -4121,6 +5527,11 @@ mod tests {
         }
 
         async fn block(&mut self, _network: &Network, height: u32) -> Result<CompactBlock> {
+            if self.blocks_refuse.load(Ordering::SeqCst) {
+                return Err(anyhow::Error::new(tonic::Status::invalid_argument(
+                    "block height out of range",
+                )));
+            }
             block_response(height, Some(12345), false)
         }
 
@@ -4137,9 +5548,13 @@ mod tests {
         async fn transaction(
             &mut self,
             _network: &Network,
-            _txid: &[u8],
+            txid: &[u8],
         ) -> Result<(u32, Transaction)> {
-            unimplemented!()
+            let served = self.served.lock().expect("lock");
+            served
+                .get(txid)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("transaction not found"))
         }
 
         async fn post_transaction(&mut self, _height: u32, _tx: &[u8]) -> Result<BroadcastOutcome> {
@@ -4176,6 +5591,26 @@ mod tests {
 
             match reply {
                 Reply::Fail => anyhow::bail!("scripted failure for {taddress}"),
+                Reply::Refuses => Err(anyhow::Error::new(tonic::Status::invalid_argument(
+                    "is not a t-address or a PQ address",
+                ))),
+                Reply::Sends(txs) => {
+                    let (sender, receiver) = channel(txs.len().max(1));
+                    for (height, tx) in txs {
+                        self.served
+                            .lock()
+                            .expect("lock")
+                            .insert(tx.txid().as_ref().to_vec(), (height, tx.clone()));
+                        sender.send(Ok((height, tx, 0))).await.expect("queue");
+                    }
+                    Ok(ReceiverStream::new(receiver))
+                }
+                Reply::EndsStreamWith(code) => {
+                    let (sender, receiver) = channel(1);
+                    let status = tonic::Status::new(code, "scripted stream status");
+                    sender.send(Err(status.into())).await.expect("queue");
+                    Ok(ReceiverStream::new(receiver))
+                }
                 Reply::Stall => Ok(self.stalling_stream()),
                 Reply::CancelsThenStalls(token) => {
                     token.cancel();
@@ -4377,6 +5812,7 @@ mod tests {
             concurrency,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
     }
@@ -4880,6 +6316,7 @@ mod tests {
             4,
             |_| {},
             token,
+            &mut public(),
         )
         .await
         .expect_err("a cancelled batch must not report success");
@@ -4974,6 +6411,7 @@ mod tests {
             4,
             |_| {},
             token,
+            &mut public(),
         )
         .await
         .expect_err("a cancelled walk must not report success");
@@ -5063,6 +6501,7 @@ mod tests {
                 4,
                 |_| {},
                 CancellationToken::new(),
+                &mut public(),
             )
             .await;
             (result, connection)
@@ -5364,6 +6803,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -5487,6 +6927,7 @@ mod tests {
                 1,
                 |_| {},
                 CancellationToken::new(),
+                &mut public(),
             )
             .await;
             (result, connection)
@@ -5559,6 +7000,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover against a healthy server");
@@ -5598,6 +7040,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -5638,6 +7081,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -5771,6 +7215,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -5819,6 +7264,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -5883,6 +7329,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -5942,6 +7389,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("initial backfill");
@@ -5993,6 +7441,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("backfill after reset must land, not report incomplete coverage forever");
@@ -6069,6 +7518,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -6116,6 +7566,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("a stream that dies mid-window is retried narrower, not propagated");
@@ -6368,6 +7819,7 @@ mod tests {
             &taddr,
             2_000_000,
             2_003_000,
+            &public(),
             cancellation_token,
             None,
         )
@@ -6509,6 +7961,156 @@ mod tests {
         );
     }
 
+    /// A v7 coinbase transaction paying `address`, through the wire format.
+    fn v7_coinbase_paying(address: &TransparentAddress, value: u64) -> Transaction {
+        use zcash_primitives::transaction::{
+            zip248::{CoinbaseBundle, ValuePoolDeltas},
+            TxVersion,
+        };
+        use zcash_protocol::consensus::BlockHeight;
+        let outputs = vec![TxOut::new(
+            Zatoshis::const_from_u64(value),
+            address.script().into(),
+        )];
+        let coinbase = CoinbaseBundle::from_parts(
+            BlockHeight::from_u32(2_000_050),
+            Zatoshis::const_from_u64(value),
+            vec![],
+            vec![],
+            None,
+        )
+        .expect("coinbase bundle");
+        let data = TransactionData::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(0),
+            ValuePoolDeltas::empty(),
+            Some(Bundle::from_legacy_parts(vec![], outputs, Authorized)),
+            None,
+            None,
+            None,
+            None,
+            Some(coinbase),
+            Default::default(),
+        )
+        .expect("v7 coinbase");
+        let mut raw = vec![];
+        data.freeze()
+            .expect("transaction")
+            .write(&mut raw)
+            .expect("write");
+        Transaction::read(&raw[..], BranchId::Nu8).expect("read")
+    }
+
+    #[tokio::test]
+    async fn private_history_rows_match_the_public_answer_for_the_same_transactions() {
+        use crate::net::transparent_pir::testing::{
+            key, mined_coinbase, receive, spend, World, START,
+        };
+        let (lo, hi) = (START, START + 99);
+        let address = TransparentAddress::PublicKeyHash([1; 20]);
+        let receiver = TransparentReceiver::Legacy(address);
+        let paying = transaction_paying(&address.encode(&Network::Main), 50_000);
+        let paid: [u8; 32] = *paying.txid().as_ref();
+        let coinbase = v7_coinbase_paying(&address, 20_000);
+        let mined: [u8; 32] = *coinbase.txid().as_ref();
+        let spending = transaction_spending(&paid, 0);
+        let spent: [u8; 32] = *spending.txid().as_ref();
+        let events = [
+            receive(START + 10, paid, 50_000),
+            mined_coinbase(START + 12, mined, 20_000),
+            spend(START + 20, spent, paid),
+        ];
+        let events = events.map(|event| (key(&receiver), event)).to_vec();
+        let world = World::new(hi, events).await;
+
+        // The public stream delivers the spend before the note it spends.
+        let (sender, mut rx) = channel(3);
+        for item in [
+            (START + 20, spending, 0),
+            (START + 10, paying, 0),
+            (START + 12, coinbase, 0),
+        ] {
+            sender.send(Ok(item)).await.expect("queue");
+        }
+        drop(sender);
+        let mut public = drain_transparent_window(&receiver, None, &mut rx, lo, hi)
+            .await
+            .map_err(anyhow::Error::from)
+            .expect("drain");
+        let (history, _) = world.look_up(&[receiver], hi).await.expect("refresh");
+        let private = history.rows(&receiver, lo, hi).expect("rows");
+
+        public.transactions.sort_by_key(|(_, height)| *height);
+        public.notes.sort_by_key(|(_, height, ..)| *height);
+        assert_eq!(public.transactions, private.transactions);
+        assert_eq!(public.notes, private.notes);
+        assert_eq!(public.vins, private.vins);
+    }
+
+    #[tokio::test]
+    async fn transparent_window_v7_coinbase_output_is_spendable_after_one_hundred_blocks() {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let address_row: (u32, String) = sqlx::query_as(
+            "SELECT id_taddress, address FROM transparent_address_accounts
+                WHERE account = ? AND scope = 0 ORDER BY id_taddress LIMIT 1",
+        )
+        .bind(account)
+        .fetch_one(&mut connection)
+        .await
+        .expect("address");
+        let address = TransparentAddress::decode(&Network::Main, &address_row.1).expect("decode");
+        let (sender, mut rx) = channel(1);
+        sender
+            .send(Ok((2_000_050, v7_coinbase_paying(&address, 50_000), 0)))
+            .await
+            .expect("queue coinbase");
+        drop(sender);
+
+        let rows = drain_transparent_window(
+            &TransparentReceiver::Legacy(address),
+            None,
+            &mut rx,
+            2_000_000,
+            2_003_000,
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .expect("drain");
+        write_transparent_window(&mut connection, account, &address_row, &rows, true)
+            .await
+            .map_err(anyhow::Error::from)
+            .expect("write");
+
+        let mut spendable_at = Vec::new();
+        for max_height in [2_000_148, 2_000_149] {
+            let mut pools = crate::pay::plan::fetch_unspent_notes_by_pool(&mut connection, account)
+                .await
+                .expect("notes");
+            crate::pay::plan::restrict_to_source_pools(
+                &mut pools,
+                crate::pay::pool::ALL_POOLS,
+                max_height,
+            );
+            spendable_at.push(pools[0].len());
+        }
+        let mut available_at = Vec::new();
+        for sync_height in [2_000_148, 2_000_149] {
+            crate::pay::reserve::tests::set_sync_height(&mut connection, account, sync_height)
+                .await;
+            let balance = crate::db::calculate_balance_breakdown(&mut connection, account, 0)
+                .await
+                .expect("balance");
+            available_at.push(balance.0[0].available);
+        }
+        assert_eq!(spendable_at, vec![0, 1]);
+        assert_eq!(available_at, vec![0, 50_000]);
+    }
+
     /// The window buffers every transparent input the stream carries until it drains, so a server
     /// that never stops sending would grow that buffer until the process dies. The cap is what
     /// turns an endless stream into a failed window instead.
@@ -6529,11 +8131,17 @@ mod tests {
         }
         drop(sender);
 
-        let error = drain_transparent_window(&addr, None, &mut rx, 2_000_000, 2_003_000)
-            .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-            .expect_err("a stream that outgrows the buffer must fail the window");
+        let error = drain_transparent_window(
+            &TransparentReceiver::Legacy(addr),
+            None,
+            &mut rx,
+            2_000_000,
+            2_003_000,
+        )
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .expect_err("a stream that outgrows the buffer must fail the window");
 
         assert!(
             error.to_string().contains("more transparent inputs"),
@@ -6562,11 +8170,17 @@ mod tests {
             .expect("queue payment");
         drop(sender);
 
-        let error = drain_transparent_window(&addr, None, &mut rx, 2_000_000, 2_003_000)
-            .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-            .expect_err("a transaction that outgrows the buffer must fail the window");
+        let error = drain_transparent_window(
+            &TransparentReceiver::Legacy(addr),
+            None,
+            &mut rx,
+            2_000_000,
+            2_003_000,
+        )
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .expect_err("a transaction that outgrows the buffer must fail the window");
 
         assert!(
             error.to_string().contains("more transparent outputs"),
@@ -6597,11 +8211,17 @@ mod tests {
         }
         drop(sender);
 
-        let error = drain_transparent_window(&addr, None, &mut rx, 2_000_000, 2_003_000)
-            .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-            .expect_err("a stream that outgrows the transaction buffer must fail the window");
+        let error = drain_transparent_window(
+            &TransparentReceiver::Legacy(addr),
+            None,
+            &mut rx,
+            2_000_000,
+            2_003_000,
+        )
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .expect_err("a stream that outgrows the transaction buffer must fail the window");
 
         assert!(
             error
@@ -6756,6 +8376,7 @@ mod tests {
                 1,
                 |_| {},
                 CancellationToken::new(),
+                &mut public(),
             )
             .await
         });
@@ -6820,6 +8441,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -6866,6 +8488,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -6910,6 +8533,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -6956,6 +8580,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -7025,6 +8650,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect_err("tip below the seam leaves coverage short");
@@ -7102,6 +8728,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -7153,6 +8780,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -7202,6 +8830,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -7342,6 +8971,7 @@ mod tests {
                 1,
                 |_| {},
                 token_for_walk,
+                &mut public(),
             )
             .await;
             (result, connection)
@@ -7418,6 +9048,7 @@ mod tests {
             1,
             |_| {},
             cancellation_token,
+            &mut public(),
         )
         .await
         .expect_err("a walk cancelled before its first candidate must not report success");
@@ -7522,6 +9153,7 @@ mod tests {
             &target,
             2_000_000,
             2_000_100,
+            &public(),
             &CancellationToken::new(),
             None,
         )
@@ -7585,6 +9217,7 @@ mod tests {
             &target1,
             2_000_000,
             2_000_100,
+            &public(),
             &CancellationToken::new(),
             None,
         )
@@ -7645,6 +9278,7 @@ mod tests {
             &target2,
             2_000_000,
             2_000_100,
+            &public(),
             &CancellationToken::new(),
             None,
         )
@@ -7708,6 +9342,145 @@ mod tests {
         );
     }
 
+    async fn discover_range_against(
+        connection: &mut SqliteConnection,
+        account: u32,
+        from: u32,
+        to: u32,
+        server: ScriptedServer,
+    ) -> Result<u32> {
+        let mut client: Client = Box::new(server);
+        discover_transparent_address_range(
+            &Network::Main,
+            connection,
+            &mut client,
+            account,
+            2_000_100,
+            from,
+            to,
+            MAX_DISCOVERY_CONCURRENCY,
+            CancellationToken::new(),
+            &mut public(),
+        )
+        .await
+    }
+
+    async fn stored_rows(connection: &mut SqliteConnection, account: u32) -> Vec<(u32, u32)> {
+        sqlx::query_as(
+            "SELECT scope, dindex FROM transparent_address_accounts
+            WHERE account = ? AND scope < 2 ORDER BY scope, dindex",
+        )
+        .bind(account)
+        .fetch_all(connection)
+        .await
+        .expect("rows")
+    }
+
+    async fn funded_at_receive(
+        connection: &mut SqliteConnection,
+        account: u32,
+        dindex: u32,
+        server: &ScriptedServer,
+    ) {
+        let taddr = taddress_at(connection, account, 0, dindex).await;
+        server.always(
+            &taddr,
+            Reply::Funded {
+                height: 2_000_050,
+                after: Duration::ZERO,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_finds_an_address_past_what_the_gap_limit_reaches() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+        let server = ScriptedServer::default();
+        funded_at_receive(&mut connection, account, 1000, &server).await;
+
+        discover_against(&mut connection, account, 500, 32, server.clone())
+            .await
+            .expect("gap-limited discovery");
+        assert_eq!(stored_rows(&mut connection, account).await, vec![(0, 0)]);
+
+        let found = discover_range_against(&mut connection, account, 500, 1100, server)
+            .await
+            .expect("range discovery");
+
+        assert_eq!(found, 1);
+        assert_eq!(
+            stored_rows(&mut connection, account).await,
+            vec![(0, 0), (0, 1000)],
+            "nothing is stored for the empty indexes"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_probes_exactly_the_range_in_both_scopes() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+        let server = ScriptedServer::default();
+        let mut expected = vec![];
+        for scope in 0..2 {
+            for dindex in 5..8 {
+                expected.push(taddress_at(&mut connection, account, scope, dindex).await);
+            }
+        }
+
+        discover_range_against(&mut connection, account, 5, 8, server.clone())
+            .await
+            .expect("range discovery");
+
+        let mut probed = server.addresses();
+        probed.sort();
+        expected.sort();
+        assert_eq!(probed, expected);
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_certifies_no_coverage() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+
+        discover_range_against(&mut connection, account, 0, 30, ScriptedServer::default())
+            .await
+            .expect("range discovery");
+
+        let coverage = crate::db::read_transparent_coverage(&mut connection, account)
+            .await
+            .expect("coverage");
+        assert!(!coverage.certified);
+        assert_eq!(coverage.gap, 0);
+    }
+
+    #[tokio::test]
+    async fn discover_transparent_address_range_retried_after_a_failure_reports_the_full_count() {
+        let mut connection = memory_db().await;
+        let account = restored_account(&mut connection).await;
+        let failing = ScriptedServer::default();
+        funded_at_receive(&mut connection, account, 1000, &failing).await;
+        let broken = taddress_at(&mut connection, account, 0, 1050).await;
+        failing.always(&broken, Reply::Fail);
+
+        discover_range_against(&mut connection, account, 990, 1100, failing)
+            .await
+            .expect_err("a probe that keeps failing fails the range");
+        assert_eq!(
+            stored_rows(&mut connection, account).await,
+            vec![(0, 0), (0, 1000)],
+            "the walk stored the find before it failed"
+        );
+
+        let healthy = ScriptedServer::default();
+        funded_at_receive(&mut connection, account, 1000, &healthy).await;
+        let found = discover_range_against(&mut connection, account, 990, 1100, healthy)
+            .await
+            .expect("retry");
+
+        assert_eq!(found, 1);
+    }
+
     /// The account's default address has no backfill marker and its only payment sits below any
     /// window `transparent_sync` would ever request — `transparent_sync` only ever scans
     /// `[start_height, end_height]` forward from the caller, never back to `birth_height`. One
@@ -7745,6 +9518,7 @@ mod tests {
             2_000_051,
             2_000_100,
             10,
+            &public(),
             rx_cancel,
         )
         .await
@@ -7774,6 +9548,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -7827,6 +9602,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("another account's undated transaction must not trigger a block fetch");
@@ -7875,6 +9651,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("another account's out-of-window sync_heights row must not trigger a block fetch");
@@ -7928,6 +9705,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -8006,6 +9784,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8042,6 +9821,7 @@ mod tests {
             2_000_051,
             2_000_100,
             100,
+            &public(),
             rx_cancel,
         )
         .await
@@ -8108,6 +9888,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8165,6 +9946,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8219,6 +10001,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8280,6 +10063,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8370,6 +10154,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8426,6 +10211,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8471,6 +10257,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -8534,6 +10321,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -8566,6 +10354,7 @@ mod tests {
             &mut connection,
             account,
             &[],
+            None,
         )
         .await
         .expect("selector")
@@ -8584,6 +10373,7 @@ mod tests {
             2_000_051,
             2_000_100,
             100,
+            &public(),
             rx_cancel,
         )
         .await
@@ -8653,6 +10443,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -8696,6 +10487,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -8714,7 +10506,7 @@ mod tests {
         let bar = seam.max(2_000_100);
         let markers: Vec<(u32, u32, Option<u32>)> = sqlx::query(
             "SELECT scope, dindex, backfilled_height FROM transparent_address_accounts
-            WHERE account = ? ORDER BY scope, dindex",
+            WHERE account = ? AND scope < 2 ORDER BY scope, dindex",
         )
         .bind(account)
         .map(|row: SqliteRow| (row.get(0), row.get(1), row.get(2)))
@@ -8768,6 +10560,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("first walk covers the address up to the seam");
@@ -8800,6 +10593,7 @@ mod tests {
             seam + 1,
             2_000_100,
             10,
+            &public(),
             rx_cancel,
         )
         .await
@@ -8834,6 +10628,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("second walk");
@@ -8969,6 +10764,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -9006,6 +10802,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("the retry must fetch the address again");
@@ -9062,6 +10859,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -9105,6 +10903,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("second run");
@@ -9241,6 +11040,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("discover");
@@ -9313,6 +11113,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
         assert!(result.is_err(), "a failed block-time lookup must surface");
@@ -9344,6 +11145,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("the retry must repair the time and complete");
@@ -9592,6 +11394,7 @@ mod tests {
             &taddr,
             2_000_000,
             2_003_000,
+            &public(),
             &CancellationToken::new(),
             None,
         )
@@ -9651,6 +11454,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
 
@@ -9699,6 +11503,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("backfill");
@@ -9738,6 +11543,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("the walk after a rewind must re-fetch the deleted history");
@@ -9790,6 +11596,7 @@ mod tests {
                 1,
                 |_| {},
                 CancellationToken::new(),
+                &mut public(),
             )
             .await
             .expect("walk");
@@ -9825,6 +11632,7 @@ mod tests {
             TRIM_HEIGHT + 1,
             TIP,
             1,
+            &public(),
             rx_cancel,
         )
         .await
@@ -10027,6 +11835,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("the canonical history is certifiable by the next walk");
@@ -10072,6 +11881,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("the history the rewind kept is certifiable by the next walk");
@@ -10116,6 +11926,7 @@ mod tests {
             2_000_000,
             2_003_000,
             100,
+            &public(),
             rx_cancel,
         )
         .await
@@ -10177,6 +11988,7 @@ mod tests {
             2_000_000,
             2_003_000,
             100,
+            &public(),
             rx_cancel,
         )
         .await
@@ -10212,6 +12024,10 @@ mod tests {
         fail_anchor_read: Option<usize>,
         fail_stream_wider_than: Option<u32>,
         requests: Arc<Mutex<Vec<(String, u32, u32)>>>,
+        /// Serves the compact blocks and tree states instead of the empty defaults.
+        blocks: Option<Fake>,
+        /// `transaction_paying` lookups answered at height 90; any other txid is not found.
+        served: Vec<(String, u64)>,
     }
 
     impl AnchoredPayments {
@@ -10228,6 +12044,8 @@ mod tests {
                 fail_anchor_read: None,
                 fail_stream_wider_than: None,
                 requests: Arc::new(Mutex::new(vec![])),
+                blocks: None,
+                served: vec![],
             }
         }
     }
@@ -10249,10 +12067,13 @@ mod tests {
         type CompactBlockStream = ReceiverStream<Result<CompactBlock>>;
         async fn block_range(
             &mut self,
-            _network: &Network,
-            _start: u32,
-            _end: u32,
+            network: &Network,
+            start: u32,
+            end: u32,
         ) -> Result<Self::CompactBlockStream> {
+            if let Some(blocks) = self.blocks.as_mut() {
+                return blocks.block_range(network, start, end).await;
+            }
             let (sender, receiver) = channel(1);
             drop(sender);
             Ok(ReceiverStream::new(receiver))
@@ -10261,9 +12082,14 @@ mod tests {
         async fn transaction(
             &mut self,
             _network: &Network,
-            _txid: &[u8],
+            txid: &[u8],
         ) -> Result<(u32, Transaction)> {
-            unimplemented!()
+            self.served
+                .iter()
+                .map(|(address, value)| transaction_paying(address, *value))
+                .find(|tx| tx.txid().as_ref() == txid)
+                .map(|tx| (90, tx))
+                .ok_or_else(|| anyhow::anyhow!("transaction not found"))
         }
 
         async fn post_transaction(&mut self, _height: u32, _tx: &[u8]) -> Result<BroadcastOutcome> {
@@ -10315,8 +12141,11 @@ mod tests {
         }
 
         /// Empty trees: what a keyless account's shielded pass reads and then has no keys to use.
-        async fn tree_state(&mut self, _height: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-            Ok((vec![], vec![], vec![]))
+        async fn tree_state(&mut self, height: u32) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+            match self.blocks.as_mut() {
+                Some(blocks) => blocks.tree_state(height).await,
+                None => Ok((vec![], vec![], vec![])),
+            }
         }
 
         async fn chain_anchor(&mut self, _height: u32) -> Result<Vec<u8>> {
@@ -10349,6 +12178,7 @@ mod tests {
             start,
             end,
             100,
+            &public(),
             rx_cancel,
         )
         .await
@@ -10428,11 +12258,17 @@ mod tests {
             .expect("queue");
         drop(sender);
 
-        let error = drain_transparent_window(&addr, None, &mut rx, 2_000_000, 2_000_100)
-            .await
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
-            .expect_err("a height outside the window must fail the window");
+        let error = drain_transparent_window(
+            &TransparentReceiver::Legacy(addr),
+            None,
+            &mut rx,
+            2_000_000,
+            2_000_100,
+        )
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .expect_err("a height outside the window must fail the window");
 
         assert!(
             error.to_string().contains("outside the requested window"),
@@ -10469,6 +12305,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await;
         assert!(walk.is_err(), "the walk must refuse the lying answer");
@@ -10520,6 +12357,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("walk");
@@ -10569,6 +12407,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("walk");
@@ -10633,6 +12472,7 @@ mod tests {
             1,
             |_| {},
             CancellationToken::new(),
+            &mut public(),
         )
         .await
         .expect("walk");
@@ -10697,6 +12537,7 @@ mod tests {
                 1,
                 |_| {},
                 CancellationToken::new(),
+                &mut public(),
             )
             .await
         };
@@ -10884,6 +12725,7 @@ mod tests {
                 101,
                 200,
                 10,
+                &public(),
                 rx_cancel,
             )
             .await;
@@ -10914,6 +12756,7 @@ mod tests {
                 101,
                 200,
                 10,
+                &public(),
                 rx_cancel,
             )
             .await
@@ -11339,11 +13182,272 @@ mod tests {
             tip,
             1_000,
             100,
-            true,
+            &mut public(),
             &tx_progress,
             &tx_cancel,
+            None,
         )
         .await
+        .map(|_| ())
+    }
+
+    /// A keyed account born at 2_000_000 and a server whose block 2_000_100 forks off the chain
+    /// on its first `forking_streams` streams.
+    async fn reorging_cycle(forking_streams: u32) -> (Result<()>, Vec<(u32, u32)>, Vec<u32>) {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let blocks = Fake {
+            forks_at: Some(2_000_100),
+            forking_streams: Arc::new(AtomicU32::new(forking_streams)),
+            ..Fake::new(0, 100)
+        };
+        let asked = blocks.asked.clone();
+        let mut client: Client = Box::new(AnchoredPayments {
+            blocks: Some(blocks),
+            ..AnchoredPayments::paying(vec![])
+        });
+
+        let result = sync_cycle(&coin, &mut connection, &mut client, &[account], 2_000_200).await;
+
+        let asked = asked.lock().expect("lock").clone();
+        (result, asked, sync_heights(&mut connection).await)
+    }
+
+    #[tokio::test]
+    async fn sync_height_ranges_syncs_again_after_a_reorg() {
+        let (result, asked, heights) = reorging_cycle(1).await;
+
+        result.expect("the second pass syncs past the fork");
+        assert_eq!(asked, vec![(2_000_001, 2_000_200); 2]);
+        assert!(heights.iter().all(|h| *h == 2_000_200), "{heights:?}");
+    }
+
+    #[tokio::test]
+    async fn sync_height_ranges_returns_a_reorg_that_keeps_recurring() {
+        let (result, asked, _) = reorging_cycle(u32::MAX).await;
+
+        let error = result.expect_err("the reorg keeps recurring");
+        assert!(
+            error
+                .chain()
+                .any(|cause| matches!(cause.downcast_ref(), Some(SyncError::Reorg(_)))),
+            "{error:#}"
+        );
+        assert_eq!(asked.len(), 1 + REORG_RETRIES as usize);
+    }
+
+    // ---- Where a rewind lands ----
+
+    const FORK: u32 = 2_000_150;
+    const FLOOR: u32 = FORK - 100;
+
+    async fn account_at_fork() -> (SqliteConnection, u32) {
+        let mut connection = memory_db().await;
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        synced_to(&mut connection, account, FORK).await;
+        (connection, account)
+    }
+
+    async fn note(
+        connection: &mut SqliteConnection,
+        account: u32,
+        pool: u8,
+        received: u32,
+        spent: Option<u32>,
+        witness: Option<u32>,
+    ) {
+        let id_note: i64 = sqlx::query_scalar(
+            "INSERT INTO notes(height, account, pool, nullifier, tx, value)
+            VALUES (?, ?, ?, x'01', 0, 1) RETURNING id_note",
+        )
+        .bind(received)
+        .bind(account)
+        .bind(pool)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("note");
+        if let Some(height) = spent {
+            sqlx::query(
+                "INSERT INTO spends(id_note, height, account, pool, tx, value)
+                VALUES (?, ?, ?, ?, 0, -1)",
+            )
+            .bind(id_note)
+            .bind(height)
+            .bind(account)
+            .bind(pool)
+            .execute(&mut *connection)
+            .await
+            .expect("spend");
+        }
+        if let Some(height) = witness {
+            sqlx::query(
+                "INSERT INTO witnesses(account, note, height, witness) VALUES (?, ?, ?, x'00')",
+            )
+            .bind(account)
+            .bind(id_note)
+            .bind(height)
+            .execute(&mut *connection)
+            .await
+            .expect("witness");
+        }
+    }
+
+    async fn insert_transaction(connection: &mut SqliteConnection, account: u32, height: u32) {
+        sqlx::query("INSERT INTO transactions(account, txid, height, time) VALUES (?, ?, ?, 0)")
+            .bind(account)
+            .bind(height.to_le_bytes().as_slice())
+            .bind(height)
+            .execute(connection)
+            .await
+            .expect("transaction");
+    }
+
+    async fn transaction_heights(connection: &mut SqliteConnection, account: u32) -> Vec<u32> {
+        sqlx::query_scalar("SELECT height FROM transactions WHERE account = ? ORDER BY height")
+            .bind(account)
+            .fetch_all(connection)
+            .await
+            .expect("transactions")
+    }
+
+    #[tokio::test]
+    async fn rewind_sync_without_shielded_notes_goes_back_100_blocks_not_to_birth() {
+        let (mut connection, account) = account_at_fork().await;
+        note(&mut connection, account, 0, 2_000_010, None, None).await;
+        insert_transaction(&mut connection, account, FLOOR).await;
+        insert_transaction(&mut connection, account, FLOOR + 1).await;
+
+        rewind_sync(&Network::Main, &mut connection, account, FORK)
+            .await
+            .expect("rewind");
+
+        let heights = sync_heights(&mut connection).await;
+        assert!(heights.iter().all(|h| *h == FLOOR), "{heights:?}");
+        assert_eq!(
+            transaction_heights(&mut connection, account).await,
+            vec![FLOOR]
+        );
+    }
+
+    #[tokio::test]
+    async fn rewind_point_respects_notes_unspent_at_the_fixed_depth() {
+        const OLD: u32 = 2_000_020;
+        const RECENT: u32 = 2_000_140;
+        for (received, spent, witness, expected) in [
+            (FLOOR + 1, None, None, Some(FLOOR)),
+            (FLOOR, None, None, None),
+            (OLD, Some(OLD + 1), Some(OLD), Some(FLOOR)),
+            (OLD, Some(FLOOR), Some(OLD), Some(FLOOR)),
+            (OLD, Some(FLOOR + 1), Some(OLD), Some(OLD)),
+            (OLD, None, Some(OLD), Some(OLD)),
+            (OLD, None, Some(RECENT), Some(RECENT)),
+            (FLOOR + 1, None, Some(RECENT), Some(RECENT)),
+        ] {
+            let (mut connection, account) = account_at_fork().await;
+            note(&mut connection, account, 1, received, spent, witness).await;
+
+            let point = rewind_point(&mut connection, account, FORK)
+                .await
+                .expect("point");
+
+            assert_eq!(point, expected, "{received} {spent:?} {witness:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rewind_point_stays_between_birth_and_the_lowest_pool() {
+        let (mut connection, account) = account_at_fork().await;
+        let at_birth = rewind_point(&mut connection, account, 2_000_100).await;
+        let below_birth = rewind_point(&mut connection, account, 2_000_099).await;
+        set_pool_sync_height_for_account(&mut connection, account, 1, FLOOR - 1).await;
+        let above_a_pool = rewind_point(&mut connection, account, FORK).await;
+
+        assert_eq!(at_birth.expect("point"), Some(2_000_000));
+        assert_eq!(below_birth.expect("point"), None);
+        assert_eq!(above_a_pool.expect("point"), None);
+    }
+
+    #[tokio::test]
+    async fn sync_height_ranges_resumes_100_blocks_below_a_replaced_block() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let blocks = Fake {
+            forks_at: Some(FORK + 1),
+            forking_streams: Arc::new(AtomicU32::new(1)),
+            ..Fake::new(0, 100)
+        };
+        let asked = blocks.asked.clone();
+        let mut client: Client = Box::new(AnchoredPayments {
+            blocks: Some(blocks),
+            ..AnchoredPayments::paying(vec![])
+        });
+
+        for tip in [FORK, FORK + 50] {
+            sync_cycle(&coin, &mut connection, &mut client, &[account], tip)
+                .await
+                .expect("sync");
+        }
+
+        assert_eq!(
+            *asked.lock().expect("lock"),
+            vec![
+                (2_000_001, FORK),
+                (FORK + 1, FORK + 50),
+                (FLOOR + 1, FORK + 50)
+            ]
+        );
+        let heights = sync_heights(&mut connection).await;
+        assert!(heights.iter().all(|h| *h == FORK + 50), "{heights:?}");
+    }
+
+    #[test]
+    fn retry_after_reorg_sees_a_reorg_under_context() {
+        let (_tx, mut rx) = broadcast::channel(1);
+        let error = Err::<(), _>(SyncError::Reorg(5))
+            .context("shielded pass")
+            .unwrap_err();
+        let mut retries = 0;
+
+        assert!(retry_after_reorg(&error, &mut retries, &mut rx));
+        assert_eq!(retries, 1);
+    }
+
+    #[test]
+    fn retry_after_reorg_skips_other_errors() {
+        let (_tx, mut rx) = broadcast::channel(1);
+        let mut retries = 0;
+        for error in [
+            anyhow::Error::from(SyncError::Cancelled),
+            anyhow::Error::from(SyncError::Other(anyhow::anyhow!("stream died"))),
+            anyhow::anyhow!("stream died"),
+        ] {
+            assert!(!retry_after_reorg(&error, &mut retries, &mut rx), "{error}");
+        }
+        assert_eq!(retries, 0);
+    }
+
+    #[test]
+    fn retry_after_reorg_stops_once_cancel_is_requested() {
+        let (tx, mut rx) = broadcast::channel(1);
+        tx.send(()).expect("cancel");
+        let mut retries = 0;
+
+        assert!(!retry_after_reorg(
+            &anyhow::Error::from(SyncError::Reorg(5)),
+            &mut retries,
+            &mut rx
+        ));
+        assert_eq!(retries, 0);
     }
 
     /// Two keyless accounts at different heights, so the driver builds two ranges and the
@@ -11458,6 +13562,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn sync_two_ranges_one_details_pass_finalizes_found_keeps_missing_pending() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        two_accounts_two_ranges(&mut connection).await;
+        let found = transaction_paying(DEFAULT_TADDR, 1_000)
+            .txid()
+            .as_ref()
+            .to_vec();
+        let missing = vec![0xB0; 32];
+        for txid in [&found, &missing] {
+            sqlx::query(
+                "INSERT INTO transactions(account, txid, height, time, value, details)
+                VALUES (?, ?, 90, 0, 0, FALSE)",
+            )
+            .bind(ACCOUNT)
+            .bind(txid)
+            .execute(&mut *connection)
+            .await
+            .expect("pending transaction");
+        }
+        let mut client: Client = Box::new(AnchoredPayments {
+            served: vec![(DEFAULT_TADDR.to_string(), 1_000)],
+            ..AnchoredPayments::paying(vec![])
+        });
+        let accounts = [ACCOUNT, OTHER_ACCOUNT];
+        let (_cancel, mut rx_cancel) = broadcast::channel(1);
+
+        sync_cycle(&coin, &mut connection, &mut client, &accounts, 200)
+            .await
+            .expect("the height ranges fetch no details");
+        finish_ingest_and_deliver(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            "two-ranges",
+            &accounts,
+            200,
+            false,
+            &mut public(),
+            0,
+            &mut rx_cancel,
+        )
+        .await
+        .expect("one details pass with a success");
+
+        let details: Vec<(Vec<u8>, bool)> =
+            sqlx::query_as("SELECT txid, details FROM transactions ORDER BY id_tx")
+                .fetch_all(&mut *connection)
+                .await
+                .expect("transactions");
+        assert_eq!(details, vec![(found, true), (missing, false)]);
+    }
+
     /// Round 17's reproduction: the pools at 2 000 100, discovery flagged a change address paid
     /// at 2 000 106 and owed the catch-up, a fork above the seam removed the payment. Under the
     /// ledger the same sequence wedged every pool; here each cycle advances and the debt is paid
@@ -11491,5 +13650,2179 @@ mod tests {
             assert_eq!(sync_heights(&mut connection).await, vec![tip]);
         }
         assert_eq!(owed(&mut connection, 10).await, None);
+    }
+
+    fn coin_on(url: &str, server_type: u8, transport: u8) -> Coin {
+        Coin {
+            coin: 0,
+            account: 0,
+            db_filepath: String::new(),
+            url: url.to_string(),
+            server_type,
+            transport,
+            ..Coin::new(None)
+        }
+    }
+
+    #[test]
+    fn more_clients_tor_returns_none() {
+        assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 1)).is_none());
+    }
+
+    #[test]
+    fn more_clients_proxy_returns_none() {
+        assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 3)).is_none());
+    }
+
+    #[test]
+    fn more_clients_zebra_returns_none() {
+        assert!(more_clients(&coin_on("http://127.0.0.1:8232", 1, 0)).is_none());
+    }
+
+    #[test]
+    fn more_clients_nym_returns_none() {
+        assert!(more_clients(&coin_on("nym://service.recipient", 0, 0)).is_none());
+    }
+
+    #[test]
+    fn more_clients_direct_lightwalletd_returns_a_factory() {
+        assert!(more_clients(&coin_on("https://zec.rocks:443", 0, 0)).is_some());
+    }
+
+    const NOW: i64 = 1_800_000_000;
+    const BIRTH: u32 = 2_000_000;
+    const SEAM: u32 = BIRTH + 200;
+
+    /// A restored account synced to `SEAM`, its ephemeral rows stored and none scheduled.
+    async fn ephemeral_account(connection: &mut SqliteConnection) -> u32 {
+        let account = restore(connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        synced_to(connection, account, SEAM).await;
+        account
+    }
+
+    async fn ephemeral_row(connection: &mut SqliteConnection, dindex: u32) -> (u32, String) {
+        sqlx::query_as(
+            "SELECT id_taddress, address FROM transparent_address_accounts
+            WHERE scope = 2 AND dindex = ?",
+        )
+        .bind(dindex)
+        .fetch_one(connection)
+        .await
+        .expect("ephemeral row")
+    }
+
+    async fn schedule_at(connection: &mut SqliteConnection, dindex: u32, time: i64) -> String {
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = ?
+            WHERE scope = 2 AND dindex = ?",
+        )
+        .bind(time)
+        .bind(dindex)
+        .execute(&mut *connection)
+        .await
+        .expect("schedule");
+        ephemeral_row(connection, dindex).await.1
+    }
+
+    /// `(dindex, next_check_time, checked_height)` of every ephemeral row.
+    async fn check_state(
+        connection: &mut SqliteConnection,
+    ) -> Vec<(u32, Option<i64>, Option<u32>)> {
+        sqlx::query_as(
+            "SELECT dindex, next_check_time, checked_height FROM transparent_address_accounts
+            WHERE scope = 2 ORDER BY dindex",
+        )
+        .fetch_all(connection)
+        .await
+        .expect("check state")
+    }
+
+    async fn run_checks(connection: &mut SqliteConnection, client: &mut Client, account: u32) {
+        let (_cancel, mut rx_cancel) = broadcast::channel(1);
+        run_ephemeral_checks(
+            &Network::Main,
+            connection,
+            client,
+            &[account],
+            &public(),
+            NOW,
+            &mut StdRng::seed_from_u64(7),
+            &mut rx_cancel,
+        )
+        .await
+        .expect("ephemeral checks");
+    }
+
+    /// An own transaction at `BIRTH + 100`, expiring at `expiry`, that spends an own shielded note
+    /// and pays `paying`'s first output. Returns its id.
+    async fn own_parent(
+        connection: &mut SqliteConnection,
+        account: u32,
+        paying: &Transaction,
+        expiry: u32,
+    ) -> u32 {
+        let id_tx: u32 = sqlx::query_scalar(
+            "INSERT INTO transactions(account, txid, height, time, details, expiry_height)
+            VALUES (?, ?, ?, 1, TRUE, ?) RETURNING id_tx",
+        )
+        .bind(account)
+        .bind(paying.txid().as_ref().to_vec())
+        .bind(BIRTH + 100)
+        .bind(expiry)
+        .fetch_one(&mut *connection)
+        .await
+        .expect("parent");
+        let address = ephemeral_row(connection, 0).await.1;
+        for statement in [
+            "INSERT INTO notes(id_note, account, height, pool, tx, nullifier, value)
+            VALUES (100, ?1, ?2, 2, 0, x'01', 200000)",
+            "INSERT INTO spends(id_note, account, height, pool, tx, value)
+            VALUES (100, ?1, ?2, 2, ?3, -200000)",
+            "INSERT INTO outputs(account, height, tx, pool, vout, value, address)
+            VALUES (?1, ?2, ?3, 0, 0, 1000, ?4)",
+        ] {
+            sqlx::query(statement)
+                .bind(account)
+                .bind(BIRTH + 100)
+                .bind(id_tx)
+                .bind(&address)
+                .execute(&mut *connection)
+                .await
+                .expect("own input and ephemeral output");
+        }
+        id_tx
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_due_address_is_checked_alone_from_birth_to_the_seam() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let address = schedule_at(&mut connection, 3, NOW - 10).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert_eq!(server.addresses(), vec![address.clone()]);
+        assert_eq!(server.ranges_for(&address), vec![(BIRTH, SEAM)]);
+        let (_, next, checked) = check_state(&mut connection).await[3];
+        assert_eq!(checked, Some(SEAM));
+        assert!(next.is_some_and(|time| time > NOW), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_two_due_addresses_checks_only_the_earliest() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 1, NOW - 10).await;
+        let earliest = schedule_at(&mut connection, 2, NOW - 20).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert_eq!(server.addresses(), vec![earliest]);
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_missed_by_over_an_hour_reschedules_instead_of_checking() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 4, NOW - 3_601).await;
+        let server = ScriptedServer::default();
+        let mut client: Client = Box::new(server.clone());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        assert!(server.requests().is_empty());
+        let (_, next, checked) = check_state(&mut connection).await[4];
+        assert_eq!(checked, None);
+        assert!(next.is_some_and(|time| time > NOW), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_address_of_an_unexpired_transaction_is_not_checked() {
+        for (expiry, checked) in [(SEAM + 1, false), (SEAM, true)] {
+            let mut connection = memory_db().await;
+            let account = ephemeral_account(&mut connection).await;
+            let address = schedule_at(&mut connection, 0, NOW - 10).await;
+            own_parent(
+                &mut connection,
+                account,
+                &transaction_paying(&address, 1_000),
+                expiry,
+            )
+            .await;
+            let server = ScriptedServer::default();
+            let mut client: Client = Box::new(server.clone());
+
+            run_checks(&mut connection, &mut client, account).await;
+
+            assert_eq!(!server.requests().is_empty(), checked, "expiry {expiry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_fresh_account_spreads_the_checks_over_a_day() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let mut client: Client = Box::new(ScriptedServer::default());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let mut times: Vec<i64> = check_state(&mut connection)
+            .await
+            .into_iter()
+            .map(|(_, next, _)| next.expect("scheduled"))
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        assert_eq!(times.len(), 10, "{times:?}");
+        assert!(times[0] > NOW, "{times:?}");
+        assert!(times[9] - NOW > 3_600, "{times:?}");
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_scheduled_time_is_kept_and_new_ones_follow_it() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        schedule_at(&mut connection, 5, NOW + 50_000).await;
+        let mut client: Client = Box::new(ScriptedServer::default());
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        for (dindex, next, _) in check_state(&mut connection).await {
+            let next = next.expect("scheduled");
+            if dindex == 5 {
+                assert_eq!(next, NOW + 50_000);
+            } else {
+                assert!(next >= NOW + 50_000, "{dindex}: {next}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_restored_pair_records_the_note_and_its_child_spend() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let (id_taddress, address) = ephemeral_row(&mut connection, 0).await;
+        schedule_at(&mut connection, 0, NOW - 10).await;
+        let parent = transaction_paying(&address, 1_000);
+        let parent_txid = parent.txid().as_ref().to_vec();
+        let id_parent = own_parent(&mut connection, account, &parent, BIRTH + 150).await;
+        let child = transaction_spending(&parent_txid, 0);
+        let mut client: Client = Box::new(FixedTxs {
+            stall_block: None,
+            items: vec![(BIRTH + 100, parent, 0), (BIRTH + 101, child, 0)],
+            block_time: Some(12345),
+            fail_block: false,
+        });
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let (note_tx, spend_tx): (u32, Option<u32>) = sqlx::query_as(
+            "SELECT n.tx, s.tx FROM notes n LEFT JOIN spends s ON s.id_note = n.id_note
+            WHERE n.taddress = ?",
+        )
+        .bind(id_taddress)
+        .fetch_one(&mut connection)
+        .await
+        .expect("ephemeral note");
+        assert_eq!(note_tx, id_parent);
+        assert!(spend_tx.is_some_and(|tx| tx != id_parent), "{spend_tx:?}");
+        let details: Vec<bool> =
+            sqlx::query_scalar("SELECT details FROM transactions WHERE account = ? ORDER BY id_tx")
+                .bind(account)
+                .fetch_all(&mut connection)
+                .await
+                .expect("details");
+        assert_eq!(details, vec![false, false], "both summaries are redone");
+        let used: bool = sqlx::query_scalar(
+            "SELECT seen_used FROM transparent_address_accounts WHERE id_taddress = ?",
+        )
+        .bind(id_taddress)
+        .fetch_one(&mut connection)
+        .await
+        .expect("used");
+        assert!(used);
+    }
+
+    #[tokio::test]
+    async fn run_ephemeral_checks_refund_left_after_expiry_becomes_spendable() {
+        let mut connection = memory_db().await;
+        let account = ephemeral_account(&mut connection).await;
+        let address = schedule_at(&mut connection, 0, NOW - 10).await;
+        let parent = transaction_paying(&address, 1_000);
+        own_parent(&mut connection, account, &parent, BIRTH + 150).await;
+        let mut client: Client = Box::new(FixedTxs {
+            stall_block: None,
+            items: vec![(BIRTH + 100, parent, 0)],
+            block_time: Some(12345),
+            fail_block: false,
+        });
+
+        run_checks(&mut connection, &mut client, account).await;
+
+        let spendable = crate::db::max_spendable(&mut connection, account)
+            .await
+            .expect("max");
+        assert_eq!(spendable, 1_000);
+    }
+
+    // ── Post-quantum history ──────────────────────────────────────────────
+
+    fn nu8() -> u32 {
+        Network::Main
+            .activation_height(NetworkUpgrade::Nu8)
+            .expect("nu8")
+            .into()
+    }
+
+    /// A v7 transaction with one legacy output and then one post-quantum output paying `value` to
+    /// `address`, its index after the legacy one.
+    pub(crate) fn transaction_paying_pq(address: &str, value: u64) -> Transaction {
+        let Some(zcash_keys::address::Address::Unified(ua)) =
+            zcash_keys::address::Address::decode(&Network::Main, address)
+        else {
+            panic!("not a unified address: {address}");
+        };
+        let receiver = ua.pq_p2sh().expect("pq receiver");
+        let pq_output = pq::Output::new(
+            Zatoshis::const_from_u64(value),
+            pq::Scheme::from_byte(receiver.scheme().to_u8()),
+            pq::Commitment::from_bytes(*receiver.commitment()),
+        );
+        let legacy = TxOut::new(
+            Zatoshis::const_from_u64(1_000),
+            TransparentAddress::PublicKeyHash([1; 20]).script().into(),
+        );
+        let funding = TxIn::from_parts(OutPoint::new([7; 32], 0), empty_script(), u32::MAX);
+        let bundle = Bundle::from_parts(
+            vec![funding],
+            vec![legacy],
+            vec![],
+            vec![pq_output],
+            Authorized,
+        );
+        v7_transaction(bundle, value + 1_000 + 10_000)
+    }
+
+    /// A v7 transaction whose only input is a post-quantum one spending `(txid, index)`.
+    pub(crate) fn transaction_spending_pq(txid: &[u8], index: u32, value: u64) -> Transaction {
+        spending_pq(txid, index, value, value - 10_000, vec![])
+    }
+
+    /// The post-quantum coin `(txid, index)` worth `value` spent: `paid` to a foreign legacy
+    /// address, then `pq_outputs`; what is left is the fee.
+    fn spending_pq(
+        txid: &[u8],
+        index: u32,
+        value: u64,
+        paid: u64,
+        pq_outputs: Vec<pq::Output<Zatoshis>>,
+    ) -> Transaction {
+        let txid: [u8; 32] = txid.try_into().expect("txid");
+        let input =
+            pq::Input::new(OutPoint::new(txid, index), empty_script(), u32::MAX).expect("pq input");
+        let paid = TxOut::new(
+            Zatoshis::const_from_u64(paid),
+            TransparentAddress::PublicKeyHash([2; 20]).script().into(),
+        );
+        let bundle = Bundle::from_parts(vec![], vec![paid], vec![input], pq_outputs, Authorized);
+        v7_transaction(bundle, value)
+    }
+
+    pub(crate) fn empty_script() -> TransparentScript {
+        TransparentScript(zcash_script::script::Code(vec![]))
+    }
+
+    fn v7_transaction(bundle: Bundle<Authorized, Zatoshis>, input_value: u64) -> Transaction {
+        let output_value: u64 = bundle
+            .outputs_with_index()
+            .map(|(_, output)| output.value().into_u64())
+            .sum();
+        TransactionData::from_parts_v7_balanced(
+            BranchId::Nu8,
+            0,
+            (nu8() + 1_000).into(),
+            ZatBalance::const_from_i64((input_value - output_value) as i64),
+            |_| Some(Zatoshis::const_from_u64(input_value)),
+            Zatoshis::ZERO,
+            Some(bundle),
+            None,
+            None,
+            None,
+        )
+        .expect("balanced")
+        .freeze()
+        .expect("freeze")
+    }
+
+    /// A phrase account born before NU8 whose every pool is synced to `seam`, and its PQ row.
+    async fn pq_account(connection: &mut SqliteConnection, seam: u32) -> (u32, (u32, String)) {
+        let account = restore(connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        assert!(get_birth_height(connection, account).await.expect("birth") < nu8());
+        synced_to(connection, account, seam).await;
+        let row = transparent_address_row(connection, account, PQ_SCOPE, 0)
+            .await
+            .expect("row")
+            .expect("pq row");
+        (account, row)
+    }
+
+    async fn pq_history_sync_on(
+        connection: &mut SqliteConnection,
+        server: &ScriptedServer,
+        url: &str,
+        account: u32,
+    ) -> Result<()> {
+        let mut client: Client = Box::new(server.clone());
+        let (_cancel, mut rx_cancel) = broadcast::channel(1);
+        pq_history_sync(
+            &Network::Main,
+            connection,
+            &mut client,
+            url,
+            &[account],
+            &public(),
+            &mut rx_cancel,
+        )
+        .await
+    }
+
+    async fn pq_notes(connection: &mut SqliteConnection) -> Vec<(u8, i64, u32, Vec<u8>)> {
+        sqlx::query_as("SELECT pool, value, taddress, nullifier FROM notes ORDER BY id_note")
+            .fetch_all(connection)
+            .await
+            .expect("notes")
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_account_born_before_nu8_walks_from_nu8_and_moves_the_marker() {
+        let mut connection = memory_db().await;
+        let seam = nu8() + 2_000;
+        let (account, row) = pq_account(&mut connection, seam).await;
+        let paying = transaction_paying_pq(&row.1, 50_000);
+        let paying_txid = paying.txid().as_ref().to_vec();
+        let spending = transaction_spending_pq(&paying_txid, 1, 50_000);
+        let server = ScriptedServer::default();
+        server.always(
+            &row.1,
+            Reply::Sends(vec![(nu8() + 10, paying), (nu8() + 20, spending)]),
+        );
+
+        pq_history_sync_on(&mut connection, &server, "pq-walk", account)
+            .await
+            .expect("sync");
+
+        assert_eq!(server.ranges_for(&row.1), vec![(nu8(), seam)]);
+        assert_eq!(
+            transparent_backfilled_height(&mut connection, row.0)
+                .await
+                .expect("marker"),
+            Some(seam)
+        );
+        let mut outpoint = paying_txid;
+        outpoint.extend_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            pq_notes(&mut connection).await,
+            vec![(0, 50_000, row.0, outpoint)]
+        );
+        let spends: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spends")
+            .fetch_one(&mut connection)
+            .await
+            .expect("spends");
+        assert_eq!(spends, 1);
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_covered_address_asks_only_past_its_marker() {
+        let mut connection = memory_db().await;
+        let seam = nu8() + 2_000;
+        let (account, row) = pq_account(&mut connection, seam).await;
+        let server = ScriptedServer::default();
+        pq_history_sync_on(&mut connection, &server, "pq-again", account)
+            .await
+            .expect("first");
+        synced_to(&mut connection, account, seam + 100).await;
+
+        pq_history_sync_on(&mut connection, &server, "pq-again", account)
+            .await
+            .expect("second");
+
+        assert_eq!(
+            server.ranges_for(&row.1),
+            vec![(nu8(), seam), (seam + 1, seam + 100)]
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_coin_below_nu8_is_rejected_and_the_marker_stays() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let server = ScriptedServer::default();
+        server.always(
+            &row.1,
+            Reply::Sends(vec![(nu8() - 1, transaction_paying_pq(&row.1, 50_000))]),
+        );
+
+        let result = pq_history_sync_on(&mut connection, &server, "pq-early", account).await;
+
+        assert!(result.is_err());
+        assert!(pq_notes(&mut connection).await.is_empty());
+        assert_eq!(
+            transparent_backfilled_height(&mut connection, row.0)
+                .await
+                .expect("marker"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_coin_of_another_receiver_is_not_stored() {
+        let mut connection = memory_db().await;
+        let seam = nu8() + 2_000;
+        let (account, row) = pq_account(&mut connection, seam).await;
+        let other = crate::pq::derive_address(
+            &Network::Main,
+            &crate::account::seed_from_phrase(TEST_PHRASE, "")
+                .expect("seed")
+                .as_slice(),
+            1,
+        )
+        .expect("derive")
+        .expect("nu8");
+        let server = ScriptedServer::default();
+        server.always(
+            &row.1,
+            Reply::Sends(vec![(nu8() + 10, transaction_paying_pq(&other, 50_000))]),
+        );
+
+        pq_history_sync_on(&mut connection, &server, "pq-other", account)
+            .await
+            .expect("sync");
+
+        assert!(pq_notes(&mut connection).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_invalid_argument_flags_the_server_and_leaves_the_marker() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let server = ScriptedServer::default();
+        server.always(&row.1, Reply::Refuses);
+        let url = "pq-refusing";
+        assert!(crate::pq::history_available(url));
+
+        pq_history_sync_on(&mut connection, &server, url, account)
+            .await
+            .expect("a refusal is no sync failure");
+
+        assert!(!crate::pq::history_available(url));
+        assert_eq!(
+            transparent_backfilled_height(&mut connection, row.0)
+                .await
+                .expect("marker"),
+            None
+        );
+        let asked = server.ranges_for(&row.1).len();
+        pq_history_sync_on(&mut connection, &server, url, account)
+            .await
+            .expect("skipped");
+        assert_eq!(server.ranges_for(&row.1).len(), asked);
+        assert!(crate::pq::history_available("pq-another-server"));
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_invalid_argument_from_a_block_time_read_fails_the_sync_and_sets_no_flag(
+    ) {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let server = ScriptedServer::default();
+        server.always(
+            &row.1,
+            Reply::Sends(vec![(nu8() + 10, transaction_paying_pq(&row.1, 50_000))]),
+        );
+        server.blocks_refuse.store(true, Ordering::SeqCst);
+        let url = "pq-block-time-refused";
+
+        let failed = pq_history_sync_on(&mut connection, &server, url, account).await;
+        let flagged = !crate::pq::history_available(url);
+        let asked = server.ranges_for(&row.1).len();
+        server.blocks_refuse.store(false, Ordering::SeqCst);
+        pq_history_sync_on(&mut connection, &server, url, account)
+            .await
+            .expect("recovered");
+
+        assert!(failed.is_err());
+        assert!(!flagged);
+        assert!(server.ranges_for(&row.1).len() > asked);
+        assert_eq!(pq_notes(&mut connection).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_status_ending_the_history_stream_flags_only_a_refusal() {
+        let mut outcomes = vec![];
+        for (code, url) in [
+            (tonic::Code::InvalidArgument, "pq-stream-refused"),
+            (tonic::Code::Unavailable, "pq-stream-unavailable"),
+        ] {
+            let mut connection = memory_db().await;
+            let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+            let server = ScriptedServer::default();
+            server.always(&row.1, Reply::EndsStreamWith(code));
+
+            let synced = pq_history_sync_on(&mut connection, &server, url, account).await;
+            let marker = transparent_backfilled_height(&mut connection, row.0)
+                .await
+                .expect("marker");
+            outcomes.push((synced.is_ok(), crate::pq::history_available(url), marker));
+        }
+
+        assert_eq!(outcomes, vec![(true, false, None), (false, true, None)]);
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_after_reset_server_asks_again() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let server = ScriptedServer::default();
+        server.always(&row.1, Reply::Refuses);
+        let url = "pq-reset";
+        pq_history_sync_on(&mut connection, &server, url, account)
+            .await
+            .expect("refused");
+        assert!(!crate::pq::history_available(url));
+        server.always(&row.1, Reply::Empty);
+
+        crate::pq::reset_server(url);
+        pq_history_sync_on(&mut connection, &server, url, account)
+            .await
+            .expect("answered");
+
+        assert!(crate::pq::history_available(url));
+        assert_eq!(
+            transparent_backfilled_height(&mut connection, row.0)
+                .await
+                .expect("marker"),
+            Some(nu8() + 2_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_ingest_and_deliver_drops_send_returns_no_reservation_holds() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        sqlx::query(
+            "INSERT INTO pending_send_returns(account, owner_txid, txid, pool, value)
+            VALUES (?1, x'01', x'01', 1, 30000)",
+        )
+        .bind(account)
+        .execute(&mut connection)
+        .await
+        .expect("send return");
+        let server = ScriptedServer::default();
+        server.always(&row.1, Reply::Empty);
+
+        finish_ingest_and_deliver_on(&mut connection, &server, account).await;
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_send_returns")
+            .fetch_one(&mut connection)
+            .await
+            .expect("count");
+        assert_eq!(rows, 0);
+    }
+
+    async fn finish_ingest_and_deliver_on(
+        connection: &mut SqliteConnection,
+        server: &ScriptedServer,
+        account: u32,
+    ) -> Vec<crate::api::account::Tx> {
+        let mut client: Client = Box::new(server.clone());
+        let (_cancel, mut rx_cancel) = broadcast::channel(1);
+        finish_ingest_and_deliver(
+            &Network::Main,
+            connection,
+            &mut client,
+            "pq-details",
+            &[account],
+            nu8() + 2_000,
+            false,
+            &mut public(),
+            0,
+            &mut rx_cancel,
+        )
+        .await
+        .expect("sync");
+        crate::db::fetch_txs(connection, account)
+            .await
+            .expect("history")
+    }
+
+    /// What earlier passes left of `txid`: its row, summarised at `value` with details done.
+    async fn summarised(
+        connection: &mut SqliteConnection,
+        account: u32,
+        txid: &[u8],
+        value: i64,
+    ) -> u32 {
+        sqlx::query_scalar(
+            "INSERT INTO transactions(account, txid, height, time, value, details)
+            VALUES (?1, ?2, ?3, 0, ?4, TRUE) RETURNING id_tx",
+        )
+        .bind(account)
+        .bind(txid)
+        .bind(nu8() + 20)
+        .bind(value)
+        .fetch_one(connection)
+        .await
+        .expect("summarised transaction")
+    }
+
+    fn history_of<'a>(
+        txs: &'a [crate::api::account::Tx],
+        txid: &[u8],
+    ) -> &'a crate::api::account::Tx {
+        txs.iter()
+            .find(|tx| tx.txid == txid)
+            .expect("in the history")
+    }
+
+    fn pool_sum(tx: &crate::api::account::Tx) -> i64 {
+        tx.pool_values.iter().map(|(_, value)| value).sum()
+    }
+
+    #[tokio::test]
+    async fn finish_ingest_and_deliver_pq_spend_of_a_summarised_shielding_redoes_its_value() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let paying = transaction_paying_pq(&row.1, 100_000);
+        let paying_txid = paying.txid().as_ref().to_vec();
+        let shielding = transaction_spending_pq(&paying_txid, 1, 100_000);
+        let shielding_txid = shielding.txid().as_ref().to_vec();
+        let id_tx = summarised(&mut connection, account, &shielding_txid, 88_000).await;
+        sqlx::query(
+            "INSERT INTO notes(height, account, pool, nullifier, tx, value)
+            VALUES (?1, ?2, 3, x'AA', ?3, 88000)",
+        )
+        .bind(nu8() + 20)
+        .bind(account)
+        .bind(id_tx)
+        .execute(&mut connection)
+        .await
+        .expect("ironwood credit");
+        let server = ScriptedServer::default();
+        server.always(
+            &row.1,
+            Reply::Sends(vec![(nu8() + 10, paying), (nu8() + 20, shielding)]),
+        );
+
+        let txs = finish_ingest_and_deliver_on(&mut connection, &server, account).await;
+
+        let shielded = history_of(&txs, &shielding_txid);
+        let received = history_of(&txs, &paying_txid);
+        assert_eq!((shielded.value, pool_sum(shielded)), (-12_000, -12_000));
+        assert_eq!((received.value, pool_sum(received)), (100_000, 100_000));
+    }
+
+    #[tokio::test]
+    async fn finish_ingest_and_deliver_pq_change_of_a_summarised_send_redoes_its_value() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let transfer = transaction_paying_pq(&row.1, 98_000);
+        let txid = transfer.txid().as_ref().to_vec();
+        let id_tx = summarised(&mut connection, account, &txid, -100_000).await;
+        let funding = crate::keys::outpoint_bytes(&OutPoint::new([7; 32], 0));
+        sqlx::query(
+            "INSERT INTO notes(id_note, height, account, pool, nullifier, tx, value)
+            VALUES (77, ?1, ?2, 0, ?3, 0, 100000)",
+        )
+        .bind(nu8())
+        .bind(account)
+        .bind(funding)
+        .execute(&mut connection)
+        .await
+        .expect("own transparent coin");
+        sqlx::query(
+            "INSERT INTO spends(id_note, account, pool, tx, height, value)
+            VALUES (77, ?1, 0, ?2, ?3, -100000)",
+        )
+        .bind(account)
+        .bind(id_tx)
+        .bind(nu8() + 20)
+        .execute(&mut connection)
+        .await
+        .expect("its spend");
+        let server = ScriptedServer::default();
+        server.always(&row.1, Reply::Sends(vec![(nu8() + 20, transfer)]));
+
+        let txs = finish_ingest_and_deliver_on(&mut connection, &server, account).await;
+
+        let transfer = history_of(&txs, &txid);
+        assert_eq!((transfer.value, pool_sum(transfer)), (-2_000, -2_000));
+    }
+
+    #[tokio::test]
+    async fn finish_ingest_and_deliver_pq_spend_with_pq_change_is_one_outgoing_payment() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let paying = transaction_paying_pq(&row.1, 1_000_000);
+        let change =
+            crate::pq::output_to(&Network::Main, &row.1, Zatoshis::const_from_u64(690_000))
+                .expect("change");
+        let payment = spending_pq(paying.txid().as_ref(), 1, 1_000_000, 300_000, vec![change]);
+        let txid = payment.txid().as_ref().to_vec();
+        let server = ScriptedServer::default();
+        server.always(
+            &row.1,
+            Reply::Sends(vec![(nu8() + 10, paying), (nu8() + 20, payment)]),
+        );
+
+        let txs = finish_ingest_and_deliver_on(&mut connection, &server, account).await;
+
+        let payment = history_of(&txs, &txid);
+        assert_eq!(payment.value, -310_000);
+        assert_eq!(payment.tpe, Some(2));
+        assert!(!payment.is_change);
+        assert_eq!(
+            payment.recipient,
+            Some(TransparentAddress::PublicKeyHash([2; 20]).encode(&Network::Main))
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_history_sync_other_server_failure_fails_the_sync_and_sets_no_flag() {
+        let mut connection = memory_db().await;
+        let (account, row) = pq_account(&mut connection, nu8() + 2_000).await;
+        let server = ScriptedServer::default();
+        server.always(&row.1, Reply::Fail);
+        let url = "pq-failing";
+
+        let result = pq_history_sync_on(&mut connection, &server, url, account).await;
+
+        assert!(result.is_err());
+        assert!(crate::pq::history_available(url));
+    }
+}
+
+#[cfg(test)]
+mod private_pass_tests {
+    use hyper::Response;
+    use zakura_pir_client::transparent::testing::service::{synthetic, ShardSpec};
+    use zakura_pir_protocol::transparent::events::{ReceiveEvent, TransparentEvent};
+    use zakura_pir_protocol::transparent::filter::BlockHash;
+
+    use super::*;
+    use crate::account::refresh_ephemeral_addresses;
+    use crate::account::tests::{restore, TEST_PHRASE};
+    use crate::api::account::list_tx_history;
+    use crate::api::pay::DEFAULT_CONFIRMATIONS;
+    use crate::api::sqlite_log::describe;
+    use crate::api::sync::LOCK_TEST_SERIAL;
+    use crate::details::MissingReason;
+    use crate::net::pir::{LookupFailure, PirMode};
+    use crate::net::transparent_pir::testing::{key, receive, spend, tail, World, START};
+    use crate::pay::delivery::tests::reserve_kept;
+    use crate::pay::plan::tests::transparent_only_tprv;
+    use crate::pay::plan_tests::{streamed_time, Asked, LookupReply};
+    use crate::pay::reserve::parse_transaction;
+    use crate::pay::reserve::tests::{insert_note_in_pool, nu6_3_transaction, spend_transaction};
+    use crate::sync::tests::{empty_script, transaction_paying, transaction_spending};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zcash_protocol::value::Zatoshis;
+    use zcash_transparent::bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut};
+
+    const END: u32 = START + 99;
+    const RECEIVED: [u8; 32] = [1; 32];
+    const SPENT: [u8; 32] = [2; 32];
+    const GAP: WalkExtent = WalkExtent::GapLimit(20);
+    const PARENT: [u8; 32] = [5; 32];
+    const CHILD: [u8; 32] = [6; 32];
+    const TEX: &str = "tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte";
+
+    /// A wallet born at `START` and what its server and the search server know.
+    struct Wallet {
+        world: World,
+        account: u32,
+        row: (u32, String),
+        receiver: TransparentReceiver,
+    }
+
+    impl Wallet {
+        async fn new(mode: PirMode) -> Self {
+            Self::of(TEST_PHRASE, mode).await
+        }
+
+        async fn of(phrase_or_key: &str, mode: PirMode) -> Self {
+            let mut world = World::new(END, vec![]).await;
+            world.set_mode(mode);
+            let mut connection = world.coin.get_connection().await.expect("connection");
+            let account = restore(&mut connection, phrase_or_key, 0, None)
+                .await
+                .expect("restore");
+            sqlx::query("UPDATE accounts SET birth = ?")
+                .bind(START)
+                .execute(&mut *connection)
+                .await
+                .expect("birth");
+            let row = transparent_address_row(&mut connection, account, 0, 0)
+                .await
+                .expect("row")
+                .expect("address");
+            let receiver = stored_receiver(&Network::Main, &row.1).expect("receiver");
+            let wallet = Self {
+                world,
+                account,
+                row,
+                receiver,
+            };
+            wallet.synced_to(START - 1).await;
+            wallet.publish(END, vec![]);
+            wallet
+        }
+
+        /// The search server has `events` of the wallet's address, blocks through `end`.
+        fn publish(&self, end: u32, events: Vec<TransparentEvent>) {
+            let events = events.into_iter().map(|event| (self.receiver, event));
+            self.publish_for(end, events.collect());
+        }
+
+        fn publish_for(&self, end: u32, events: Vec<(TransparentReceiver, TransparentEvent)>) {
+            let events = events
+                .into_iter()
+                .map(|(receiver, event)| (key(&receiver), event))
+                .collect();
+            self.world.publish(tail(end, events));
+            self.world.lwd.answer_block(end, streamed_time(end));
+        }
+
+        /// 50 000 received at `START + 10` and spent at `START + 20`.
+        async fn with_history(mode: PirMode) -> Self {
+            let wallet = Self::new(mode).await;
+            wallet.publish(END, history());
+            wallet
+        }
+
+        async fn connection(&self) -> PoolConnection<Sqlite> {
+            self.world.coin.get_connection().await.expect("connection")
+        }
+
+        async fn synced_to(&self, height: u32) {
+            sqlx::query("UPDATE sync_heights SET height = ?")
+                .bind(height)
+                .execute(&mut *self.connection().await)
+                .await
+                .expect("sync heights");
+        }
+
+        async fn pass(&self, tip: u32) -> Result<u32> {
+            self.pass_with(tip, &mut Lookups::new(&self.world.coin, None))
+                .await
+        }
+
+        async fn pass_with(&self, tip: u32, lookups: &mut Lookups) -> Result<u32> {
+            let (tx_progress, mut rx_progress) = channel(1);
+            tokio::spawn(async move { while rx_progress.recv().await.is_some() {} });
+            let (tx_cancel, _rx_cancel) = broadcast::channel(1);
+            run_pass(
+                &self.world.coin,
+                &mut *self.connection().await,
+                &mut self.world.lwd.client(),
+                &[self.account],
+                tip,
+                1_000,
+                100,
+                false,
+                lookups,
+                &tx_progress,
+                &tx_cancel,
+                None,
+            )
+            .await
+        }
+
+        /// Height, value, time and fee of every transaction, with what it received and spent.
+        async fn history(&self) -> Vec<(Vec<u8>, u32, u32, i64, i64, i64)> {
+            sqlx::query_as(
+                "SELECT txid, height, time, fee,
+                    (SELECT COALESCE(SUM(value), 0) FROM notes WHERE tx = id_tx),
+                    (SELECT COALESCE(SUM(value), 0) FROM spends WHERE tx = id_tx)
+                FROM transactions ORDER BY height",
+            )
+            .fetch_all(&mut *self.connection().await)
+            .await
+            .expect("history")
+        }
+
+        async fn heights(&self) -> Vec<u32> {
+            sqlx::query_scalar("SELECT DISTINCT height FROM sync_heights ORDER BY height")
+                .fetch_all(&mut *self.connection().await)
+                .await
+                .expect("heights")
+        }
+
+        /// The address at `dindex` of `scope`, whether the wallet watches it already or not.
+        async fn derived(&self, scope: u32, dindex: u32) -> TransparentReceiver {
+            let mut connection = self.connection().await;
+            let keys = select_account_transparent(&mut connection, self.account, 0)
+                .await
+                .expect("keys");
+            let xvk = keys.xvk.expect("viewing key");
+            let (_, address) =
+                derive_transparent_address(&xvk, scope, dindex, false).expect("address");
+            TransparentReceiver::Legacy(address)
+        }
+
+        async fn discover(&self, extent: WalkExtent, tip: u32) -> Result<u32> {
+            self.discover_with(extent, tip, 4).await
+        }
+
+        async fn discover_with(
+            &self,
+            extent: WalkExtent,
+            tip: u32,
+            concurrency: u32,
+        ) -> Result<u32> {
+            let mut lookups = Lookups::new(&self.world.coin, None);
+            walk_transparent_addresses(
+                &Network::Main,
+                &mut *self.connection().await,
+                &mut self.world.lwd.client(),
+                self.account,
+                tip,
+                extent,
+                concurrency,
+                |_| {},
+                CancellationToken::new(),
+                &mut lookups,
+            )
+            .await
+        }
+
+        /// Scope, index and use of every stored address the account hands out.
+        async fn addresses(&self) -> Vec<(u32, u32, bool)> {
+            sqlx::query_as(
+                "SELECT scope, dindex, seen_used FROM transparent_address_accounts
+                WHERE scope < 2 ORDER BY scope, dindex",
+            )
+            .fetch_all(&mut *self.connection().await)
+            .await
+            .expect("addresses")
+        }
+
+        async fn certified(&self) -> bool {
+            crate::db::read_transparent_coverage(&mut *self.connection().await, self.account)
+                .await
+                .expect("coverage")
+                .certified
+        }
+
+        /// The first step of a payment to `TEX` over the ephemeral address 0 is mined at
+        /// `START + 10`; the second one can be until `expiry`.
+        async fn pays_tex(&self, expiry: u32) {
+            self.pays_tex_by([&PARENT, &CHILD], expiry).await;
+        }
+
+        async fn pays_tex_by(&self, [parent, child]: [&[u8]; 2], expiry: u32) {
+            let mut connection = self.connection().await;
+            refresh_ephemeral_addresses(&Network::Main, &mut connection, self.account)
+                .await
+                .expect("ephemeral addresses");
+            insert_note_in_pool(&mut connection, self.account, &[8], 70_000, START - 1, 1).await;
+            let statements = [
+                "INSERT INTO transactions(account, txid, height, time) VALUES (?1, ?2, ?3, 0)",
+                "INSERT INTO spends(id_note, account, pool, tx, height, value)
+                SELECT n.id_note, ?1, 1, t.id_tx, ?3, -n.value FROM notes n, transactions t
+                WHERE n.nullifier = x'08' AND t.txid = ?2",
+                "INSERT INTO zip320_payments(account, parent_txid, child_txid, vout, recipient,
+                    ephemeral_index, amount, fee, expiry, state)
+                SELECT ?1, ?2, ?4, 0, ?5, 0, 50000, 10000, ?6, 'pending' WHERE ?3 > 0",
+            ];
+            for statement in statements {
+                sqlx::query(statement)
+                    .bind(self.account)
+                    .bind(parent)
+                    .bind(START + 10)
+                    .bind(child)
+                    .bind(TEX)
+                    .bind(expiry)
+                    .execute(&mut *connection)
+                    .await
+                    .expect("payment");
+            }
+            drop(connection);
+            self.synced_to(START + 10).await;
+        }
+
+        /// What the passes wrote down, apart from what only a request for the details tells.
+        async fn tables(&self) -> Vec<String> {
+            let mut connection = self.connection().await;
+            let mut rows = vec![];
+            for table in [
+                "SELECT json_array(hex(txid), height, time) FROM transactions ORDER BY height",
+                "SELECT json_array(height, pool, taddress, hex(nullifier), value, coinbase)
+                FROM notes ORDER BY height",
+                "SELECT json_array(s.height, s.pool, s.value, n.height) FROM spends s
+                JOIN notes n USING (id_note) ORDER BY s.height",
+                "SELECT json_array(pool, height) FROM sync_heights ORDER BY pool",
+                "SELECT json_array(backfilled_height, seen_used) FROM transparent_address_accounts
+                WHERE scope = 0 ORDER BY dindex",
+            ] {
+                let table: Vec<String> = sqlx::query_scalar(table)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .expect("table");
+                rows.extend(table);
+            }
+            rows
+        }
+
+        async fn payment_state(&self) -> String {
+            sqlx::query_scalar("SELECT state FROM zip320_payments")
+                .fetch_one(&mut *self.connection().await)
+                .await
+                .expect("payment")
+        }
+
+        async fn listed(&self) -> Vec<crate::api::account::Tx> {
+            let coin = Coin {
+                account: self.account,
+                ..self.world.coin.clone()
+            };
+            list_tx_history(&coin).await.expect("history")
+        }
+
+        async fn marker(&self, id_taddress: u32) -> Option<u32> {
+            transparent_backfilled_height(&mut *self.connection().await, id_taddress)
+                .await
+                .expect("marker")
+        }
+
+        /// A signed send the server has not accepted yet.
+        async fn kept_send(&self) -> Vec<u8> {
+            let (raw, inputs) = spend_transaction(&[7], END + 60);
+            let mut connection = self.connection().await;
+            insert_note_in_pool(
+                &mut connection,
+                self.account,
+                &inputs[0],
+                50_000,
+                START - 1,
+                1,
+            )
+            .await;
+            reserve_kept(&mut connection, &raw).await;
+            raw
+        }
+    }
+
+    fn history() -> Vec<TransparentEvent> {
+        vec![
+            receive(START + 10, RECEIVED, 50_000),
+            spend(START + 20, SPENT, RECEIVED),
+        ]
+    }
+
+    fn failure(result: Result<u32>) -> LookupFailure {
+        let error = result.expect_err("the pass fails");
+        // The bridge reads the tag there and nowhere else.
+        assert!(describe(&error).starts_with("[private-lookup:"));
+        error
+            .downcast_ref::<PrivateLookupFailed>()
+            .unwrap_or_else(|| panic!("not a private lookup failure: {error:#}"))
+            .kind
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_mode_finds_the_history_and_asks_the_wallets_server_nothing() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+
+        let reached = wallet.pass(END).await.expect("pass");
+
+        assert_eq!(reached, END);
+        assert_eq!(
+            wallet.history().await,
+            [
+                (
+                    RECEIVED.to_vec(),
+                    START + 10,
+                    streamed_time(START + 10),
+                    1_000,
+                    50_000,
+                    0
+                ),
+                (
+                    SPENT.to_vec(),
+                    START + 20,
+                    streamed_time(START + 20),
+                    2_000,
+                    0,
+                    -50_000
+                ),
+            ]
+        );
+        assert_eq!(wallet.heights().await, [END]);
+        assert_eq!(wallet.marker(wallet.row.0).await, Some(END));
+        assert_eq!(wallet.world.lwd.asked(), []);
+    }
+
+    #[tokio::test]
+    async fn run_pass_failed_private_lookup_is_never_replaced_by_a_public_one() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        type Fault = fn(&str, &mut Response<Vec<u8>>);
+        let faults: [(LookupFailure, Fault); 4] = [
+            (LookupFailure::Busy, |_, reply| {
+                *reply.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE
+            }),
+            (LookupFailure::Unreachable, |_, reply| {
+                *reply.status_mut() = hyper::StatusCode::NOT_FOUND
+            }),
+            (LookupFailure::Unreadable, |_, reply| {
+                *reply.body_mut() = b"<html>".to_vec()
+            }),
+            (LookupFailure::UpdateNeeded, |path, reply| {
+                if path.ends_with("/init") {
+                    *reply.body_mut() = String::from_utf8_lossy(reply.body())
+                        .replace("\"schema\":\"", "\"schema\":\"next-")
+                        .into_bytes()
+                }
+            }),
+        ];
+        let wallet = Wallet::with_history(PirMode::On).await;
+        for (kind, fault) in faults {
+            wallet.world.fail(fault);
+            for _ in 0..2 {
+                assert_eq!(failure(wallet.pass(END).await), kind);
+            }
+            assert_eq!(wallet.world.lwd.asked(), [], "{kind:?}");
+            assert_eq!(wallet.heights().await, [START - 1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_pass_search_server_a_few_blocks_behind_stops_there_and_the_next_pass_goes_on() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.world.follow(END + 2, synthetic);
+
+        let reached = wallet.pass(END + 2).await.expect("first");
+
+        assert_eq!(reached, END);
+        assert_eq!(wallet.heights().await, [END]);
+        let events = [history(), vec![receive(END + 1, [3; 32], 9)]].concat();
+        wallet.publish(END + 2, events);
+        assert_eq!(wallet.pass(END + 2).await.expect("second"), END + 2);
+        assert_eq!(wallet.heights().await, [END + 2]);
+        assert_eq!(wallet.history().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn run_pass_search_server_far_behind_fails_and_moves_nothing() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.world.follow(END + 50, synthetic);
+
+        assert_eq!(failure(wallet.pass(END + 50).await), LookupFailure::Behind);
+
+        assert_eq!(wallet.heights().await, [START - 1]);
+    }
+
+    #[tokio::test]
+    async fn run_pass_failed_private_lookup_still_repairs_a_broken_off_pass_and_resends() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        let raw = wallet.kept_send().await;
+        sqlx::query("UPDATE sync_heights SET height = ? WHERE pool = 0")
+            .bind(START + 50)
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("pool ahead");
+        wallet
+            .world
+            .fail(|_, reply| *reply.status_mut() = hyper::StatusCode::BAD_GATEWAY);
+
+        assert_eq!(failure(wallet.pass(END).await), LookupFailure::Unreachable);
+
+        assert_eq!(wallet.heights().await, [START - 1]);
+        assert_eq!(wallet.world.lwd.posted(), [raw]);
+    }
+
+    #[tokio::test]
+    async fn run_pass_at_a_still_tip_still_resends() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.publish(END, vec![receive(START + 10, RECEIVED, 50_000)]);
+        wallet.pass(END).await.expect("first");
+        wallet.world.requests();
+        let raw = wallet.kept_send().await;
+
+        wallet.pass(END).await.expect("second");
+
+        assert_eq!(wallet.world.lwd.posted(), [raw]);
+        assert_eq!(wallet.world.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_details_that_failed_are_reported_and_asked_for_again() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.pass(END).await.expect("the pass is whole");
+        wallet.world.requests();
+
+        wallet.pass(END).await.expect("the pass is whole");
+
+        assert!(wallet.world.requests() > 0);
+        assert_eq!(wallet.world.lwd.asked(), []);
+        let reasons: Vec<_> = wallet
+            .listed()
+            .await
+            .into_iter()
+            .map(|tx| (tx.txid, tx.missing_details))
+            .collect();
+        let expected = [
+            (SPENT.to_vec(), Some(MissingReason::Failed)),
+            (RECEIVED.to_vec(), None),
+        ];
+        assert_eq!(reasons, expected);
+    }
+
+    #[tokio::test]
+    async fn run_pass_with_consent_asks_in_public_and_the_search_server_nothing() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
+        let consent = wallet.world.coin.private_lookup.consent();
+        wallet.world.requests();
+
+        let mut lookups = Lookups::new(&wallet.world.coin, consent);
+        wallet.pass_with(END, &mut lookups).await.expect("pass");
+
+        assert_eq!(wallet.world.requests(), 0);
+        let asked = wallet.world.lwd.asked();
+        assert!(asked.contains(&Asked::Address(wallet.row.1.clone())));
+        assert!(!asked.iter().any(|a| matches!(a, Asked::Transaction(_))));
+    }
+
+    #[tokio::test]
+    async fn run_pass_cancelled_before_a_step_listens_asks_for_no_address() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        for mode in [PirMode::Off, PirMode::On] {
+            let wallet = Wallet::with_history(mode).await;
+            let coin = &wallet.world.coin;
+            wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
+
+            let mut lookups = Lookups::new(coin, coin.private_lookup.consent());
+            lookups.cancel = CancellationToken::new();
+            lookups.cancel.cancel();
+            let error = wallet.pass_with(END, &mut lookups).await.expect_err("pass");
+
+            assert_eq!(error.to_string(), "sync cancelled", "{mode:?}");
+            assert_eq!(wallet.world.lwd.asked(), [], "{mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_pass_with_consent_leaves_missing_details_to_a_private_pass() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.pass(END).await.expect("first");
+        sqlx::query("UPDATE transactions SET details = FALSE")
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("details");
+        wallet.world.requests();
+        let coin = &wallet.world.coin;
+
+        let mut lookups = Lookups::new(coin, coin.private_lookup.consent());
+        wallet.pass_with(END, &mut lookups).await.expect("pass");
+        assert_eq!(wallet.world.requests(), 0);
+        let asked = wallet.world.lwd.asked();
+        assert!(!asked.iter().any(|a| matches!(a, Asked::Transaction(_))));
+
+        wallet.pass(END).await.expect("a private pass");
+        assert!(wallet.world.requests() > 0);
+    }
+
+    #[tokio::test]
+    async fn run_pass_with_consent_tex_payment_mined_unseen_is_listed_whole() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        let TransparentReceiver::Legacy(ephemeral) = wallet.derived(2, 0).await else {
+            panic!("a legacy address");
+        };
+        let ephemeral = ephemeral.encode(&Network::Main);
+        let parent = transaction_paying(&ephemeral, 60_000);
+        let child = transaction_spending(parent.txid().as_ref(), 0);
+        wallet
+            .pays_tex_by([parent.txid().as_ref(), child.txid().as_ref()], START + 50)
+            .await;
+        sqlx::query(
+            "UPDATE transparent_address_accounts SET next_check_time = unixepoch()
+            WHERE scope = 2 AND dindex = 0",
+        )
+        .execute(&mut *wallet.connection().await)
+        .await
+        .expect("the check is due");
+        let steps = [(START + 10, &parent), (START + 20, &child)];
+        let steps = steps.map(|(height, step)| {
+            let mut raw = vec![];
+            step.write(&mut raw).expect("write");
+            (height, raw)
+        });
+        let coin = &wallet.world.coin;
+        wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
+        wallet
+            .world
+            .lwd
+            .answer_addresses(&ephemeral, steps.to_vec());
+
+        let mut lookups = Lookups::new(coin, coin.private_lookup.consent());
+        wallet.pass_with(END, &mut lookups).await.expect("pass");
+
+        let [payment] = &wallet.listed().await[..] else {
+            panic!("one payment");
+        };
+        assert_eq!((payment.value, payment.fee), (-70_000, 10_000));
+        assert_eq!(payment.recipient.as_deref(), Some(TEX));
+        assert_eq!(payment.missing_details, None);
+        assert_eq!(wallet.world.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_pass_consent_from_before_a_setting_change_asks_nothing_in_public() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        let coin = &wallet.world.coin;
+        let mut lookups = Lookups::new(coin, coin.private_lookup.consent());
+        coin.clone()
+            .set_private_lookup(PirMode::On, wallet.world.url.clone())
+            .expect("setting");
+
+        let result = wallet.pass_with(END, &mut lookups).await;
+
+        assert!(result.is_err());
+        assert_eq!(wallet.world.lwd.asked(), []);
+    }
+
+    #[tokio::test]
+    async fn run_pass_wallets_server_without_the_tip_fails_as_itself() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.world.lwd.lose_anchor(END);
+
+        let error = wallet.pass(END).await.expect_err("no block");
+
+        assert!(!error.is::<PrivateLookupFailed>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn transparent_sync_chain_that_left_the_private_answer_is_not_written_down() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        let mut lookups = Lookups::new(&wallet.world.coin, None);
+        let mut connection = wallet.connection().await;
+        let mut client = wallet.world.lwd.client();
+        let (_cancel, rx_cancel) = broadcast::channel(1);
+        lookups
+            .addresses
+            .refresh(
+                &Network::Main,
+                &mut connection,
+                &mut client,
+                &[wallet.account],
+                &[],
+                END,
+            )
+            .await
+            .expect("refresh");
+        wallet
+            .world
+            .follow(END, |_| BlockHash::from_internal_bytes([9; 32]));
+
+        let result = transparent_sync(
+            &Network::Main,
+            &mut connection,
+            &mut client,
+            &[wallet.account],
+            START,
+            END,
+            100,
+            &lookups,
+            rx_cancel,
+        )
+        .await;
+
+        assert!(result.is_err());
+        drop(connection);
+        assert_eq!(wallet.heights().await, [START - 1]);
+    }
+
+    #[tokio::test]
+    async fn run_pass_reorg_in_the_scan_writes_the_private_history_again() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        wallet.world.lwd.fork_once_at(START + 60);
+
+        let reached = wallet.pass(END).await.expect("pass");
+
+        assert_eq!(reached, END);
+        assert_eq!(wallet.heights().await, [END]);
+        assert_eq!(wallet.history().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_pass_later_account_is_looked_up_from_its_own_height() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::with_history(PirMode::On).await;
+        sqlx::query("UPDATE accounts SET birth = ?")
+            .bind(START + 15)
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("birth");
+        wallet.synced_to(START + 14).await;
+
+        wallet.pass(END).await.expect("pass");
+
+        let heights: Vec<_> = wallet.history().await.iter().map(|tx| tx.1).collect();
+        assert_eq!(heights, [START + 20]);
+    }
+
+    #[tokio::test]
+    async fn run_pass_off_again_dates_what_private_passes_left_undated() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let mut wallet = Wallet::with_history(PirMode::On).await;
+        wallet.pass(END).await.expect("private");
+        sqlx::query(
+            "UPDATE transactions SET details = TRUE,
+                time = CASE height WHEN ? THEN 0 ELSE time END",
+        )
+        .bind(START + 10)
+        .execute(&mut *wallet.connection().await)
+        .await
+        .expect("undated");
+        sqlx::query("DELETE FROM headers WHERE height = ?")
+            .bind(START + 10)
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("no header");
+        wallet.publish(END + 1, history());
+        wallet.world.lwd.asked();
+        wallet.pass(END + 1).await.expect("private");
+        assert_eq!(wallet.world.lwd.asked(), []);
+        assert_eq!(wallet.history().await[0].2, 0);
+
+        wallet.world.set_mode(PirMode::Off);
+        wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
+        wallet.world.follow(END + 2, synthetic);
+        for height in [START + 10, END + 2] {
+            wallet.world.lwd.answer_block(height, streamed_time(height));
+        }
+        wallet.pass(END + 2).await.expect("public");
+
+        let times: Vec<_> = wallet.history().await.iter().map(|tx| tx.2).collect();
+        assert_eq!(
+            times,
+            [streamed_time(START + 10), streamed_time(START + 20)]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_pass_account_of_a_transparent_key_knows_the_height_it_stopped_at() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::of(&transparent_only_tprv(), PirMode::On).await;
+        wallet.publish(END, history());
+
+        wallet.pass(END).await.expect("pass");
+
+        let stopped = get_db_height(&mut *wallet.connection().await, wallet.account)
+            .await
+            .expect("header");
+        assert_eq!((stopped.height, stopped.time), (END, streamed_time(END)));
+        assert_eq!(wallet.world.lwd.asked(), [Asked::Block(END)]);
+    }
+
+    #[tokio::test]
+    async fn write_transparent_window_fee_known_already_is_kept() {
+        let wallet = Wallet::with_history(PirMode::On).await;
+        let mut connection = wallet.connection().await;
+        let rows = |fee| WindowRows {
+            transactions: vec![(vec![1; 32], START)],
+            fees: vec![(vec![1; 32], START, fee)],
+            ..WindowRows::default()
+        };
+
+        for fee in [7, 9] {
+            write_transparent_window(
+                &mut connection,
+                wallet.account,
+                &wallet.row,
+                &rows(fee),
+                true,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+            .expect("write");
+        }
+
+        drop(connection);
+        assert_eq!(wallet.history().await[0].3, 7);
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_tex_payment_is_found_and_described_without_a_public_request() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.pays_tex(START + 50).await;
+        let ephemeral = wallet.derived(2, 0).await;
+        let events = vec![
+            (ephemeral, receive(START + 10, PARENT, 60_000)),
+            (ephemeral, spend(START + 20, CHILD, PARENT)),
+        ];
+        wallet.publish_for(END, events);
+
+        wallet.pass(END).await.expect("pass");
+
+        assert_eq!(wallet.payment_state().await, "delivered");
+        let [payment] = &wallet.listed().await[..] else {
+            panic!("one payment");
+        };
+        assert_eq!(payment.txid, CHILD);
+        assert_eq!(payment.height, START + 20);
+        assert_eq!(payment.time, streamed_time(START + 20));
+        assert_eq!(payment.value, -70_000);
+        assert_eq!(payment.fee, 1_000 + 10_000);
+        assert_eq!(payment.recipient.as_deref(), Some(TEX));
+        // The second step's: the first one still waits for a public request.
+        assert_eq!(payment.missing_details, None);
+        assert_eq!(wallet.world.lwd.asked(), []);
+        let expiries: Vec<Option<u32>> =
+            sqlx::query_scalar("SELECT expiry_height FROM transactions ORDER BY height")
+                .fetch_all(&mut *wallet.connection().await)
+                .await
+                .expect("expiries");
+        assert_eq!(expiries, [Some(START + 50); 2], "what pairs the steps");
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_tex_payment_never_mined_fails_only_once_its_expiry_is_covered() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.pays_tex(END + 1 - DEFAULT_CONFIRMATIONS).await;
+        let ephemeral = wallet.derived(2, 0).await;
+        let parent = vec![(ephemeral, receive(START + 10, PARENT, 60_000))];
+        wallet.publish_for(END, parent.clone());
+
+        wallet.pass(END).await.expect("not covered");
+        assert_eq!(wallet.payment_state().await, "pending");
+        wallet.publish_for(END + 1, parent);
+        wallet.pass(END + 1).await.expect("covered");
+
+        assert_eq!(wallet.payment_state().await, "failed");
+        let listed: Vec<_> = wallet
+            .listed()
+            .await
+            .into_iter()
+            .map(|tx| (tx.txid, tx.value, tx.failed))
+            .collect();
+        assert_eq!(listed, [(PARENT.to_vec(), -10_000, false)]);
+        assert_eq!(wallet.world.lwd.asked(), []);
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_tex_payment_is_not_failed_while_the_search_server_is_behind() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        let tip = END + 2;
+        wallet.pays_tex(tip - DEFAULT_CONFIRMATIONS).await;
+        let ephemeral = wallet.derived(2, 0).await;
+        let parent = receive(START + 10, PARENT, 60_000);
+        wallet.publish_for(END, vec![(ephemeral, parent.clone())]);
+        wallet.world.follow(tip, synthetic);
+
+        assert_eq!(wallet.pass(tip).await.expect("a little behind"), END);
+        assert_eq!(wallet.payment_state().await, "pending");
+
+        wallet.publish_for(tip, vec![(ephemeral, parent)]);
+        wallet.pass(tip).await.expect("caught up");
+        assert_eq!(wallet.payment_state().await, "failed");
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_tex_output_spent_by_another_transaction_is_not_its_second_step() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.pays_tex(START + 50).await;
+        let ephemeral = wallet.derived(2, 0).await;
+        let events = vec![
+            (ephemeral, receive(START + 10, PARENT, 60_000)),
+            (ephemeral, spend(START + 20, [7; 32], PARENT)),
+        ];
+        wallet.publish_for(END, events);
+
+        wallet.pass(END).await.expect("pass");
+
+        assert_eq!(wallet.payment_state().await, "failed");
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_restored_wallet_finds_ephemeral_addresses_past_its_first_gap() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        let used = 25;
+        let mut events = vec![];
+        for n in 0..used {
+            let address = wallet.derived(2, n).await;
+            let (height, parent, child) = (START + 2 * n, [n as u8 + 1; 32], [n as u8 + 101; 32]);
+            events.push((address, receive(height, parent, 60_000)));
+            events.push((address, spend(height + 1, child, parent)));
+        }
+        wallet.publish_for(END, events);
+
+        wallet.pass(END).await.expect("pass");
+
+        let mut connection = wallet.connection().await;
+        let rows: Vec<(u32, bool, Option<u32>)> = sqlx::query_as(
+            "SELECT dindex, seen_used, checked_height FROM transparent_address_accounts
+            WHERE scope = 2 ORDER BY dindex",
+        )
+        .fetch_all(&mut *connection)
+        .await
+        .expect("ephemeral rows");
+        let expected: Vec<_> = (0..used + 10)
+            .map(|dindex| (dindex, dindex < used, Some(END)))
+            .collect();
+        assert_eq!(rows, expected);
+        crate::pay::zip320::ensure_ephemeral_ready(&mut connection, wallet.account)
+            .await
+            .expect("ready though no details are known");
+        drop(connection);
+        assert_eq!(wallet.history().await.len(), 2 * used as usize);
+        assert_eq!(wallet.world.lwd.asked(), []);
+    }
+
+    #[tokio::test]
+    async fn run_pass_private_and_public_passes_write_the_same_history() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let output = |address: &TransparentAddress, value| {
+            TxOut::new(Zatoshis::const_from_u64(value), address.script().into())
+        };
+        let raw = |input: OutPoint, output: TxOut<Zatoshis>| {
+            let input = TxIn::from_parts(input, empty_script(), u32::MAX);
+            let bundle = Bundle::from_legacy_parts(vec![input], vec![output], Authorized);
+            nu6_3_transaction(END, bundle, false)
+        };
+        let mut tables = vec![];
+        for mode in [PirMode::Off, PirMode::On] {
+            let wallet = Wallet::new(mode).await;
+            let TransparentReceiver::Legacy(address) = wallet.receiver else {
+                panic!("a legacy address");
+            };
+            let received = raw(OutPoint::new([7; 32], 0), output(&address, 50_000));
+            let txid = |raw: &[u8]| -> [u8; 32] {
+                let txid = parse_transaction(raw).expect("transaction").txid;
+                txid.try_into().expect("txid")
+            };
+            let foreign = TransparentAddress::PublicKeyHash([4; 20]);
+            let spent = raw(OutPoint::new(txid(&received), 0), output(&foreign, 40_000));
+            let events = vec![
+                receive(START + 10, txid(&received), 50_000),
+                spend(START + 20, txid(&spent), txid(&received)),
+            ];
+            wallet.publish(END, events);
+            let server = &wallet.world.lwd;
+            for (height, raw) in [(START + 10, &received), (START + 20, &spent)] {
+                server.answer_lookup(&txid(raw), LookupReply::Found(height, raw.to_vec()));
+                server.answer_block(height, streamed_time(height));
+            }
+            let history = vec![(START + 10, received), (START + 20, spent)];
+            server.answer_addresses(&wallet.row.1, history);
+
+            wallet.pass(END).await.expect("pass");
+
+            assert_eq!(server.asked().is_empty(), mode == PirMode::On);
+            tables.push(wallet.tables().await);
+        }
+        assert!(tables[0].len() > 6, "{:?}", tables[0]);
+        assert_eq!(tables[0], tables[1]);
+    }
+
+    #[tokio::test]
+    async fn run_pass_wallet_ahead_of_the_search_server_stays_there_until_the_server_is_past_it() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let mut wallet = Wallet::new(PirMode::Off).await;
+        wallet.world.lwd.answer_addresses(&wallet.row.1, vec![]);
+        wallet.world.follow(END + 5, synthetic);
+        wallet
+            .world
+            .lwd
+            .answer_block(END + 5, streamed_time(END + 5));
+        wallet.pass(END + 5).await.expect("public");
+        assert_eq!(wallet.marker(wallet.row.0).await, Some(END + 5));
+        sqlx::query("UPDATE transparent_address_accounts SET checked_height = ? WHERE scope = 2")
+            .bind(END + 5)
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("one-time addresses checked");
+
+        wallet.world.set_mode(PirMode::On);
+        assert_eq!(wallet.pass(END + 5).await.expect("behind"), END);
+        assert_eq!(wallet.heights().await, [END + 5]);
+        let checked: Vec<u32> = sqlx::query_scalar(
+            "SELECT DISTINCT checked_height FROM transparent_address_accounts WHERE scope = 2",
+        )
+        .fetch_all(&mut *wallet.connection().await)
+        .await
+        .expect("checked");
+        assert_eq!(checked, [END + 5]);
+        wallet.publish(END + 6, vec![receive(END + 6, RECEIVED, 50_000)]);
+        wallet.pass(END + 6).await.expect("caught up");
+
+        assert_eq!(wallet.heights().await, [END + 6]);
+        let heights: Vec<_> = wallet.history().await.iter().map(|tx| tx.1).collect();
+        assert_eq!(heights, [END + 6]);
+    }
+
+    #[tokio::test]
+    async fn run_pass_at_a_still_tip_reads_a_late_post_quantum_address_as_far_as_the_server_is() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let nu8 = u32::from(
+            Network::Main
+                .activation_height(NetworkUpgrade::Nu8)
+                .expect("nu8"),
+        );
+        let tip = nu8 + 99;
+        let mut wallet = Wallet::new(PirMode::On).await;
+        wallet.world.coin.url = "pq-refused-before-the-setting-was-on".to_string();
+        crate::pq::refusing_servers().insert(wallet.world.coin.url.clone());
+        let row =
+            transparent_address_row(&mut *wallet.connection().await, wallet.account, PQ_SCOPE, 0)
+                .await
+                .expect("row")
+                .expect("post-quantum address");
+        sqlx::query("UPDATE accounts SET birth = ?")
+            .bind(nu8)
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("birth");
+        wallet.synced_to(tip).await;
+        let receiver = stored_receiver(&Network::Main, &row.1).expect("receiver");
+        let received = |height, txid| {
+            let TransparentEvent::Receive(event) = receive(height, txid, 50_000) else {
+                unreachable!()
+            };
+            let event = TransparentEvent::Receive(ReceiveEvent { pq: true, ..event });
+            (key(&receiver), event)
+        };
+        let publish = |end: u32, events| {
+            let shard = ShardSpec::first(nu8.into(), end.into(), false, events);
+            wallet.world.publish(shard);
+        };
+        let early = received(nu8 + 10, [1; 32]);
+        publish(tip - 5, vec![early.clone()]);
+        wallet.world.follow(tip, synthetic);
+
+        wallet.pass(tip).await.expect("server behind");
+        assert_eq!(wallet.marker(row.0).await, Some(tip - 5));
+        publish(tip, vec![early, received(tip - 2, [2; 32])]);
+        wallet.pass(tip).await.expect("server caught up");
+
+        let notes: Vec<(u32, u32)> =
+            sqlx::query_as("SELECT height, taddress FROM notes ORDER BY height")
+                .fetch_all(&mut *wallet.connection().await)
+                .await
+                .expect("notes");
+        assert_eq!(notes, [(nu8 + 10, row.0), (tip - 2, row.0)]);
+        assert_eq!(wallet.marker(row.0).await, Some(tip));
+        assert!(!wallet
+            .world
+            .lwd
+            .asked()
+            .iter()
+            .any(|a| matches!(a, Asked::Address(_))));
+    }
+
+    /// Receives at `(scope, index, height)`, one transaction each.
+    async fn paid(
+        wallet: &Wallet,
+        uses: &[(u32, u32, u32)],
+    ) -> Vec<(TransparentReceiver, TransparentEvent)> {
+        let mut events = vec![];
+        for (n, (scope, dindex, height)) in (1..).zip(uses) {
+            let address = wallet.derived(*scope, *dindex).await;
+            events.push((address, receive(*height, [n; 32], 50_000)));
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn walk_private_finds_what_a_public_walk_finds() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let uses = [(0, 3, 5), (0, 23, 7), (0, 45, 9), (1, 20, 11)];
+        let mut found = vec![];
+        for mode in [PirMode::Off, PirMode::On] {
+            let wallet = Wallet::new(mode).await;
+            wallet.synced_to(END).await;
+            let server = &wallet.world.lwd;
+            let mut events = vec![];
+            for (scope, dindex, height) in uses {
+                let address = wallet.derived(scope, dindex).await;
+                let TransparentReceiver::Legacy(paid) = address else {
+                    unreachable!()
+                };
+                let paid = paid.encode(&Network::Main);
+                let mut raw = vec![];
+                transaction_paying(&paid, 50_000)
+                    .write(&mut raw)
+                    .expect("raw");
+                let txid = parse_transaction(&raw).expect("transaction").txid;
+                let event = receive(START + height, txid.try_into().expect("txid"), 50_000);
+                events.push((address, event));
+                server.answer_block(START + height, streamed_time(START + height));
+                server.answer_addresses(&paid, vec![(START + height, raw)]);
+            }
+            wallet.publish_for(END, events);
+
+            let added = wallet.discover(GAP, END).await;
+
+            assert_eq!(added.expect("walk"), 3);
+            assert!(wallet.certified().await);
+            assert_eq!(server.asked().is_empty(), mode == PirMode::On);
+            let history: Vec<_> = wallet
+                .history()
+                .await
+                .into_iter()
+                .map(|(txid, height, _, _, received, _)| (txid, height, received))
+                .collect();
+            found.push((wallet.addresses().await, history));
+        }
+        let stored = [(0, 0, false), (0, 3, true), (0, 23, true), (1, 20, true)];
+        assert_eq!(found[1].0, stored);
+        assert_eq!(found[1].1.len(), 3, "index 45 is past the gap");
+        assert_eq!(found[0], found[1]);
+    }
+
+    #[tokio::test]
+    async fn walk_private_takes_a_whole_gap_at_once_however_narrow_the_walk_is() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let mut requests = vec![];
+        for concurrency in [1, 20] {
+            let wallet = Wallet::new(PirMode::On).await;
+            wallet.synced_to(END).await;
+            wallet
+                .discover_with(GAP, END, concurrency)
+                .await
+                .expect("walk");
+            requests.push(wallet.world.requests());
+        }
+
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    #[tokio::test]
+    async fn walk_private_at_a_still_tip_asks_the_search_server_nothing_again() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.synced_to(END).await;
+        wallet.discover(GAP, END).await.expect("first");
+        assert!(wallet.world.requests() > 0);
+
+        wallet.discover(GAP, END).await.expect("second");
+
+        assert_eq!(wallet.world.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn walk_private_range_finds_an_address_past_every_gap() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.synced_to(END).await;
+        let events = paid(&wallet, &[(0, 150, START + 5), (0, 200, START + 6)]).await;
+        wallet.publish_for(END, events);
+
+        let range = WalkExtent::Range { from: 100, to: 200 };
+        wallet.discover(range, END).await.expect("walk");
+
+        assert_eq!(wallet.addresses().await, [(0, 0, false), (0, 150, true)]);
+        assert!(!wallet.certified().await);
+    }
+
+    #[tokio::test]
+    async fn walk_private_payment_above_the_wallets_height_marks_the_address_and_is_not_written() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.synced_to(END - 10).await;
+        wallet.publish_for(END, paid(&wallet, &[(0, 4, END - 3)]).await);
+
+        wallet.discover(GAP, END).await.expect("walk");
+
+        assert_eq!(wallet.addresses().await, [(0, 0, false), (0, 4, true)]);
+        assert_eq!(wallet.history().await, []);
+        wallet.pass(END).await.expect("pass");
+        let heights: Vec<_> = wallet.history().await.iter().map(|tx| tx.1).collect();
+        assert_eq!(heights, [END - 3]);
+    }
+
+    #[tokio::test]
+    async fn walk_private_failure_at_any_point_certifies_nothing_and_asks_nothing_in_public() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        for answered in [0, 1] {
+            let wallet = Wallet::new(PirMode::On).await;
+            wallet.synced_to(END).await;
+            wallet.publish_for(END, paid(&wallet, &[(0, 15, START + 5)]).await);
+            if answered == 1 {
+                // The part of the walk before the used address is known, the rest is not.
+                let first = WalkExtent::Range { from: 0, to: 21 };
+                wallet.discover(first, END).await.expect("first batch");
+            }
+            let busy = hyper::StatusCode::SERVICE_UNAVAILABLE;
+            wallet
+                .world
+                .fail(move |_, reply| *reply.status_mut() = busy);
+
+            let result = wallet.discover(GAP, END).await;
+
+            assert_eq!(failure(result), LookupFailure::Busy, "{answered}");
+            assert!(!wallet.certified().await);
+            assert_eq!(wallet.world.lwd.asked(), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn walk_private_search_server_behind_the_wallet_certifies_once_it_caught_up() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.synced_to(END + 2).await;
+        wallet.world.follow(END + 2, synthetic);
+
+        let behind = wallet.discover(GAP, END + 2).await;
+        assert!(behind
+            .expect_err("behind")
+            .to_string()
+            .contains("incomplete"));
+        assert!(!wallet.certified().await);
+        wallet.publish(END + 2, vec![]);
+        wallet.discover(GAP, END + 2).await.expect("caught up");
+
+        assert!(wallet.certified().await);
+    }
+
+    #[tokio::test]
+    async fn walk_private_block_replaced_after_the_last_answer_certifies_nothing() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let mut last = usize::MAX;
+        for replaced in [false, true] {
+            let wallet = Wallet::new(PirMode::On).await;
+            wallet.synced_to(END).await;
+            let node = wallet.world.lwd.clone();
+            let asked = AtomicUsize::new(0);
+            wallet.world.fail(move |_, _| {
+                if asked.fetch_add(1, Ordering::SeqCst) + 1 == last {
+                    node.answer_anchor(END, vec![9; 32]);
+                }
+            });
+
+            let result = wallet.discover(GAP, END).await;
+
+            last = wallet.world.requests();
+            assert_eq!(result.is_err(), replaced);
+            assert_eq!(wallet.certified().await, !replaced);
+        }
+    }
+
+    #[tokio::test]
+    async fn walk_private_new_address_not_read_to_the_wallets_height_certifies_nothing() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        let wallet = Wallet::new(PirMode::On).await;
+        wallet.synced_to(END + 1).await;
+        wallet.world.follow(END + 1, synthetic);
+        sqlx::query("UPDATE transparent_address_accounts SET backfilled_height = ?")
+            .bind(END + 1)
+            .execute(&mut *wallet.connection().await)
+            .await
+            .expect("markers");
+
+        let behind = wallet.discover(GAP, END + 1).await;
+        assert!(behind.is_err());
+        assert!(!wallet.certified().await);
+        let late = receive(END + 1, RECEIVED, 50_000);
+        wallet.publish_for(END + 1, vec![(wallet.derived(0, 3).await, late)]);
+        wallet.discover(GAP, END + 1).await.expect("caught up");
+
+        assert!(wallet.certified().await);
+        assert!(wallet.addresses().await.contains(&(0, 3, true)));
+    }
+
+    #[tokio::test]
+    async fn walk_candidate_private_history_of_a_chain_that_is_gone_is_not_written() {
+        let _serial = LOCK_TEST_SERIAL.lock().await;
+        for wallet in [
+            Wallet::with_history(PirMode::On).await,
+            Wallet::new(PirMode::On).await,
+        ] {
+            wallet.synced_to(END).await;
+            let mut lookups = Lookups::new(&wallet.world.coin, None);
+            let mut connection = wallet.connection().await;
+            let mut client = wallet.world.lwd.client();
+            lookups
+                .addresses
+                .refresh(
+                    &Network::Main,
+                    &mut connection,
+                    &mut client,
+                    &[wallet.account],
+                    &[],
+                    END,
+                )
+                .await
+                .expect("refresh");
+            wallet
+                .world
+                .follow(END, |_| BlockHash::from_internal_bytes([9; 32]));
+            let identity = account_identity(&mut connection, wallet.account)
+                .await
+                .expect("identity")
+                .expect("account");
+            let TransparentReceiver::Legacy(address) = wallet.receiver else {
+                unreachable!()
+            };
+
+            for cancelled in [false, true] {
+                let cancel = CancellationToken::new();
+                if cancelled {
+                    cancel.cancel();
+                }
+                let result = walk_candidate(
+                    &Network::Main,
+                    &mut connection,
+                    &mut client,
+                    wallet.account,
+                    &identity,
+                    START,
+                    0,
+                    0,
+                    Some(wallet.row.clone()),
+                    &address,
+                    None,
+                    &[],
+                    &wallet.row.1,
+                    START,
+                    END,
+                    &lookups,
+                    &cancel,
+                    None,
+                )
+                .await;
+
+                assert_eq!(matches!(result, Err(BackfillError::Cancelled)), cancelled);
+                assert!(result.is_err());
+            }
+            drop(connection);
+            assert_eq!(wallet.history().await, []);
+        }
     }
 }

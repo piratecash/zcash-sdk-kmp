@@ -17,6 +17,9 @@ internal object ZcashJni {
     /** Process-wide compact-block stream counters, as JSON. Needs no wallet. */
     external fun networkStats(): String
 
+    /** The largest serialized transaction a node relays. Needs no wallet. */
+    external fun maxRelayTxSize(): Int
+
     external fun probeServer(
         url: String,
         transport: Byte,
@@ -33,9 +36,13 @@ internal object ZcashJni {
         serverType: Byte,
         transport: Byte,
         proxy: String,
+        privateLookupMode: Byte,
+        privateLookupUrl: String,
     ): Long
 
     external fun close(handle: Long)
+
+    external fun releaseDatabase(dbPath: String, timeoutMs: Long): Boolean
 
     external fun newAccount(
         handle: Long,
@@ -55,6 +62,17 @@ internal object ZcashJni {
 
     external fun setServer(handle: Long, url: String, serverType: Byte, transport: Byte, proxy: String)
 
+    external fun setPrivateLookup(handle: Long, mode: Byte, url: String)
+
+    /** The setting a public lookup would be agreed to under; 0 when there is nothing to agree to. */
+    external fun publicLookupConsent(handle: Long): Long
+
+    external fun isPrivateLookupUrl(url: String): Boolean
+
+    external fun fetchDetailsPublicly(handle: Long, account: Int, txid: String)
+
+    external fun postQuantumHistoryAvailable(handle: Long): Boolean
+
     external fun accountAddresses(handle: Long, account: Int): String
 
     external fun balance(handle: Long, account: Int, confirmations: Int): LongArray
@@ -65,11 +83,25 @@ internal object ZcashJni {
     external fun nextTransparentAddress(handle: Long, account: Int): String?
 
     /**
-     * The lowest receive-scope address that is neither used nor in [excluded], as
-     * `"{address}\n{certified}\n{gap}"`; `null` when the account has no transparent key.
-     * [excluded] crosses newline-joined.
+     * The lowest receive-scope address above [minIndexExclusive] (none when negative) that is neither
+     * used nor in [excluded], as `"{address}\n{certified}\n{gap}"`; `null` when the account has no
+     * transparent key. [excluded] crosses newline-joined.
      */
-    external fun nextUnusedTransparentAddress(handle: Long, account: Int, excluded: String): String?
+    external fun nextUnusedTransparentAddress(
+        handle: Long,
+        account: Int,
+        excluded: String,
+        minIndexExclusive: Int,
+    ): String?
+
+    /** Highest receive-scope index stored for the account; -1 when none is. */
+    external fun highestStoredTransparentAddressIndex(handle: Long, account: Int): Int
+
+    /** Highest receive-scope index of the account with history in the database; -1 when none has any. */
+    external fun highestUsedTransparentAddressIndex(handle: Long, account: Int): Int
+
+    /** Stores every receive-scope address above the highest stored one through [index]; returns how many. */
+    external fun reserveTransparentAddressesThrough(handle: Long, account: Int, index: Int): Int
 
     /** How far the account's transparent space has been swept, as `"{certified}\n{gap}\n{trim}"`. */
     external fun transparentCoverage(handle: Long, account: Int): String
@@ -87,6 +119,18 @@ internal object ZcashJni {
         endHeight: Int,
         gapLimit: Int,
         concurrency: Int,
+        publicLookup: Long,
+    ): Int
+
+    /** Probes every index in `[fromIndex, toIndex)` of both scopes. Returns how many stored there have history. */
+    external fun discoverTransparentAddressRange(
+        handle: Long,
+        account: Int,
+        endHeight: Int,
+        fromIndex: Int,
+        toIndex: Int,
+        concurrency: Int,
+        publicLookup: Long,
     ): Int
 
     /** Conservative lower bound on what is spendable using only the pools in [poolMask], in zatoshi. */
@@ -102,7 +146,10 @@ internal object ZcashJni {
         transparentLimit: Int,
         checkpointAge: Int,
         noskipDetails: Boolean,
-    )
+        maxStreams: Int,
+        bufferMegabytes: Int,
+        publicLookup: Long,
+    ): Int
 
     external fun cancelSync()
 
@@ -172,7 +219,11 @@ internal object ZcashJni {
         account: Int,
         pkg: ByteArray,
         spendingKey: ByteArray,
+        pqSeed: ByteArray?,
     ): ByteArray
+
+    /** Null when the account has no seed or the network no NU8. */
+    external fun registerPostQuantumKey(handle: Long, account: Int, seed: ByteArray): String?
 
     /** Stateless: needs no open wallet. */
     external fun deriveSpendingKey(
@@ -181,6 +232,9 @@ internal object ZcashJni {
         passphrase: String?,
         accountIndex: Int,
     ): ByteArray
+
+    /** Stateless: needs no open wallet. */
+    external fun deriveSeed(phrase: String, passphrase: String?): ByteArray
 
     /** Stateless: needs no open wallet. */
     external fun deriveTransparentAccountKey(
@@ -222,8 +276,14 @@ internal object ZcashJni {
     /** Stateless: needs no open wallet. The Orchard receiver of a unified [address] alone; `null` otherwise. */
     external fun orchardOnlyAddress(coin: Byte, address: String): String?
 
+    /** Stateless: needs no open wallet. The Sapling receiver of a unified [address] alone; `null` otherwise. */
+    external fun saplingOnlyAddress(coin: Byte, address: String): String?
+
     /** Stateless: needs no open wallet. The `t1…` address a TEX [address] encodes; `null` otherwise. */
     external fun transparentAddressOfTex(coin: Byte, address: String): String?
+
+    /** Stateless: needs no open wallet. Whether ZIP 219 has closed Sapling pool deposits at [height]. */
+    external fun isSaplingClosed(height: Int, coin: Byte): Boolean
 
     /** Stateless: needs no open wallet. The component mask `key` encodes, not spendable pools. */
     external fun keyPools(coin: Byte, key: String): Int
@@ -248,6 +308,19 @@ internal object ZcashJni {
         tx: ByteArray,
         requireOwnInputs: Boolean,
     )
+
+    external fun rememberSentAddresses(handle: Long, account: Int, tx: ByteArray, addressesJson: String)
+
+    /** Returns the txid. [summaryJson] `null` reserves without keeping the send for delivery. */
+    external fun reservePackageForBroadcast(handle: Long, account: Int, pkg: ByteArray, summaryJson: String?): String
+
+    external fun broadcastPackage(
+        handle: Long,
+        account: Int,
+        height: Int,
+        pkg: ByteArray,
+        summaryJson: String?,
+    ): String
 
     external fun broadcastTransaction(
         handle: Long,

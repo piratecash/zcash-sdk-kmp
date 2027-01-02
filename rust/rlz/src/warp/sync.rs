@@ -1,7 +1,11 @@
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{Context as _, Result};
-use shielded::Synchronizer;
+use shielded::{Spenders, Synchronizer};
 use sqlx::{sqlite::SqliteRow, Row, SqliteConnection};
 use tokio::sync::{broadcast, mpsc::Sender};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
@@ -16,7 +20,11 @@ use orchard::note::AssetId;
 
 use crate::{
     lwd::CompactBlock,
-    net::{StreamStats, STREAM_STATS},
+    net::{
+        pir::{PendingAction, PirData},
+        BreakCounted, StreamStats, STREAM_STATS,
+    },
+    sync::fetch::{block_stream, FetchPlan},
     warp::hasher::{OrchardHasher, SaplingHasher},
     Client,
 };
@@ -28,6 +36,44 @@ pub use zcash_trees::types::SyncError;
 
 mod shielded;
 
+pub use shielded::SubtreeRoots;
+
+/// Below this many blocks a scan rarely completes a subtree: not worth three round trips.
+const SUBTREE_ROOTS_MIN_BLOCKS: u32 = 1_000;
+
+/// The server's completed subtrees of each pool from its frontier on. The first failure (Zebra,
+/// an old lightwalletd, a timeout) stops asking: the pools left without roots are hashed.
+pub async fn fetch_subtree_roots(
+    client: &mut Client,
+    states: [&CommitmentTreeFrontier; 3],
+    blocks: u32,
+) -> [SubtreeRoots; 3] {
+    let mut fetched: [SubtreeRoots; 3] = Default::default();
+    if blocks < SUBTREE_ROOTS_MIN_BLOCKS {
+        return fetched;
+    }
+    for (protocol, (state, roots)) in states.into_iter().zip(&mut fetched).enumerate() {
+        let first = (state.size() >> shielded::SUBTREE_DEPTH) as u32;
+        match client.subtree_roots(protocol as i32, first).await {
+            Ok(served) => {
+                *roots = SubtreeRoots {
+                    first,
+                    roots: served,
+                }
+            }
+            Err(error) => {
+                debug!("subtree roots not served: {error:#}");
+                break;
+            }
+        }
+    }
+    debug!(
+        "subtree roots: {:?}",
+        fetched.each_ref().map(|roots| roots.roots.len())
+    );
+    fetched
+}
+
 const MAX_BLOCKS_PER_CHUNK: usize = 1000;
 
 /// Waits before each reopen of a broken compact-block stream; once they run out the scan fails.
@@ -37,9 +83,80 @@ const STREAM_RESUME_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
 ];
 
+/// How long the scan has waited for blocks so far. The scan writes it, the
+/// block download reads it: seen from the download side the scan looks
+/// hungry even while it is busy, because blocks are batched in between.
+#[derive(Debug)]
+pub struct ScanWait {
+    base: Instant,
+    waited_ns: AtomicU64,
+    /// Nanoseconds since `base` at which the current wait began, plus one;
+    /// zero while the scan is not waiting.
+    since_ns: AtomicU64,
+}
+
+impl ScanWait {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            waited_ns: 0.into(),
+            since_ns: 0.into(),
+        })
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.base.elapsed().as_nanos() as u64
+    }
+
+    pub(crate) async fn timed<T>(&self, wait: impl Future<Output = T>) -> T {
+        self.since_ns.store(self.now_ns() + 1, Ordering::Relaxed);
+        let value = wait.await;
+        let since = self.since_ns.swap(0, Ordering::Relaxed);
+        if since != 0 {
+            let waited = self.now_ns().saturating_sub(since - 1);
+            self.waited_ns.fetch_add(waited, Ordering::Relaxed);
+        }
+        value
+    }
+
+    /// Total time waited, the wait in progress included.
+    pub fn total(&self) -> Duration {
+        let mut ns = self.waited_ns.load(Ordering::Relaxed);
+        let since = self.since_ns.load(Ordering::Relaxed);
+        if since != 0 {
+            ns += self.now_ns().saturating_sub(since - 1);
+        }
+        Duration::from_nanos(ns)
+    }
+}
+
 pub type SaplingSync = Synchronizer<shielded::sapling::SaplingProtocol>;
 pub type OrchardSync = Synchronizer<shielded::orchard::OrchardProtocol>;
 pub type IronwoodSync = Synchronizer<shielded::ironwood::IronwoodProtocol>;
+
+/// What the scan sends the writer.
+#[derive(Debug)]
+pub enum ScanMessage {
+    Warp(WarpSyncMessage),
+    /// Follows the message of its transaction.
+    Pending(PendingOutput),
+}
+
+impl From<WarpSyncMessage> for ScanMessage {
+    fn from(message: WarpSyncMessage) -> Self {
+        Self::Warp(message)
+    }
+}
+
+/// An output of a transaction `account` spent in, to be looked up later.
+#[derive(Debug, PartialEq)]
+pub struct PendingOutput {
+    pub account: u32,
+    pub txid: Vec<u8>,
+    pub pool: u8,
+    pub vout: u32,
+    pub data: PirData,
+}
 
 pub enum BlockMessage {
     Chunk(Vec<CompactBlock>),
@@ -48,21 +165,60 @@ pub enum BlockMessage {
 }
 
 pub(crate) async fn send_reorg(
-    tx_decrypted: &Sender<WarpSyncMessage>,
+    tx_decrypted: &Sender<ScanMessage>,
     accounts: Vec<u32>,
     height: u32,
 ) -> Result<(), SyncError> {
     tx_decrypted
-        .send(WarpSyncMessage::Rewind(accounts, height))
+        .send(WarpSyncMessage::Rewind(accounts, height).into())
         .await
         .context("sending reorg rewind")?;
     tx_decrypted
-        .send(WarpSyncMessage::Commit)
+        .send(WarpSyncMessage::Commit.into())
         .await
         .context("committing reorg rewind")?;
     Ok(())
 }
 
+/// Every Ironwood action of the transactions an account spent in, from any pool. Each is a
+/// payment, change or a dummy; only the account's keys tell, with bytes a compact block lacks. A
+/// Sapling output has no private lookup. `position` is that of the first Ironwood action.
+fn pending_outputs(
+    blocks: &[CompactBlock],
+    mut position: u32,
+    spenders: &Spenders,
+) -> Vec<PendingOutput> {
+    let mut pending = vec![];
+    for block in blocks {
+        let height = block.height as u32;
+        for (ivtx, tx) in block.vtx.iter().enumerate() {
+            let ivtx = ivtx as u32;
+            for &(_, _, account) in spenders.range((height, ivtx, 0)..=(height, ivtx, u32::MAX)) {
+                let output = |pool, vout, data| PendingOutput {
+                    account,
+                    txid: tx.hash.clone(),
+                    pool,
+                    vout,
+                    data,
+                };
+                pending.extend(
+                    (0..tx.outputs.len() as u32).map(|vout| output(1, vout, PirData::PublicOnly)),
+                );
+                pending.extend((0..).zip(&tx.ironwood_actions).map(|(vout, action)| {
+                    let action = PendingAction {
+                        position: position + vout,
+                        compact: action.clone(),
+                    };
+                    output(3, vout, PirData::Action(action))
+                }));
+            }
+            position += tx.ironwood_actions.len() as u32;
+        }
+    }
+    pending
+}
+
+/// `keep_pending`: the outputs of the accounts' own payments are sent too, for a private lookup.
 #[allow(clippy::too_many_arguments)]
 pub async fn warp_sync(
     network: &Network,
@@ -77,9 +233,14 @@ pub async fn warp_sync(
     sapling_state: &CommitmentTreeFrontier,
     orchard_state: &CommitmentTreeFrontier,
     ironwood_state: &CommitmentTreeFrontier,
-    tx_decrypted: Sender<WarpSyncMessage>,
+    subtree_roots: [SubtreeRoots; 3],
+    keep_pending: bool,
+    tx_decrypted: Sender<ScanMessage>,
     rx_cancel: broadcast::Receiver<()>,
+    fetch: Option<FetchPlan>,
+    scan_wait: Arc<ScanWait>,
 ) -> Result<(), SyncError> {
+    let [sapling_roots, orchard_roots, ironwood_roots] = subtree_roots;
     let sap_hasher = SaplingHasher::default();
 
     let mut sap_dec = SaplingSync::new(
@@ -93,6 +254,7 @@ pub async fn warp_sync(
         sapling_state.to_edge(&sap_hasher),
     )
     .await?;
+    sap_dec.subtree_roots = sapling_roots;
 
     let orch_hasher = OrchardHasher::default();
     let mut orch_dec = OrchardSync::new(
@@ -106,6 +268,7 @@ pub async fn warp_sync(
         orchard_state.to_edge(&orch_hasher),
     )
     .await?;
+    orch_dec.subtree_roots = orchard_roots;
 
     let ironwood_active = network.activation_height(NetworkUpgrade::Nu6_3).is_some();
     let ironwood_hasher = OrchardHasher::default();
@@ -121,7 +284,11 @@ pub async fn warp_sync(
                 ironwood_state.size() as u32,
                 ironwood_state.to_edge(&ironwood_hasher),
             )
-            .await?,
+            .await
+            .map(|mut dec| {
+                dec.subtree_roots = ironwood_roots;
+                dec
+            })?,
         )
     } else {
         None
@@ -141,7 +308,7 @@ pub async fn warp_sync(
         .unwrap();
 
     let account_ids = accounts.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    let (tx_blocks, mut rx_blocks) = tokio::sync::mpsc::channel::<BlockMessage>(2);
+    let (tx_blocks, rx_blocks) = tokio::sync::mpsc::channel::<BlockMessage>(2);
     let source = ResumableBlocks {
         blocks,
         client,
@@ -149,6 +316,8 @@ pub async fn warp_sync(
         end_height,
         failures: 0,
         stats: &STREAM_STATS,
+        fetch,
+        scan_wait: scan_wait.clone(),
     };
     let block_reader = read_block_stream(
         source,
@@ -163,7 +332,9 @@ pub async fn warp_sync(
     );
 
     let block_processor = async {
-        while let Some(bm) = rx_blocks.recv().await {
+        // Owned here so a scan error closes the channel and ends the reader instead of blocking it.
+        let mut rx_blocks = rx_blocks;
+        while let Some(bm) = scan_wait.timed(rx_blocks.recv()).await {
             match bm {
                 BlockMessage::Chunk(bs) => {
                     debug!("Processing {} blocks", bs.len());
@@ -172,7 +343,7 @@ pub async fn warp_sync(
                     // messages (same transaction ordering guarantee).
                     for cb in &bs {
                         for vtx in &cb.vtx {
-                            for iss in &vtx.issuances {
+                            for iss in crate::net::compact_issuances(network, vtx)? {
                                 let desc_hash: [u8; 32] =
                                     iss.asset_desc_hash.as_slice().try_into().unwrap();
                                 let ik = IssueValidatingKey::<ZSASchnorr>::decode(&iss.ik)
@@ -180,23 +351,35 @@ pub async fn warp_sync(
                                 let asset_id = AssetId::new_v0(&ik, &desc_hash);
                                 let asset_base = AssetBase::custom(&asset_id);
                                 tx_decrypted
-                                    .send(WarpSyncMessage::Issuance(Issuance {
-                                        asset_desc_hash: iss.asset_desc_hash.clone(),
-                                        ik: iss.ik.clone(),
-                                        asset_base: asset_base.to_bytes().to_vec(),
-                                        finalized: iss.finalize,
-                                        height: cb.height as u32,
-                                    }))
+                                    .send(
+                                        WarpSyncMessage::Issuance(Issuance {
+                                            asset_desc_hash: iss.asset_desc_hash.clone(),
+                                            ik: iss.ik.clone(),
+                                            asset_base: asset_base.to_bytes().to_vec(),
+                                            finalized: iss.finalize,
+                                            height: cb.height as u32,
+                                        })
+                                        .into(),
+                                    )
                                     .await
                                     .context("sending issuance")?;
                             }
                         }
                     }
 
-                    sap_dec.add(&bs).await?;
-                    orch_dec.add(&bs).await?;
+                    let mut spenders = sap_dec.add(&bs).await?;
+                    spenders.extend(orch_dec.add(&bs).await?);
                     if let Some(ref mut ironwood_dec) = ironwood_dec {
-                        ironwood_dec.add(&bs).await?;
+                        let position = ironwood_dec.next_position();
+                        spenders.extend(ironwood_dec.add(&bs).await?);
+                        if keep_pending {
+                            for output in pending_outputs(&bs, position, &spenders) {
+                                tx_decrypted
+                                    .send(ScanMessage::Pending(output))
+                                    .await
+                                    .context("sending pending output")?;
+                            }
+                        }
                     }
 
                     let lcb = bs.last().unwrap();
@@ -206,11 +389,11 @@ pub async fn warp_sync(
                         time: lcb.time,
                     };
                     tx_decrypted
-                        .send(WarpSyncMessage::BlockHeader(bh))
+                        .send(WarpSyncMessage::BlockHeader(bh).into())
                         .await
                         .context("sending block header")?;
                     tx_decrypted
-                        .send(WarpSyncMessage::Commit)
+                        .send(WarpSyncMessage::Commit.into())
                         .await
                         .context("committing block chunk")?;
                 }
@@ -220,7 +403,7 @@ pub async fn warp_sync(
                 }
                 BlockMessage::SaveHeader(bh) => {
                     tx_decrypted
-                        .send(WarpSyncMessage::BlockHeader(bh))
+                        .send(WarpSyncMessage::BlockHeader(bh).into())
                         .await
                         .context("sending saved block header")?;
                 }
@@ -242,6 +425,9 @@ struct ResumableBlocks {
     end_height: u32,
     failures: usize,
     stats: &'static StreamStats,
+    /// Reopens stay parallel when the first stream was.
+    fetch: Option<FetchPlan>,
+    scan_wait: Arc<ScanWait>,
 }
 
 impl ResumableBlocks {
@@ -252,8 +438,10 @@ impl ResumableBlocks {
         from: u32,
         rx_cancel: &mut broadcast::Receiver<()>,
     ) -> Result<(), SyncError> {
-        loop {
+        if error.downcast_ref::<BreakCounted>().is_none() {
             self.stats.record_break();
+        }
+        loop {
             self.failures += 1;
             let Some(delay) = STREAM_RESUME_DELAYS.get(self.failures - 1) else {
                 return Err(SyncError::Other(anyhow::anyhow!(
@@ -264,9 +452,16 @@ impl ResumableBlocks {
             debug!("compact block stream broke ({error:#}), reopening at {from} in {delay:?}");
             let reopen = async {
                 tokio::time::sleep(*delay).await;
-                self.client
-                    .block_range(&self.network, from, self.end_height)
-                    .await
+                block_stream(
+                    &self.network,
+                    &mut self.client,
+                    from,
+                    self.end_height,
+                    self.fetch.as_ref(),
+                    self.stats,
+                    Some(self.scan_wait.clone()),
+                )
+                .await
             };
             let reopened = tokio::select! {
                 biased;
@@ -278,7 +473,10 @@ impl ResumableBlocks {
                     self.blocks = blocks;
                     return Ok(());
                 }
-                Err(reopen_error) => error = reopen_error,
+                Err(reopen_error) => {
+                    self.stats.record_break();
+                    error = reopen_error;
+                }
             }
         }
     }
@@ -421,8 +619,12 @@ mod tests {
     use super::*;
     use crate::account::tests::{restore, TEST_PHRASE};
     use crate::api::sync::file_backed_coin;
-    use crate::net::{BroadcastOutcome, LwdServer, NetworkStats};
-    use crate::sync::shielded_sync;
+    use crate::lwd::{CompactOrchardAction, CompactTx};
+    use crate::net::pir::tests::recorded_compact;
+    use crate::net::{BroadcastOutcome, CompletedSubtree, LwdServer, NetworkStats};
+    use crate::sync::fetch::tests::{cfg, eventually, factory, new_breaks, Fake};
+    use crate::sync::fetch::FetchConfig;
+    use crate::sync::{get_tree_state, shielded_sync};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use tonic::async_trait;
@@ -458,6 +660,8 @@ mod tests {
         replies: Arc<Mutex<VecDeque<Reply>>>,
         starts: Arc<Mutex<Vec<u32>>>,
         stalled: Arc<Mutex<Vec<Sender<Result<CompactBlock>>>>>,
+        roots: Arc<Mutex<VecDeque<Result<Vec<CompletedSubtree>>>>>,
+        roots_asked: Arc<Mutex<Vec<(i32, u32)>>>,
     }
 
     impl ScriptedRanges {
@@ -466,7 +670,14 @@ mod tests {
                 replies: Arc::new(Mutex::new(replies.into())),
                 starts: Arc::new(Mutex::new(vec![])),
                 stalled: Arc::new(Mutex::new(vec![])),
+                roots: Arc::new(Mutex::new(VecDeque::new())),
+                roots_asked: Arc::new(Mutex::new(vec![])),
             }
+        }
+
+        fn serving_roots(self, roots: Vec<Result<Vec<CompletedSubtree>>>) -> Self {
+            *self.roots.lock().expect("lock") = roots.into();
+            self
         }
 
         fn starts(&self) -> Vec<u32> {
@@ -555,6 +766,19 @@ mod tests {
         async fn chain_anchor(&mut self, _height: u32) -> Result<Vec<u8>> {
             unimplemented!()
         }
+
+        async fn subtree_roots(
+            &mut self,
+            protocol: i32,
+            start: u32,
+        ) -> Result<Vec<CompletedSubtree>> {
+            self.roots_asked
+                .lock()
+                .expect("lock")
+                .push((protocol, start));
+            let reply = self.roots.lock().expect("lock").pop_front();
+            reply.expect("an unscripted subtree roots request")
+        }
     }
 
     fn resumable(
@@ -570,6 +794,8 @@ mod tests {
             end_height,
             failures: 0,
             stats,
+            fetch: None,
+            scan_wait: ScanWait::new(),
         }
     }
 
@@ -593,11 +819,25 @@ mod tests {
             .block_range(&Network::Main, start, end)
             .await
             .expect("first stream");
+        let (result, messages) =
+            read_from(resumable(blocks, &server, end, stats), start, previous_hash).await;
+        Read {
+            result,
+            messages,
+            starts: server.starts(),
+        }
+    }
+
+    async fn read_from(
+        source: ResumableBlocks,
+        start: u32,
+        previous_hash: Option<Vec<u8>>,
+    ) -> (Result<(), SyncError>, Vec<BlockMessage>) {
         let (messages, mut output) = tokio::sync::mpsc::channel(10);
         let (_cancel, cancellation) = broadcast::channel(1);
 
         let reader = read_block_stream(
-            resumable(blocks, &server, end, stats),
+            source,
             start,
             previous_hash,
             vec![7],
@@ -614,11 +854,63 @@ mod tests {
             }
             collected
         };
-        let (result, messages) = tokio::join!(reader, collector);
-        Read {
+        tokio::join!(reader, collector)
+    }
+
+    struct FailedFetchRead {
+        result: Result<(), SyncError>,
+        messages: Vec<BlockMessage>,
+        opened: u64,
+        caller_asked: Vec<(u32, u32)>,
+    }
+
+    /// Reads 10..=300 over a one-stream download whose only worker breaks after five blocks.
+    async fn read_after_a_failed_fetch(breaks: &'static StreamStats) -> FailedFetchRead {
+        let caller = Fake::new(0, 100);
+        let caller_asked = caller.asked.clone();
+        let failing = Fake {
+            fails_after_blocks: Some(5),
+            ..Fake::new(0, 100)
+        };
+        let (more, opened) = factory(Some(failing), Fake::new(0, 100));
+        let plan = FetchPlan {
+            factory: more,
+            config: FetchConfig {
+                initial_streams: 1,
+                max_streams: 1,
+                ..cfg(64 << 20)
+            },
+        };
+        let mut client: Client = Box::new(caller);
+        let blocks = block_stream(
+            &Network::Main,
+            &mut client,
+            10,
+            300,
+            Some(&plan),
+            breaks,
+            None,
+        )
+        .await
+        .expect("first stream");
+        let source = ResumableBlocks {
+            blocks,
+            client,
+            network: Network::Main,
+            end_height: 300,
+            failures: 0,
+            stats: breaks,
+            fetch: Some(plan),
+            scan_wait: ScanWait::new(),
+        };
+
+        let (result, messages) = read_from(source, 10, None).await;
+        let caller_asked = caller_asked.lock().expect("lock").clone();
+        FailedFetchRead {
             result,
             messages,
-            starts: server.starts(),
+            opened: opened.load(Ordering::Relaxed),
+            caller_asked,
         }
     }
 
@@ -932,8 +1224,11 @@ mod tests {
             2_000_001,
             2_000_004,
             u32::MAX,
+            HashSet::new(),
+            false,
             progress,
             cancellation,
+            None,
         )
         .await
         .expect_err("retries run out")
@@ -1069,5 +1364,383 @@ mod tests {
 
         assert!(matches!(result, Err(SyncError::Cancelled)));
         assert_eq!(server.starts(), vec![10]);
+    }
+
+    // Real time here and below: the download paces itself on timers.
+    #[tokio::test]
+    async fn read_block_stream_last_fetch_stream_fails_counts_the_break_once() {
+        let breaks = new_breaks();
+
+        let read = read_after_a_failed_fetch(breaks).await;
+
+        read.result.expect("resumed scan");
+        assert_eq!(breaks.snapshot(), stats(1, 1));
+    }
+
+    #[tokio::test]
+    async fn read_block_stream_fetch_fails_completely_reopens_in_parallel_at_the_next_height() {
+        let read = read_after_a_failed_fetch(new_breaks()).await;
+
+        read.result.expect("resumed scan");
+        assert_eq!(
+            chunked_heights(&read.messages),
+            (10..=300).collect::<Vec<u64>>()
+        );
+        // The reopen asks the caller's connection for a probe, not the rest of the range.
+        assert_eq!(read.caller_asked, vec![(10, 73), (79, 142)]);
+        assert!(read.opened >= 2, "the reopen opened no stream of its own");
+    }
+
+    #[tokio::test]
+    async fn warp_sync_scanner_waits_reports_its_wait_to_the_gauge() {
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let mut client: Client = Box::new(ScriptedRanges::new(vec![]));
+        let (sapling, orchard, ironwood) = get_tree_state(&Network::Main, &mut client, 2_000_000)
+            .await
+            .expect("tree state");
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = sender.send(Ok(chained(2_000_001))).await;
+        });
+        let (decrypted, _decrypted) = tokio::sync::mpsc::channel(100);
+        let (_cancel, cancellation) = broadcast::channel(1);
+        let gauge = ScanWait::new();
+
+        warp_sync(
+            &Network::Main,
+            &mut connection,
+            2_000_001,
+            2_000_001,
+            &[(account, false)],
+            ReceiverStream::new(receiver),
+            client,
+            HashSet::new(),
+            u32::MAX,
+            &sapling,
+            &orchard,
+            &ironwood,
+            Default::default(),
+            false,
+            decrypted,
+            cancellation,
+            None,
+            gauge.clone(),
+        )
+        .await
+        .expect("scan");
+
+        assert!(
+            gauge.total() >= Duration::from_millis(250),
+            "{:?}",
+            gauge.total()
+        );
+    }
+
+    #[tokio::test]
+    async fn warp_sync_scan_fails_with_chunks_still_coming_returns_the_error() {
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let mut client: Client = Box::new(ScriptedRanges::new(vec![]));
+        let (sapling, orchard, ironwood) = get_tree_state(&Network::Main, &mut client, 2_000_000)
+            .await
+            .expect("tree state");
+        let (sender, receiver) = tokio::sync::mpsc::channel(10);
+        for height in 2_000_001..=2_000_010 {
+            sender.send(Ok(chained(height))).await.expect("queue block");
+        }
+        drop(sender);
+        // The processor fails on its first chunk: nothing takes its messages.
+        let (decrypted, _) = tokio::sync::mpsc::channel(100);
+        let (_cancel, cancellation) = broadcast::channel(1);
+
+        let accounts = [(account, false)];
+        let scan = warp_sync(
+            &Network::Main,
+            &mut connection,
+            2_000_001,
+            2_000_010,
+            &accounts,
+            ReceiverStream::new(receiver),
+            client,
+            HashSet::new(),
+            0,
+            &sapling,
+            &orchard,
+            &ironwood,
+            Default::default(),
+            false,
+            decrypted,
+            cancellation,
+            None,
+            ScanWait::new(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), scan)
+            .await
+            .expect("the scan error ends the sync");
+
+        let error = format!("{:#}", result.expect_err("the scan error"));
+        assert!(error.contains("channel closed"), "{error}");
+    }
+
+    fn completed(root: u8) -> CompletedSubtree {
+        CompletedSubtree {
+            root: [root; 32],
+            height: 1,
+            hash: [root; 32],
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_subtree_roots_first_failure_stops_asking() {
+        let server = ScriptedRanges::new(vec![]).serving_roots(vec![
+            Ok(vec![completed(1)]),
+            Err(anyhow::anyhow!("unimplemented")),
+        ]);
+        let asked = server.roots_asked.clone();
+        let mut client: Client = Box::new(server);
+        let empty = CommitmentTreeFrontier::default();
+
+        let [sapling, orchard, ironwood] =
+            fetch_subtree_roots(&mut client, [&empty, &empty, &empty], 1_000).await;
+
+        assert_eq!(*asked.lock().expect("lock"), vec![(0, 0), (1, 0)]);
+        assert_eq!(sapling.roots, vec![completed(1)]);
+        assert!(orchard.roots.is_empty() && ironwood.roots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fetch_subtree_roots_short_range_asks_nothing() {
+        let server = ScriptedRanges::new(vec![]);
+        let asked = server.roots_asked.clone();
+        let mut client: Client = Box::new(server);
+        let empty = CommitmentTreeFrontier::default();
+
+        let roots = fetch_subtree_roots(&mut client, [&empty, &empty, &empty], 999).await;
+
+        assert!(asked.lock().expect("lock").is_empty());
+        assert!(roots.iter().all(|roots| roots.roots.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn shielded_sync_ineligible_transport_requests_the_whole_range_once_on_the_callers_client(
+    ) {
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let caller = Fake::new(0, 100);
+        let asked = caller.asked.clone();
+        let mut client: Client = Box::new(caller);
+        let (progress, _progress) = tokio::sync::mpsc::channel(100);
+        let (_cancel, cancellation) = broadcast::channel(1);
+
+        shielded_sync(
+            &Network::Main,
+            &coin.get_pool().expect("pool"),
+            &mut client,
+            &[(account, false)],
+            2_000_001,
+            2_000_200,
+            u32::MAX,
+            HashSet::new(),
+            false,
+            progress,
+            cancellation,
+            None,
+        )
+        .await
+        .expect("synced");
+
+        assert_eq!(*asked.lock().expect("lock"), vec![(2_000_001, 2_000_200)]);
+    }
+
+    #[tokio::test]
+    async fn shielded_sync_cancelled_stops_the_parallel_download() {
+        let coin = file_backed_coin().await;
+        let mut connection = coin.get_connection().await.expect("connection");
+        let account = restore(&mut connection, TEST_PHRASE, 0, None)
+            .await
+            .expect("restore");
+        let server = Fake {
+            silent: true,
+            ..Fake::new(0, 100)
+        };
+        let open = server.open.clone();
+        let (more, _) = factory(None, server.clone());
+        let plan = FetchPlan {
+            factory: more,
+            config: cfg(64 << 20),
+        };
+        let mut client: Client = Box::new(server);
+        let (progress, _progress) = tokio::sync::mpsc::channel(100);
+        let (cancel, cancellation) = broadcast::channel(1);
+        let pool = coin.get_pool().expect("pool");
+        let accounts = [(account, false)];
+        let sync = shielded_sync(
+            &Network::Main,
+            &pool,
+            &mut client,
+            &accounts,
+            2_000_001,
+            2_003_000,
+            u32::MAX,
+            HashSet::new(),
+            false,
+            progress,
+            cancellation,
+            Some(plan),
+        );
+        let cancelling = async {
+            let started =
+                eventually(|| open.load(Ordering::SeqCst) >= 2, Duration::from_secs(2)).await;
+            let _ = cancel.send(());
+            started
+        };
+
+        let (_, started) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(sync, cancelling)
+        })
+        .await
+        .expect("the sync returned after the cancel");
+
+        assert!(started, "the parallel download never started");
+        // Well inside the 5 s `piece_stall` a lingering stream would wait out.
+        assert!(
+            eventually(|| open.load(Ordering::SeqCst) == 0, Duration::from_secs(1)).await,
+            "{} streams still open",
+            open.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn shielded_sync_keeps_the_outputs_of_own_payments_only_for_a_private_lookup() {
+        for (keep_pending, expected) in [(true, vec![(3, 0), (3, 1)]), (false, vec![])] {
+            let coin = file_backed_coin().await;
+            let mut connection = coin.get_connection().await.expect("connection");
+            let account = restore(&mut connection, TEST_PHRASE, 0, None)
+                .await
+                .expect("restore");
+            let nullifier = vec![5; 32];
+            let witness = zcash_trees::warp::Witness::default();
+            let witness = bincode::encode_to_vec(&witness, bincode::config::legacy());
+            sqlx::query(
+                "INSERT INTO notes(account, height, pool, scope, nullifier, tx, value, cmx, position)
+                VALUES (?1, 2000000, 2, 0, ?2, 0, 90000, x'01', 0);
+                INSERT INTO witnesses(account, note, height, witness)
+                SELECT account, id_note, height, ?3 FROM notes",
+            )
+            .bind(account)
+            .bind(&nullifier)
+            .bind(witness.expect("witness"))
+            .execute(&mut *connection)
+            .await
+            .expect("note");
+            let spend = CompactOrchardAction {
+                nullifier,
+                ..recorded_compact()
+            };
+            let payment = CompactTx {
+                hash: vec![7; 32],
+                actions: vec![spend],
+                ironwood_actions: vec![recorded_compact(), recorded_compact()],
+                ..Default::default()
+            };
+            let foreign = CompactTx {
+                hash: vec![8; 32],
+                ironwood_actions: vec![recorded_compact()],
+                ..Default::default()
+            };
+            let block = CompactBlock {
+                vtx: vec![foreign, payment],
+                ..chained(2_000_001)
+            };
+            let mut client: Client =
+                Box::new(ScriptedRanges::new(vec![Reply::Ends(vec![Ok(block)])]));
+            let (progress, _progress) = tokio::sync::mpsc::channel(100);
+            let (_cancel, cancellation) = broadcast::channel(1);
+
+            shielded_sync(
+                &Network::Main,
+                &coin.get_pool().expect("pool"),
+                &mut client,
+                &[(account, false)],
+                2_000_001,
+                2_000_001,
+                u32::MAX,
+                HashSet::new(),
+                keep_pending,
+                progress,
+                cancellation,
+                None,
+            )
+            .await
+            .expect("synced");
+
+            let kept: Vec<(u8, u32)> =
+                sqlx::query_as("SELECT pool, vout FROM pending_outputs ORDER BY pool, vout")
+                    .fetch_all(&mut *connection)
+                    .await
+                    .expect("pending outputs");
+            assert_eq!(kept, expected);
+        }
+    }
+
+    #[test]
+    fn pending_outputs_are_those_of_the_transactions_an_account_spent_in() {
+        let action = |id: u8| CompactOrchardAction {
+            cmx: vec![id; 32],
+            ..Default::default()
+        };
+        let tx = |id: u8, sapling: usize, actions: &[u8]| CompactTx {
+            hash: vec![id],
+            outputs: vec![Default::default(); sapling],
+            ironwood_actions: actions.iter().map(|id| action(*id)).collect(),
+            ..Default::default()
+        };
+        let at = |height, vtx| CompactBlock {
+            height,
+            vtx,
+            ..Default::default()
+        };
+        let blocks = [
+            at(10, vec![tx(1, 1, &[1, 2]), tx(2, 0, &[3])]),
+            at(11, vec![tx(3, 1, &[4])]),
+        ];
+        let spenders = Spenders::from([(10, 1, 7), (11, 0, 7), (11, 0, 8)]);
+
+        let pending = pending_outputs(&blocks, 100, &spenders);
+
+        let row = |account, txid: u8, pool, data| PendingOutput {
+            account,
+            txid: vec![txid],
+            pool,
+            vout: 0,
+            data,
+        };
+        let look_up = |position, id| {
+            PirData::Action(PendingAction {
+                position,
+                compact: action(id),
+            })
+        };
+        assert_eq!(
+            pending,
+            [
+                row(7, 2, 3, look_up(102, 3)),
+                row(7, 3, 1, PirData::PublicOnly),
+                row(7, 3, 3, look_up(103, 4)),
+                row(8, 3, 1, PirData::PublicOnly),
+                row(8, 3, 3, look_up(103, 4)),
+            ]
+        );
     }
 }

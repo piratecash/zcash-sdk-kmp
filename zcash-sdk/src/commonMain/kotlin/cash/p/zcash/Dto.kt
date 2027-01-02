@@ -47,8 +47,10 @@ internal data class AddressesDto(
     val orchard: String? = null,
     val transparent: String? = null,
     val diversifierIndex: Int,
+    val postQuantum: String? = null,
 ) {
-    fun toAddresses(): Addresses = Addresses(unified, sapling, orchard, transparent, diversifierIndex)
+    fun toAddresses(): Addresses =
+        Addresses(unified, sapling, orchard, transparent, diversifierIndex, postQuantum)
 }
 
 @Serializable
@@ -57,6 +59,7 @@ internal data class RecipientDto(
     val amount: Long,
     val pools: Int? = null,
     val memo: String? = null,
+    val opReturn: String? = null,
 )
 
 /** ZSA fields are not exposed to Kotlin yet; rlz fills them from `Recipient::default()`. */
@@ -65,6 +68,7 @@ private fun Recipient.toDto(): RecipientDto = RecipientDto(
     amount = amount,
     pools = pools?.mask,
     memo = memo,
+    opReturn = opReturn,
 )
 
 @Serializable
@@ -94,6 +98,8 @@ internal data class TxPlanDto(
     val fee: Long,
     val canSign: Boolean,
     val canBroadcast: Boolean,
+    val steps: Int = 1,
+    val opReturn: String? = null,
 ) {
     fun toTransactionPlan(): TransactionPlan = TransactionPlan(
         height = height,
@@ -102,6 +108,8 @@ internal data class TxPlanDto(
         fee = fee,
         canSign = canSign,
         canBroadcast = canBroadcast,
+        steps = steps,
+        opReturn = opReturn,
     )
 }
 
@@ -117,6 +125,9 @@ internal data class TransactionDto(
     val totalReceived: Long = 0,
     val isChange: Boolean = false,
     val recipient: String? = null,
+    val poolValues: List<PoolValueDto> = emptyList(),
+    val failed: Boolean = false,
+    val missingDetails: String? = null,
 ) {
     fun toTransaction(): Transaction = Transaction(
         id = id,
@@ -129,8 +140,15 @@ internal data class TransactionDto(
         totalReceived = totalReceived,
         isChange = isChange,
         recipient = recipient,
+        // A pool this SDK version does not know must not hide the rest of the history.
+        poolValues = poolValues.mapNotNull { dto -> dto.pool.toPoolOrNull()?.to(dto.value) }.toMap(),
+        failed = failed,
+        missingDetails = MissingDetails.entries.firstOrNull { it.code == missingDetails },
     )
 }
+
+@Serializable
+internal data class PoolValueDto(val pool: Int, val value: Long)
 
 internal fun parseAccounts(json: String): List<AccountInfo> =
     nativeJson.decodeFromString<List<AccountDto>>(json).map(AccountDto::toAccountInfo)
@@ -143,6 +161,8 @@ internal fun parseAddresses(json: String): Addresses =
 
 internal fun encodeRecipients(recipients: List<Recipient>): String =
     nativeJson.encodeToString(recipients.map(Recipient::toDto))
+
+internal fun encodeAddresses(addresses: List<String>): String = nativeJson.encodeToString(addresses)
 
 internal fun parseTransactionPlan(json: String): TransactionPlan =
     nativeJson.decodeFromString<TxPlanDto>(json).toTransactionPlan()
@@ -365,7 +385,10 @@ internal data class ExternalActionDto(
 internal fun parseExternalSigningView(json: String): ExternalSigningView =
     nativeJson.decodeFromString<ExternalSigningViewDto>(json).toExternalSigningView()
 
-/** The native layer returns available, locked, change, value per pool in [Pool] bit order. */
+/**
+ * The native layer returns available, locked, change, value per pool in [Pool] bit order, then
+ * the count of transparent linkability groups.
+ */
 internal fun LongArray.toPoolBalance(): PoolBalance =
     PoolBalance(
         Pool.entries.associateWith { pool ->
@@ -375,6 +398,11 @@ internal fun LongArray.toPoolBalance(): PoolBalance =
                 locked = getOrElse(base + 1) { 0L },
                 changePending = getOrElse(base + 2) { 0L },
                 valuePending = getOrElse(base + 3) { 0L },
+                transparentGroups = if (pool == Pool.TRANSPARENT) {
+                    getOrElse(Pool.entries.size * BALANCE_FIELDS) { 0L }.toInt()
+                } else {
+                    0
+                },
             )
         }
     )
@@ -382,8 +410,9 @@ internal fun LongArray.toPoolBalance(): PoolBalance =
 private const val BALANCE_FIELDS = 4
 
 /** [Pool.bit] is the wire index for a single pool (distinct from [PoolSet]'s bitmask). */
-private fun Int.toPool(): Pool =
-    checkNotNull(Pool.entries.firstOrNull { it.bit == this }) { "Unknown pool bit: $this" }
+private fun Int.toPool(): Pool = checkNotNull(toPoolOrNull()) { "Unknown pool bit: $this" }
+
+private fun Int.toPoolOrNull(): Pool? = Pool.entries.firstOrNull { it.bit == this }
 
 @Serializable
 internal data class MigrationStatusDto(
@@ -420,6 +449,7 @@ internal fun parseAddressKind(wire: String): ZcashAddressKind? = when (wire) {
     "sapling" -> ZcashAddressKind.SAPLING
     "unified" -> ZcashAddressKind.UNIFIED
     "tex" -> ZcashAddressKind.TEX
+    "post_quantum" -> ZcashAddressKind.POST_QUANTUM
     "invalid" -> null
     else -> throw ZcashException("Unknown address kind: $wire")
 }
@@ -428,10 +458,18 @@ internal fun parseAddressKind(wire: String): ZcashAddressKind? = when (wire) {
 @Serializable
 internal data class AddressReceiversDto(
     @SerialName("has_transparent") val hasTransparent: Boolean,
+    @SerialName("has_sapling") val hasSapling: Boolean = false,
+    @SerialName("has_orchard") val hasOrchard: Boolean = false,
 )
 
 internal fun parseAddressReceivers(json: String): AddressReceivers =
-    AddressReceivers(nativeJson.decodeFromString<AddressReceiversDto>(json).hasTransparent)
+    nativeJson.decodeFromString<AddressReceiversDto>(json).let {
+        AddressReceivers(
+            hasTransparent = it.hasTransparent,
+            hasSapling = it.hasSapling,
+            hasOrchard = it.hasOrchard,
+        )
+    }
 
 private fun String.toMigrationPhase(): MigrationPhase = when (this) {
     "splitting" -> MigrationPhase.SPLITTING
@@ -459,22 +497,53 @@ internal data class BroadcastResultDto(
     val errorCode: Int,
     val message: String,
     val inputsReleased: Boolean = false,
+    val status: String? = null,
+    val saplingFrozen: Boolean = false,
 )
 
 internal fun parseBroadcastResult(json: String): BroadcastResult =
     nativeJson.decodeFromString<BroadcastResultDto>(json).let {
-        BroadcastResult(errorCode = it.errorCode, message = it.message, inputsReleased = it.inputsReleased)
+        BroadcastResult(
+            errorCode = it.errorCode,
+            message = it.message,
+            inputsReleased = it.inputsReleased,
+            status = it.status?.toBroadcastStatus() ?: verdictStatus(it.errorCode),
+            saplingFrozen = it.saplingFrozen,
+        )
     }
+
+private fun String.toBroadcastStatus(): BroadcastStatus = when (this) {
+    "accepted" -> BroadcastStatus.ACCEPTED
+    "queued" -> BroadcastStatus.QUEUED
+    "rejected" -> BroadcastStatus.REJECTED
+    else -> throw ZcashException("Unknown broadcast status: $this")
+}
+
+@Serializable
+internal data class SendSummaryDto(
+    val recipients: List<String>,
+    val amount: Long,
+)
+
+internal fun encodeSendSummary(summary: SendSummary?): String? =
+    summary?.let { nativeJson.encodeToString(SendSummaryDto(it.recipients, it.amount)) }
 
 @Serializable
 internal data class MaxSendableDto(
     val amount: Long,
     val fee: Long,
+    val limitedBySize: Boolean,
+    val sourcePools: Int? = null,
 )
 
 internal fun parseMaxSendable(json: String): MaxSendable =
     nativeJson.decodeFromString<MaxSendableDto>(json).let {
-        MaxSendable(amount = it.amount, fee = it.fee)
+        MaxSendable(
+            amount = it.amount,
+            fee = it.fee,
+            limitedBySize = it.limitedBySize,
+            sourcePools = it.sourcePools?.let(::PoolSet),
+        )
     }
 
 @Serializable

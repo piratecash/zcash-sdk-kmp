@@ -11,8 +11,8 @@ mod sqlite_log;
 
 use dto::{
     AccountDto, AddressesDto, BroadcastResultDto, DatabaseStatsDto, MaxSendableDto,
-    MigrationStatusDto, MigrationStepDto, NetworkStatsDto, RecipientDto, ServerProbeDto, TxDto,
-    TxPlanDto,
+    MigrationStatusDto, MigrationStepDto, NetworkStatsDto, RecipientDto, SendSummaryDto,
+    ServerProbeDto, TxDto, TxPlanDto,
 };
 use jni::errors::ErrorPolicy;
 use jni::objects::{JByteArray, JIntArray, JLongArray, JObject, JObjectArray, JString};
@@ -20,35 +20,46 @@ use jni::refs::Reference;
 use jni::sys::{jboolean, jbyte, jint, jlong};
 use jni::{Env, EnvUnowned};
 use rlz::api::account::{
-    address_kind, address_receivers, addresses_from_key, delete_account, derive_unified_address,
-    generate_next_receive_address, get_account_pools, get_account_ufvk, list_accounts,
-    list_tx_history, new_account, next_unused_receive_address, orchard_only_address,
-    receivers_from_ua, receivers_of, transparent_address_balance, transparent_address_of_tex,
+    address_kind, address_receivers, addresses_from_key, balance_and_transparent_groups,
+    delete_account, derive_post_quantum_address, derive_unified_address,
+    generate_next_receive_address, get_account_pools, get_account_ufvk,
+    highest_stored_receive_index, highest_used_receive_index, list_accounts, list_tx_history,
+    new_account, next_unused_receive_address, orchard_only_address, post_quantum_address,
+    receivers_from_ua, receivers_of, register_post_quantum_key, reserve_receive_addresses_through,
+    sapling_only_address, transparent_address_balance, transparent_address_of_tex,
     transparent_coverage, transparent_receive_index, ua_from_ufvk, unified_address, AddressKind,
     NewAccount,
 };
-use rlz::api::coin::{database_stats, init_datadir, Coin};
+use rlz::api::coin::{database_stats, init_datadir, release_pool, Coin};
 use rlz::api::key::{
-    derive_sapling_viewing_key, derive_spending_key, derive_transparent_account_key, derive_ufvk,
-    generate_seed, get_key_pools, import_spending_key, is_spending_key,
+    derive_sapling_viewing_key, derive_seed, derive_spending_key, derive_transparent_account_key,
+    derive_ufvk, generate_seed, get_key_pools, import_spending_key, is_spending_key,
 };
 use rlz::api::migrate::{migration_status, migration_step};
-use rlz::api::network::{get_current_height, probe_server};
+use rlz::api::network::{get_current_height, is_sapling_closed_for_coin, probe_server};
 use rlz::api::pay::{
-    apply_external_signatures, apply_transparent_signatures, broadcast, external_signing_view,
-    extract_transaction, fee_per_action, max_sendable, pack_transaction, prepare,
-    prove_transaction, reserve_for_broadcast, sign_transaction_with_key, to_plan, transaction_id,
+    apply_external_signatures, apply_transparent_signatures, broadcast, broadcast_package,
+    external_signing_view, extract_transaction, fee_per_action, max_sendable, pack_transaction,
+    prepare, prove_transaction, remember_sent_addresses, reserve_for_broadcast,
+    reserve_package_for_broadcast, sign_transaction_with_key, to_plan, transaction_id,
     transparent_signing_request, unpack_transaction, PaymentOptions, PcztPackage,
 };
 use rlz::api::sapling::set_legacy_params_dir;
 use rlz::api::sqlite_log::{describe, record};
-use rlz::api::sweep::discover_transparent_addresses;
-use rlz::api::sync::{balance_breakdown, cancel_sync, max_spendable_from_pools};
-use rlz::net::network_stats;
-use rlz::pay::pool::ALL_POOLS;
+use rlz::api::sweep::{discover_transparent_address_range, discover_transparent_addresses};
+use rlz::api::sync::{cancel_sync, max_spendable_from_pools};
+use rlz::details::fetch_publicly;
+use rlz::net::{
+    network_stats,
+    pir::{check_server_url, PirMode, PublicLookupConsent},
+};
+use rlz::pay::delivery::SendSummary;
+use rlz::pay::fee::MAX_RELAY_TX_SIZE;
+use rlz::pay::pool::{ALL_POOLS, PQ_SOURCE};
 use rlz::pay::reserve::OwnInputs;
 use rlz::pay::Recipient;
-use rlz::sync::synchronize_impl;
+use rlz::sync::fetch::BlockDownload;
+use rlz::sync::synchronize_with;
 use serde::Serialize;
 use std::any::Any;
 use std::path::PathBuf;
@@ -147,8 +158,26 @@ fn with_server(
         .set_proxy(proxy)
 }
 
+/// The ids of Kotlin's `PrivateLookupMode`.
+fn pir_mode(id: jbyte) -> anyhow::Result<PirMode> {
+    Ok(match id {
+        0 => PirMode::Off,
+        1 => PirMode::On,
+        _ => anyhow::bail!("unknown private lookup mode {id}"),
+    })
+}
+
+/// 0, which no setting has, stands for no consent.
+fn consent_arg(setting: jlong) -> Option<PublicLookupConsent> {
+    (setting != 0).then_some(PublicLookupConsent(setting as u64))
+}
+
+fn closed_wallet() -> BridgeError {
+    BridgeError("wallet is closed".to_string())
+}
+
 fn wallet(handle: jlong) -> Result<Coin, BridgeError> {
-    registry::get(handle).ok_or_else(|| BridgeError("wallet is closed".to_string()))
+    registry::get(handle).ok_or_else(closed_wallet)
 }
 
 /// A wallet's own account is per call, so the registry entry is never mutated to read a balance.
@@ -347,6 +376,8 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_open<'local>(
     server_type: jbyte,
     transport: jbyte,
     proxy: JString<'local>,
+    private_lookup_mode: jbyte,
+    private_lookup_url: JString<'local>,
 ) -> jlong {
     unowned_env
         .with_env(|env| -> Result<jlong, BridgeError> {
@@ -354,12 +385,14 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_open<'local>(
             let db_key = optional_bytes(&db_key, env)?;
             let url = url.try_to_string(env)?;
             let proxy = proxy.try_to_string(env)?;
+            let private_lookup_url = private_lookup_url.try_to_string(env)?;
 
             let opened = runtime().block_on(async {
                 let coin = Coin::new(Some(coin as u8))
                     .open_database_with_key(db_path, db_key)
                     .await?;
-                with_server(coin, url, server_type, transport, proxy)
+                with_server(coin, url, server_type, transport, proxy)?
+                    .set_private_lookup(pir_mode(private_lookup_mode)?, private_lookup_url)
             })?;
             Ok(registry::insert(opened))
         })
@@ -375,6 +408,19 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_databaseStats<'local>(
     unowned_env
         .with_env(|env| -> Result<JString<'local>, BridgeError> {
             to_json(env, &DatabaseStatsDto::from(database_stats()))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// The largest serialized transaction a node relays: the SDK refuses to reserve or send more.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_maxRelayTxSize<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> Result<jint, BridgeError> {
+            Ok(jint::try_from(MAX_RELAY_TX_SIZE).map_err(anyhow::Error::from)?)
         })
         .resolve::<ThrowNativeError>()
 }
@@ -419,8 +465,8 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_probeServer<'local>(
         .resolve::<ThrowNativeError>()
 }
 
-/// Idempotent, and deliberately does not call `close_pool`: rlz `expect`s the pool on 36 paths, so
-/// dropping it under an in-flight call would abort the process instead of failing the call.
+/// Idempotent, and leaves the pool open: a later open of the same path reuses it. Erasing the files
+/// takes [Java_cash_p_zcash_ZcashJni_releaseDatabase] afterwards.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_close<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -431,6 +477,27 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_close<'local>(
         .with_env(|_env| -> Result<(), BridgeError> {
             registry::remove(handle);
             Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Needs no open wallet, and refuses while one on `db_path` is still open: closing the pool under it
+/// would leave that wallet failing every call.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_releaseDatabase<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    db_path: JString<'local>,
+    timeout_ms: jlong,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> Result<jboolean, BridgeError> {
+            let db_path = db_path.try_to_string(env)?;
+            if registry::holds_path(&db_path) {
+                return Ok(false);
+            }
+            let timeout = Duration::from_millis(timeout_ms.max(0) as u64);
+            Ok(runtime().block_on(release_pool(&db_path, timeout)))
         })
         .resolve::<ThrowNativeError>()
 }
@@ -542,6 +609,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_setServer<'local>(
             let proxy = proxy.try_to_string(env)?;
             let server = with_server(wallet(handle)?, url, server_type, transport, proxy)?;
             server.check_server()?;
+            rlz::pq::reset_server(&server.url);
             registry::update(handle, |coin| {
                 coin.url = server.url;
                 coin.server_type = server.server_type;
@@ -549,6 +617,94 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_setServer<'local>(
                 coin.proxy = server.proxy;
             });
             Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Validated before anything is stored. Lookups running under the old setting end.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_setPrivateLookup<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    mode: jbyte,
+    url: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> Result<(), BridgeError> {
+            let mode = pir_mode(mode)?;
+            let url = url.try_to_string(env)?;
+            // Under the lock: of two changes at once, the last must also be the one left stored.
+            registry::update(handle, |coin| -> anyhow::Result<()> {
+                *coin = coin.clone().set_private_lookup(mode, url)?;
+                Ok(())
+            })
+            .ok_or_else(closed_wallet)??;
+            Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// 0 when there is nothing for the user to agree to.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_publicLookupConsent<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> Result<jlong, BridgeError> {
+            let consent = wallet(handle)?.private_lookup.consent();
+            Ok(consent.map_or(0, |PublicLookupConsent(setting)| setting as jlong))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_isPrivateLookupUrl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    url: JString<'local>,
+) -> jboolean {
+    unowned_env
+        .with_env(|env| -> Result<jboolean, BridgeError> {
+            Ok(check_server_url(&url.try_to_string(env)?).is_ok())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Asks the wallet's server for that one transaction, whatever the private lookup setting.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_fetchDetailsPublicly<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    txid: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> Result<(), BridgeError> {
+            let coin = wallet(handle)?;
+            let txid = txid.try_to_string(env)?;
+            runtime().block_on(fetch_publicly(&coin, account as u32, &txid))?;
+            Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// False once a sync found the wallet's server refusing post-quantum lookups; `setServer` clears it.
+/// A private lookup finds such payments whatever that server supports.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_postQuantumHistoryAvailable<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) -> jboolean {
+    unowned_env
+        .with_env(|_env| -> Result<jboolean, BridgeError> {
+            let coin = wallet(handle)?;
+            let private = coin.private_lookup.mode() != PirMode::Off;
+            Ok(private || rlz::pq::history_available(&coin.url))
         })
         .resolve::<ThrowNativeError>()
 }
@@ -565,21 +721,25 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_accountAddresses<'local>(
             let coin = wallet(handle)?;
             let account = account as u32;
 
-            let (ufvk, dindex) = runtime().block_on(async {
+            let (ufvk, dindex, post_quantum) = runtime().block_on(async {
                 let ufvk = account_ufvk(account, &coin).await?;
                 let dindex = list_accounts(&coin)
                     .await?
                     .into_iter()
                     .find(|a| a.id == account)
                     .map(|a| a.dindex);
-                anyhow::Ok((ufvk, dindex))
+                let post_quantum = post_quantum_address(account, &coin).await?;
+                anyhow::Ok((ufvk, dindex, post_quantum))
             })?;
 
             let unified = ua_from_ufvk(&ufvk, dindex, &coin)?;
             let receivers = receivers_from_ua(&unified, &coin)?;
             to_json(
                 env,
-                &AddressesDto::new(unified, receivers, dindex.unwrap_or(0)),
+                &AddressesDto {
+                    post_quantum,
+                    ..AddressesDto::new(unified, receivers, dindex.unwrap_or(0))
+                },
             )
         })
         .resolve::<ThrowNativeError>()
@@ -626,8 +786,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_nextTransparentAddress<'local>
         .resolve::<ThrowNativeError>()
 }
 
-/// The lowest receive-scope transparent address that is neither used nor excluded, as
-/// `"{address}\n{certified}\n{gap}"`; `null` when the account has no transparent key.
+/// The lowest receive-scope transparent address above `min_index_exclusive` (none when negative)
+/// that is neither used nor excluded, as `"{address}\n{certified}\n{gap}"`; `null` when the
+/// account has no transparent key.
 ///
 /// `excluded` crosses as one newline-joined string: which addresses have already been handed out
 /// and not yet seen used is knowledge only the caller has.
@@ -638,6 +799,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_nextUnusedTransparentAddress<'
     handle: jlong,
     account: jint,
     excluded: JString<'local>,
+    min_index_exclusive: jint,
 ) -> JString<'local> {
     unowned_env
         .with_env(|env| -> Result<JString<'local>, BridgeError> {
@@ -649,7 +811,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_nextUnusedTransparentAddress<'
                 .map(str::to_owned)
                 .collect();
 
-            match runtime().block_on(next_unused_receive_address(excluded, &coin))? {
+            let floor = u32::try_from(min_index_exclusive).ok();
+
+            match runtime().block_on(next_unused_receive_address(excluded, floor, &coin))? {
                 Some(answer) => Ok(env.new_string(&format!(
                     "{}\n{}\n{}",
                     answer.address, answer.certified, answer.gap
@@ -715,7 +879,65 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_transparentAddressIndex<'local
             let coin = wallet_account(handle, account)?;
             let address = address.try_to_string(env)?;
             let index = runtime().block_on(transparent_receive_index(&coin, &address))?;
-            Ok(index.and_then(|i| jint::try_from(i).ok()).unwrap_or(-1))
+            Ok(index_or_minus_one(index))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+fn index_or_minus_one(index: Option<u32>) -> jint {
+    index.and_then(|i| jint::try_from(i).ok()).unwrap_or(-1)
+}
+
+/// Highest receive-scope index stored for the account, used or not; -1 when none is.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_highestStoredTransparentAddressIndex<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> Result<jint, BridgeError> {
+            let coin = wallet_account(handle, account)?;
+            let index = runtime().block_on(highest_stored_receive_index(&coin))?;
+            Ok(index_or_minus_one(index))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Highest receive-scope index of the account with history in the database; -1 when none has any.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_highestUsedTransparentAddressIndex<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> Result<jint, BridgeError> {
+            let coin = wallet_account(handle, account)?;
+            let index = runtime().block_on(highest_used_receive_index(&coin))?;
+            Ok(index_or_minus_one(index))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Stores every receive-scope address above the highest stored one through `index`. Returns how
+/// many it created.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_reserveTransparentAddressesThrough<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    index: jint,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> Result<jint, BridgeError> {
+            let coin = wallet_account(handle, account)?;
+            let created =
+                runtime().block_on(reserve_receive_addresses_through(index as u32, &coin))?;
+            Ok(created as jint)
         })
         .resolve::<ThrowNativeError>()
 }
@@ -723,6 +945,14 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_transparentAddressIndex<'local
 /// A negative width would wrap to a huge `u32`; zero is what the walk clamps up to one.
 fn concurrency_arg(value: jint) -> u32 {
     u32::try_from(value).unwrap_or(0)
+}
+
+/// A negative `jint` must not wrap to a huge `u32`; rlz clamps what is left.
+fn block_download(max_streams: jint, buffer_megabytes: jint) -> BlockDownload {
+    BlockDownload {
+        max_streams: concurrency_arg(max_streams),
+        buffer_bytes: u64::from(concurrency_arg(buffer_megabytes)) << 20,
+    }
 }
 
 /// Re-derives transparent addresses this account handed out before it was restored, storing the
@@ -736,6 +966,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddresses<'
     end_height: jint,
     gap_limit: jint,
     concurrency: jint,
+    public_lookup: jlong,
 ) -> jint {
     unowned_env
         .with_env(|_env| -> Result<jint, BridgeError> {
@@ -745,8 +976,39 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddresses<'
                 gap_limit as u32,
                 concurrency_arg(concurrency),
                 &coin,
+                consent_arg(public_lookup),
             ))?;
             Ok(added as jint)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Probes every index in `[from_index, to_index)` of both scopes, storing the addresses the server
+/// knows a transaction for. Returns how many stored addresses in that range have history.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_discoverTransparentAddressRange<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    end_height: jint,
+    from_index: jint,
+    to_index: jint,
+    concurrency: jint,
+    public_lookup: jlong,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> Result<jint, BridgeError> {
+            let coin = wallet_account(handle, account)?;
+            let found = runtime().block_on(discover_transparent_address_range(
+                end_height as u32,
+                from_index as u32,
+                to_index as u32,
+                concurrency_arg(concurrency),
+                &coin,
+                consent_arg(public_lookup),
+            ))?;
+            Ok(found as jint)
         })
         .resolve::<ThrowNativeError>()
 }
@@ -767,8 +1029,20 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_deriveAddresses<'local>(
             let passphrase = optional_string(&passphrase, env)?;
             let (unified, dindex) =
                 derive_unified_address(coin, &phrase, passphrase.as_deref(), account_index as u32)?;
+            let post_quantum = derive_post_quantum_address(
+                coin,
+                &phrase,
+                passphrase.as_deref(),
+                account_index as u32,
+            )?;
             let receivers = receivers_of(coin, &unified)?;
-            to_json(env, &AddressesDto::new(unified, receivers, dindex))
+            to_json(
+                env,
+                &AddressesDto {
+                    post_quantum,
+                    ..AddressesDto::new(unified, receivers, dindex)
+                },
+            )
         })
         .resolve::<ThrowNativeError>()
 }
@@ -788,6 +1062,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_addressKind<'local>(
                 Some(AddressKind::Sapling) => "sapling",
                 Some(AddressKind::Unified) => "unified",
                 Some(AddressKind::Tex) => "tex",
+                Some(AddressKind::PostQuantum) => "post_quantum",
                 None => "invalid",
             };
             Ok(env.new_string(kind)?)
@@ -812,6 +1087,19 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_addressReceivers<'local>(
         .resolve::<ThrowNativeError>()
 }
 
+fn optional_ua_component<'local>(
+    env: &mut Env<'local>,
+    coin: jbyte,
+    address: JString<'local>,
+    extract: fn(u8, &str) -> Option<String>,
+) -> Result<JString<'local>, BridgeError> {
+    let address = address.try_to_string(env)?;
+    match extract(coin as u8, &address) {
+        Some(component) => Ok(env.new_string(&component)?),
+        None => Ok(JString::default()),
+    }
+}
+
 /// Stateless: needs no open wallet. The Orchard receiver of a unified `address` alone; `null` otherwise.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_orchardOnlyAddress<'local>(
@@ -821,13 +1109,20 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_orchardOnlyAddress<'local>(
     address: JString<'local>,
 ) -> JString<'local> {
     unowned_env
-        .with_env(|env| -> Result<JString<'local>, BridgeError> {
-            let address = address.try_to_string(env)?;
-            match orchard_only_address(coin as u8, &address) {
-                Some(orchard) => Ok(env.new_string(&orchard)?),
-                None => Ok(JString::default()),
-            }
-        })
+        .with_env(|env| optional_ua_component(env, coin, address, orchard_only_address))
+        .resolve::<ThrowNativeError>()
+}
+
+/// Stateless: needs no open wallet. The Sapling receiver of a unified `address` alone; `null` otherwise.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_saplingOnlyAddress<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    coin: jbyte,
+    address: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| optional_ua_component(env, coin, address, sapling_only_address))
         .resolve::<ThrowNativeError>()
 }
 
@@ -921,6 +1216,23 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_isSpendingKey<'local>(
         .resolve::<ThrowNativeError>()
 }
 
+/// Stateless: needs no open wallet. Whether ZIP 219 has closed Sapling pool deposits at `height`.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_isSaplingClosed<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    height: jint,
+    coin: jbyte,
+) -> jboolean {
+    unowned_env
+        .with_env(|_env| -> Result<jboolean, BridgeError> {
+            let height = u32::try_from(height)
+                .map_err(|_| anyhow::anyhow!("Height must not be negative: {height}"))?;
+            Ok(is_sapling_closed_for_coin(coin as u8, height))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
 /// Stateless: no database is opened, nothing is stored. The caller owns the returned envelope.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_importSpendingKey<'local>(
@@ -938,8 +1250,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_importSpendingKey<'local>(
         .resolve::<ThrowNativeError>()
 }
 
-/// Four longs per pool — available, locked, change pending, value pending — from a single snapshot,
-/// so the split can never be read across two different sync states.
+/// Four longs per pool — available, locked, change pending, value pending — then the count of
+/// transparent linkability groups with funds, from a single snapshot, so the split can never be
+/// read across two different sync states.
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_balance<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -952,8 +1265,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_balance<'local>(
         .with_env(|env| -> Result<JLongArray<'local>, BridgeError> {
             let coin = wallet_account(handle, account)?;
             let confirmations = confirmations.max(0) as u32;
-            let pools = runtime().block_on(balance_breakdown(confirmations, &coin))?;
-            let pools: Vec<i64> = pools
+            let (pools, groups) =
+                runtime().block_on(balance_and_transparent_groups(confirmations, &coin))?;
+            let mut pools: Vec<i64> = pools
                 .0
                 .into_iter()
                 .flat_map(|b| {
@@ -965,6 +1279,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_balance<'local>(
                     ]
                 })
                 .collect();
+            pools.push(groups.into());
 
             let array = env.new_long_array(pools.len())?;
             array.set_region(env, 0, &pools)?;
@@ -988,7 +1303,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_maxSpendable<'local>(
         .with_env(|_env| -> Result<jlong, BridgeError> {
             let coin = wallet_account(handle, account)?;
             let confirmations = confirmations.max(0) as u32;
-            let pool_mask = (pool_mask.max(0) as u32 & ALL_POOLS as u32) as u8;
+            let pool_mask = (pool_mask.max(0) as u32 & (ALL_POOLS | 1 << PQ_SOURCE) as u32) as u8;
             let max =
                 runtime().block_on(max_spendable_from_pools(confirmations, pool_mask, &coin))?;
             Ok(max as jlong)
@@ -1013,8 +1328,9 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_listTransactions<'local>(
         .resolve::<ThrowNativeError>()
 }
 
-/// Blocks until the sync finishes. Failures — cancellation included — arrive through the sink, so
-/// the error slot, not the return value, decides whether this throws.
+/// Blocks until the sync finishes and returns the height it went to. Failures — cancellation
+/// included — arrive through the sink, so the error slot, not that height, decides whether this
+/// throws.
 #[allow(clippy::too_many_arguments)]
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_synchronize<'local>(
@@ -1027,15 +1343,18 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_synchronize<'local>(
     transparent_limit: jint,
     checkpoint_age: jint,
     noskip_details: jboolean,
-) {
+    max_streams: jint,
+    buffer_megabytes: jint,
+    public_lookup: jlong,
+) -> jint {
     unowned_env
-        .with_env(|env| -> Result<(), BridgeError> {
+        .with_env(|env| -> Result<jint, BridgeError> {
             let coin = wallet(handle)?;
             let accounts = account_ids(&accounts, env)?;
             let sink = progress::sink();
             sink.reset();
 
-            runtime().block_on(synchronize_impl(
+            let reached = runtime().block_on(synchronize_with(
                 sink.clone(),
                 accounts,
                 current_height as u32,
@@ -1044,9 +1363,12 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_synchronize<'local>(
                 checkpoint_age as u32,
                 noskip_details,
                 &coin,
+                block_download(max_streams, buffer_megabytes),
+                consent_arg(public_lookup),
             ))?;
 
-            sink.outcome().map_err(BridgeError)
+            sink.outcome().map_err(BridgeError)?;
+            Ok(reached as jint)
         })
         .resolve::<ThrowNativeError>()
 }
@@ -1359,14 +1681,47 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_signTransaction<'local>(
     account: jint,
     pkg: JByteArray<'local>,
     spending_key: JByteArray<'local>,
+    pq_seed: JByteArray<'local>,
 ) -> JByteArray<'local> {
     unowned_env
         .with_env(|env| -> Result<JByteArray<'local>, BridgeError> {
             let package = unpack_package(env, &pkg)?;
             let coin = wallet_account(handle, account)?;
             let usk = Zeroizing::new(env.convert_byte_array(&spending_key)?);
-            let signed = runtime().block_on(sign_transaction_with_key(&package, &coin, &usk))?;
+            let pq_seed = optional_bytes(&pq_seed, env)?.map(Zeroizing::new);
+            let signed = runtime().block_on(sign_transaction_with_key(
+                &package,
+                &coin,
+                &usk,
+                pq_seed.as_deref().map(Vec::as_slice),
+            ))?;
             pack_package(env, &signed)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// The account's post-quantum address, or null for an account without a seed or a network
+/// without NU8. The seed is erased here; only the address is stored.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_registerPostQuantumKey<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    seed: JByteArray<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'local>, BridgeError> {
+            let seed = Zeroizing::new(env.convert_byte_array(&seed)?);
+            let address = runtime().block_on(register_post_quantum_key(
+                account as u32,
+                &seed,
+                &wallet(handle)?,
+            ))?;
+            match address {
+                Some(address) => Ok(env.new_string(address)?),
+                None => Ok(JString::default()),
+            }
         })
         .resolve::<ThrowNativeError>()
 }
@@ -1392,6 +1747,24 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_deriveSpendingKey<'local>(
                 account_index as u32,
             )?);
             Ok(env.byte_array_from_slice(&key)?)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+/// Stateless: no database is opened, nothing is stored. The caller owns the seed.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_deriveSeed<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    phrase: JString<'local>,
+    passphrase: JString<'local>,
+) -> JByteArray<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JByteArray<'local>, BridgeError> {
+            let phrase = Zeroizing::new(phrase.try_to_string(env)?);
+            let passphrase = Zeroizing::new(optional_string(&passphrase, env)?);
+            let seed = derive_seed(&phrase, passphrase.as_deref())?;
+            Ok(env.byte_array_from_slice(seed.as_slice())?)
         })
         .resolve::<ThrowNativeError>()
 }
@@ -1544,6 +1917,82 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_reserveForBroadcast<'local>(
         .resolve::<ThrowNativeError>()
 }
 
+/// `null` means the host gives no summary: the send is not kept for delivery.
+fn optional_summary(
+    summary_json: &JString<'_>,
+    env: &Env<'_>,
+) -> Result<Option<SendSummary>, BridgeError> {
+    let Some(json) = optional_string(summary_json, env)? else {
+        return Ok(None);
+    };
+    let dto: SendSummaryDto = serde_json::from_str(&json)?;
+    Ok(Some(dto.into()))
+}
+
+/// Returns the txid; a payment to a TEX address is identified by its second transaction.
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_reservePackageForBroadcast<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    pkg: JByteArray<'local>,
+    summary_json: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'local>, BridgeError> {
+            let package = unpack_package(env, &pkg)?;
+            let summary = optional_summary(&summary_json, env)?;
+            let coin = wallet_account(handle, account)?;
+            let txid =
+                runtime().block_on(reserve_package_for_broadcast(&package, summary, &coin))?;
+            Ok(env.new_string(txid)?)
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_broadcastPackage<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    height: jint,
+    pkg: JByteArray<'local>,
+    summary_json: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| -> Result<JString<'local>, BridgeError> {
+            let package = unpack_package(env, &pkg)?;
+            let summary = optional_summary(&summary_json, env)?;
+            let coin = wallet_account(handle, account)?;
+            let outcome =
+                runtime().block_on(broadcast_package(height as u32, &package, summary, &coin))?;
+            to_json(env, &BroadcastResultDto::from(outcome))
+        })
+        .resolve::<ThrowNativeError>()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_cash_p_zcash_ZcashJni_rememberSentAddresses<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    account: jint,
+    tx: JByteArray<'local>,
+    addresses_json: JString<'local>,
+) {
+    unowned_env
+        .with_env(|env| -> Result<(), BridgeError> {
+            let raw = env.convert_byte_array(&tx)?;
+            let addresses: Vec<String> = serde_json::from_str(&addresses_json.try_to_string(env)?)?;
+            let coin = wallet_account(handle, account)?;
+            runtime().block_on(remember_sent_addresses(&raw, &addresses, &coin))?;
+            Ok(())
+        })
+        .resolve::<ThrowNativeError>()
+}
+
 #[no_mangle]
 pub extern "system" fn Java_cash_p_zcash_ZcashJni_migrationStatus<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1583,6 +2032,7 @@ pub extern "system" fn Java_cash_p_zcash_ZcashJni_migrationStep<'local>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rlz::sync::fetch::fetch_config;
 
     fn account(key: &str, birth_height: jint) -> NewAccount {
         build_new_account(
@@ -1607,6 +2057,15 @@ mod tests {
     }
 
     #[test]
+    fn private_lookup_args_map_every_mode_and_a_missing_consent() {
+        let modes = [0, 1].map(|id| pir_mode(id).unwrap());
+        assert_eq!(modes, [PirMode::Off, PirMode::On]);
+        assert!(pir_mode(2).is_err());
+        assert_eq!(consent_arg(0), None);
+        assert_eq!(consent_arg(7), Some(PublicLookupConsent(7)));
+    }
+
+    #[test]
     fn concurrency_arg_negative_becomes_zero() {
         assert_eq!(0, concurrency_arg(-1));
         assert_eq!(0, concurrency_arg(jint::MIN));
@@ -1616,6 +2075,27 @@ mod tests {
     fn concurrency_arg_positive_passes_through() {
         assert_eq!(8, concurrency_arg(8));
         assert_eq!(0, concurrency_arg(0));
+    }
+
+    #[test]
+    fn block_download_jni_values_map_to_streams_and_bytes() {
+        assert_eq!(
+            BlockDownload {
+                max_streams: 2,
+                buffer_bytes: 8 << 20,
+            },
+            block_download(2, 8)
+        );
+    }
+
+    #[test]
+    fn block_download_zero_and_negative_values_are_clamped() {
+        for (streams, megabytes) in [(0, 0), (-1, -1), (jint::MIN, jint::MIN)] {
+            let config = fetch_config(&block_download(streams, megabytes));
+
+            assert_eq!(1, config.max_streams, "{streams}");
+            assert_eq!(1 << 20, config.mem_cap, "{megabytes}");
+        }
     }
 
     #[test]

@@ -30,7 +30,8 @@ Rust triples: `aarch64-linux-android` + `armv7-linux-androideabi` (matching pcas
     zcash-sdk/src/commonMain      pure API — pools, balances, addresses, sync state
     zcash-sdk/src/jvmSharedMain   the single JNI binding + native library loading
     zcash-sdk/src/androidMain     System.loadLibrary
-    zcash-sdk/src/desktopMain     unpack the binary from the jar, then System.load
+    zcash-sdk/src/desktopMain     unpack the binary from the jar, then System.load; or load it from
+                                  the directory in ZcashNativeLibrary.NATIVE_DIR_PROPERTY
     rust/rlz                      vendored fork of zkool's Rust core
     rust/zcash-jni                the JNI bridge, built into libzcash_sdk_kmp.so
     sample-shared                 the demo app — one Compose Multiplatform UI
@@ -41,11 +42,44 @@ Rust triples: `aarch64-linux-android` + `armv7-linux-androideabi` (matching pcas
 
 The Kotlin surface is in place: opening a wallet, restoring and deleting accounts, per-pool
 balances, addresses, transaction history, a sync flow over `rlz`'s one-shot calls, and the
-PCZT send path (prepare → plan → sign → extract → broadcast). Sapling parameters are
-downloaded and verified by the Rust side on demand.
+PCZT send path (prepare → plan → sign → broadcast(package, height, summary)). Sapling
+parameters are downloaded and verified by the Rust side on demand.
+
+Broadcast the signed package, not extracted bytes: a payment to a TEX address from a shielded
+pool is two transactions (ZIP 320, `TransactionPlan.steps == 2`), and `extract` refuses it. With
+a `SendSummary` the wallet keeps the send and resends it until it is mined or proven never mined;
+`BroadcastStatus.QUEUED` means sent, not failed.
 
 The demo app below exercises all of it on Android and desktop. What is left is rewriting
 pcash's own ZEC layer against this SDK.
+
+## Private lookup
+
+Compact blocks do not say what the wallet's transparent and post-quantum addresses received, nor
+the recipient, memo and fee of its transactions, so a server is asked. `PrivateLookupMode` picks how:
+
+| Mode | Addresses | Transaction details |
+|---|---|---|
+| `OFF` (default) | the wallet's server, by address | the wallet's server, by txid |
+| `ON` | the search server, privately | privately or not at all |
+
+The search server (`PrivateLookupConfig.url`) answers through private information retrieval (PIR):
+
+- **It sees** the wallet's IP address (Tor's or the proxy's when the wallet's `Transport` is one),
+  when and how much the wallet asks, and which ranges of blocks it reads.
+- **It does not see** the addresses, the txids, the amounts, or whether it had an answer.
+- **It is trusted**, as the wallet's server is, not to leave anything out and to tell the amounts and
+  recipients of transparent transactions right. Shielded details are checked against the wallet's
+  keys, and the blocks against the chain of the wallet's own server.
+
+A failed private lookup is never replaced by a public one. When the addresses cannot be looked up,
+the sync ends with `ZcashException.privateLookupFailure`; the user can agree to public address
+lookups for one sync, see `ZcashWallet.publicLookupConsent`. A failed lookup of details does not end
+it: `Transaction.missingDetails` says why a transaction has none, and `fetchDetailsPublicly` asks
+for those of one transaction in public.
+
+The private lookup is for Mainnet only. What was looked up is kept, encrypted, in the directory
+`<database>.pir`: delete it together with the database.
 
 ## Demo app
 

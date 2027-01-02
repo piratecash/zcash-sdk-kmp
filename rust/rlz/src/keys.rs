@@ -8,8 +8,29 @@
 
 use orchard;
 use sapling_crypto;
-use zcash_transparent::keys::TransparentKeyScope;
+use zcash_keys::keys::transparent::TransparentKeyScope;
+use zcash_transparent::bundle::OutPoint;
 use zip32;
+
+/// Serializes a transparent [`OutPoint`] in the 36-byte wire order (`txid || vout_le`) used as
+/// the SQLite `notes.nullifier` key and spend-tracking key.
+pub(crate) fn outpoint_bytes(outpoint: &OutPoint) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(36);
+    bytes.extend_from_slice(outpoint.hash());
+    bytes.extend_from_slice(&outpoint.n().to_le_bytes());
+    bytes
+}
+
+/// The [`OutPoint`] that [`outpoint_bytes`] serialized.
+pub(crate) fn outpoint_from_bytes(bytes: &[u8]) -> anyhow::Result<OutPoint> {
+    let (hash, index) = bytes
+        .split_first_chunk::<32>()
+        .ok_or_else(|| anyhow::anyhow!("outpoint of {} bytes", bytes.len()))?;
+    let index: [u8; 4] = index
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("outpoint of {} bytes", bytes.len()))?;
+    Ok(OutPoint::new(*hash, u32::from_le_bytes(index)))
+}
 
 // ── ScopeExt ──────────────────────────────────────────────────────────────
 
@@ -62,6 +83,7 @@ impl ScopeExt for u8 {
         match self {
             0 => TransparentKeyScope::EXTERNAL,
             1 => TransparentKeyScope::INTERNAL,
+            2 => TransparentKeyScope::EPHEMERAL,
             _ => unreachable!(),
         }
     }

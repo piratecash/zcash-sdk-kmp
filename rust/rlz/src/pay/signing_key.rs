@@ -13,10 +13,9 @@ use thiserror::Error;
 use zcash_encoding::CompactSize;
 use zcash_keys::{
     encoding::decode_extended_spending_key,
-    keys::{sapling::ExtendedSpendingKey, Era, UnifiedSpendingKey},
+    keys::{sapling::ExtendedSpendingKey, transparent::AccountPrivKey, Era, UnifiedSpendingKey},
 };
 use zcash_protocol::consensus::{BranchId, Parameters as _};
-use zcash_transparent::keys::AccountPrivKey;
 
 use crate::api::coin::Network;
 
@@ -286,11 +285,12 @@ mod tests {
     fn encode_sapling_round_trips_through_decode() {
         let network = Network::Main;
         let usk = test_usk(0);
+        let sapling = usk.sapling().expect("sapling");
         let esk = encode_extended_spending_key(
             zcash_keys::constants::hrp_sapling_extended_spending_key(network.network_type()),
-            usk.sapling(),
+            sapling,
         );
-        let expected = usk.sapling().to_bytes();
+        let expected = sapling.to_bytes();
 
         let envelope = encode_sapling(&esk, &network).expect("encode");
         let decoded = SigningKey::decode(&envelope).expect("decode");
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn decode_duplicate_component_returns_duplicate_component() {
         let usk = test_usk(0);
-        let orchard_bytes = usk.orchard().to_bytes();
+        let orchard_bytes = usk.orchard().expect("orchard").to_bytes();
         let mut bytes = era_header();
         bytes.extend(tlv(TYPECODE_ORCHARD, orchard_bytes));
         bytes.extend(tlv(TYPECODE_ORCHARD, orchard_bytes));
@@ -413,7 +413,10 @@ mod tests {
     fn decode_orchard_alone_returns_unsupported_combination() {
         let usk = test_usk(0);
         let mut bytes = era_header();
-        bytes.extend(tlv(TYPECODE_ORCHARD, usk.orchard().to_bytes()));
+        bytes.extend(tlv(
+            TYPECODE_ORCHARD,
+            usk.orchard().expect("orchard").to_bytes(),
+        ));
 
         let error = decode_err(&bytes);
 
@@ -427,9 +430,9 @@ mod tests {
     #[test]
     fn decode_exactly_two_components_returns_unsupported_combination() {
         let usk = test_usk(0);
-        let p2pkh_bytes = usk.transparent().to_bytes();
-        let sapling_bytes = usk.sapling().to_bytes();
-        let orchard_bytes = usk.orchard().to_bytes();
+        let p2pkh_bytes = usk.transparent().expect("transparent").to_bytes();
+        let sapling_bytes = usk.sapling().expect("sapling").to_bytes();
+        let orchard_bytes = usk.orchard().expect("orchard").to_bytes();
 
         let cases = [
             (

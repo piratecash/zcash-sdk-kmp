@@ -304,7 +304,8 @@ pub async fn export_account(connection: &mut SqliteConnection, account: u32) -> 
         // Get the notes and memos for the given transaction
         let notes = sqlx::query(
             "SELECT id_note, n.height, n.account, n.pool, n.scope, nullifier, value, cmx,
-        taddress, position, diversifier, rcm, rho, locked, vout, id_asset, memo_text, memo_bytes
+        taddress, position, diversifier, rcm, rho, locked, vout, id_asset, memo_text, memo_bytes,
+        output_index
         FROM notes n LEFT JOIN memos m ON n.id_note = m.note WHERE n.tx = ?",
         )
         .bind(tx.id_tx)
@@ -327,6 +328,7 @@ pub async fn export_account(connection: &mut SqliteConnection, account: u32) -> 
             let id_asset: Option<u32> = row.get(15);
             let memo_text: Option<String> = row.get(16);
             let memo_bytes: Option<Vec<u8>> = row.get(17);
+            let output_index: Option<u32> = row.get(18);
 
             IONote {
                 id_note,
@@ -344,6 +346,7 @@ pub async fn export_account(connection: &mut SqliteConnection, account: u32) -> 
                 rho: rho.map(HexBytes),
                 locked,
                 vout,
+                output_index,
                 id_asset,
                 memo_text,
                 memo_bytes: memo_bytes.map(HexBytes),
@@ -684,8 +687,8 @@ pub async fn import_account(connection: &mut SqliteConnection, data: &[u8]) -> R
             let new_id_asset = note.id_asset.and_then(|id_asset| new_assets.get(&id_asset));
             let r = sqlx::query("INSERT INTO notes
                 (tx, height, account, pool, scope, nullifier, value, cmx, taddress, position, diversifier,
-                rcm, rho, locked, id_asset)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                rcm, rho, locked, id_asset, output_index)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(new_id_tx)
                 .bind(note.height)
                 .bind(new_id_account)
@@ -701,6 +704,7 @@ pub async fn import_account(connection: &mut SqliteConnection, data: &[u8]) -> R
                 .bind(&note.rho)
                 .bind(note.locked)
                 .bind(new_id_asset)
+                .bind(note.output_index)
                 .execute(&mut *tx)
                 .await?;
             let new_id_note = r.last_insert_rowid() as u32;
@@ -990,6 +994,8 @@ pub struct IONote {
     pub rho: Option<HexBytes>,
     pub locked: bool,
     pub vout: Option<u32>,
+    /// Known also for a note without a memo, unlike `vout`.
+    pub output_index: Option<u32>,
     pub id_asset: Option<u32>,
     pub memo_text: Option<String>,
     pub memo_bytes: Option<HexBytes>,
@@ -1159,6 +1165,86 @@ mod tests {
         assert!(get_account_can_sign(&mut target, imported_account)
             .await
             .expect("can sign"));
+    }
+
+    fn backup_with_notes(notes: Vec<IONote>) -> IOAccount {
+        IOAccount {
+            version: DB_VERSION,
+            name: "notes".to_string(),
+            transactions: vec![IOTransaction {
+                id_tx: 1,
+                txid: HexBytes(vec![1; 32]),
+                notes,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// `(output_index, vout of its memo)` of every note.
+    async fn note_indexes(connection: &mut SqliteConnection) -> Vec<(Option<u32>, Option<u32>)> {
+        sqlx::query_as(
+            "SELECT n.output_index, m.vout FROM notes n LEFT JOIN memos m ON m.note = n.id_note
+            ORDER BY n.id_note",
+        )
+        .fetch_all(connection)
+        .await
+        .expect("notes")
+    }
+
+    #[tokio::test]
+    async fn export_import_account_round_trip_preserves_the_output_index() {
+        let note = |nullifier, output_index, vout: Option<u32>| IONote {
+            nullifier: HexBytes(vec![nullifier; 32]),
+            output_index,
+            vout,
+            memo_bytes: vout.map(|_| HexBytes(vec![0xF6])),
+            ..Default::default()
+        };
+        let backup = backup_with_notes(vec![
+            note(1, Some(3), Some(3)),
+            note(2, Some(2), None),
+            note(3, None, None),
+        ]);
+        let mut source = memory_db().await;
+        let json = serde_json::to_string(&backup).expect("json");
+        import_account(&mut source, &compress(&json))
+            .await
+            .expect("fill the source");
+        let account: u32 = sqlx::query_scalar("SELECT id_account FROM accounts")
+            .fetch_one(&mut source)
+            .await
+            .expect("account");
+
+        let data = export_account(&mut source, account).await.expect("export");
+        let mut target = memory_db().await;
+        import_account(&mut target, &data).await.expect("import");
+
+        assert_eq!(
+            note_indexes(&mut target).await,
+            [(Some(3), Some(3)), (Some(2), None), (None, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn import_account_backup_without_output_indexes_leaves_them_unknown() {
+        let mut value = serde_json::to_value(backup_with_notes(vec![IONote {
+            nullifier: HexBytes(vec![1; 32]),
+            ..Default::default()
+        }]))
+        .expect("json");
+        value["transactions"][0]["notes"][0]
+            .as_object_mut()
+            .expect("note")
+            .remove("output_index")
+            .expect("written by this version");
+        let mut connection = memory_db().await;
+
+        import_account(&mut connection, &compress(&value.to_string()))
+            .await
+            .expect("import");
+
+        assert_eq!(note_indexes(&mut connection).await, [(None, None)]);
     }
 
     #[tokio::test]

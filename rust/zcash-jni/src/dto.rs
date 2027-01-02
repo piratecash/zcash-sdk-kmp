@@ -10,7 +10,9 @@ use rlz::api::mempool::{MempoolAmount, MempoolMsg, MempoolNote};
 use rlz::api::migrate::{MigrationEvent, MigrationStatus};
 use rlz::api::network::ServerProbe;
 use rlz::api::pay::MaxSendable;
-use rlz::net::{BroadcastOutcome, NetworkStats};
+use rlz::details::MissingReason;
+use rlz::net::{BroadcastOutcome, BroadcastStatus, NetworkStats};
+use rlz::pay::delivery::SendSummary;
 use rlz::pay::{Recipient, TxPlan, TxPlanIn, TxPlanOut};
 use serde::{Deserialize, Serialize};
 
@@ -61,28 +63,37 @@ pub struct AddressesDto {
     pub orchard: Option<String>,
     pub transparent: Option<String>,
     pub diversifier_index: u32,
+    pub post_quantum: Option<String>,
 }
 
 impl AddressesDto {
     pub fn new(unified: String, receivers: Receivers, diversifier_index: u32) -> Self {
         AddressesDto {
-            unified: Some(unified),
+            unified: unified_to_show(&receivers.oaddr, Some(unified)),
             sapling: receivers.saddr,
             orchard: receivers.oaddr,
             transparent: receivers.taddr,
             diversifier_index,
+            post_quantum: None,
         }
     }
+}
+
+/// ZIP 219 asks new unified addresses to leave the closed Sapling pool out, so a key with Orchard
+/// shows that receiver alone; any other key keeps the address it has.
+fn unified_to_show(orchard: &Option<String>, full: Option<String>) -> Option<String> {
+    orchard.clone().or(full)
 }
 
 impl From<Addresses> for AddressesDto {
     fn from(addresses: Addresses) -> Self {
         AddressesDto {
-            unified: addresses.ua,
+            unified: unified_to_show(&addresses.oaddr, addresses.ua),
             sapling: addresses.saddr,
             orchard: addresses.oaddr,
             transparent: addresses.taddr,
             diversifier_index: addresses.diversifier_index,
+            post_quantum: None,
         }
     }
 }
@@ -94,6 +105,7 @@ pub struct RecipientDto {
     pub amount: u64,
     pub pools: Option<u8>,
     pub memo: Option<String>,
+    pub op_return: Option<String>,
 }
 
 /// ZSA fields (`asset_base`, `asset_name`, `price`, `memo_bytes`) are not exposed to Kotlin
@@ -105,6 +117,7 @@ impl From<RecipientDto> for Recipient {
             amount: dto.amount,
             pools: dto.pools,
             user_memo: dto.memo,
+            op_return: dto.op_return,
             ..Recipient::default()
         }
     }
@@ -119,6 +132,8 @@ pub struct TxPlanDto {
     pub fee: u64,
     pub can_sign: bool,
     pub can_broadcast: bool,
+    pub steps: u8,
+    pub op_return: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,6 +162,8 @@ impl From<TxPlan> for TxPlanDto {
             fee: plan.fee,
             can_sign: plan.can_sign,
             can_broadcast: plan.can_broadcast,
+            steps: plan.steps,
+            op_return: plan.op_return,
         }
     }
 }
@@ -186,20 +203,48 @@ pub struct TxDto {
     pub total_received: u64,
     pub is_change: bool,
     pub recipient: Option<String>,
+    pub pool_values: Vec<PoolValueDto>,
+    pub failed: bool,
+    pub missing_details: Option<MissingDetailsDto>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MissingDetailsDto {
+    NotFetchedYet,
+    Failed,
+    PublicOnly,
+    RecipientPublicOnly,
+}
+
+impl From<MissingReason> for MissingDetailsDto {
+    fn from(reason: MissingReason) -> Self {
+        match reason {
+            MissingReason::NotFetchedYet => Self::NotFetchedYet,
+            MissingReason::Failed => Self::Failed,
+            MissingReason::PublicOnly => Self::PublicOnly,
+            MissingReason::RecipientPublicOnly => Self::RecipientPublicOnly,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoolValueDto {
+    pub pool: u8,
+    pub value: i64,
 }
 
 impl From<&Tx> for TxDto {
     fn from(t: &Tx) -> Self {
         TxDto {
             id: t.id,
-            txid: t
-                .txid
-                .iter()
-                .rev()
-                .fold(String::with_capacity(t.txid.len() * 2), |mut acc, b| {
+            txid: t.txid.iter().rev().fold(
+                String::with_capacity(t.txid.len() * 2),
+                |mut acc, b| {
                     acc.push_str(&format!("{:02x}", b));
                     acc
-                }),
+                },
+            ),
             height: t.height,
             time: t.time,
             value: t.value,
@@ -208,17 +253,35 @@ impl From<&Tx> for TxDto {
             total_received: t.total_received,
             is_change: t.is_change,
             recipient: t.recipient.clone(),
+            pool_values: t
+                .pool_values
+                .iter()
+                .map(|&(pool, value)| PoolValueDto { pool, value })
+                .collect(),
+            failed: t.failed,
+            missing_details: t.missing_details.map(MissingDetailsDto::from),
         }
     }
 }
 
-/// The node's verdict on a broadcast. `errorCode` 0 means accepted and `message` is the txid.
+/// The node's verdict on a broadcast. `errorCode` 0 means accepted and `message` is the txid; a
+/// `queued` send is kept and resent, and `message` is its txid too.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BroadcastResultDto {
     pub error_code: i32,
     pub message: String,
     pub inputs_released: bool,
+    pub status: BroadcastStatusDto,
+    pub sapling_frozen: bool,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BroadcastStatusDto {
+    Accepted,
+    Queued,
+    Rejected,
 }
 
 impl From<BroadcastOutcome> for BroadcastResultDto {
@@ -227,6 +290,28 @@ impl From<BroadcastOutcome> for BroadcastResultDto {
             error_code: outcome.error_code,
             message: outcome.message,
             inputs_released: outcome.inputs_released,
+            status: match outcome.status {
+                BroadcastStatus::Accepted => BroadcastStatusDto::Accepted,
+                BroadcastStatus::Queued => BroadcastStatusDto::Queued,
+                BroadcastStatus::Rejected => BroadcastStatusDto::Rejected,
+            },
+            sapling_frozen: outcome.sapling_frozen,
+        }
+    }
+}
+
+/// Who a send pays and the amount they receive as signed.
+#[derive(Debug, Deserialize)]
+pub struct SendSummaryDto {
+    pub recipients: Vec<String>,
+    pub amount: u64,
+}
+
+impl From<SendSummaryDto> for SendSummary {
+    fn from(dto: SendSummaryDto) -> Self {
+        SendSummary {
+            recipients: dto.recipients,
+            amount: dto.amount,
         }
     }
 }
@@ -236,6 +321,8 @@ impl From<BroadcastOutcome> for BroadcastResultDto {
 pub struct MaxSendableDto {
     pub amount: u64,
     pub fee: u64,
+    pub limited_by_size: bool,
+    pub source_pools: Option<u8>,
 }
 
 impl From<MaxSendable> for MaxSendableDto {
@@ -243,6 +330,8 @@ impl From<MaxSendable> for MaxSendableDto {
         MaxSendableDto {
             amount: max.amount,
             fee: max.fee,
+            limited_by_size: max.limited_by_size,
+            source_pools: max.source_pools,
         }
     }
 }
@@ -323,6 +412,7 @@ pub struct ServerProbeDto {
     pub info_ms: u64,
     pub range_ms: u64,
     pub range_blocks_received: u32,
+    pub latest_height: u32,
 }
 
 impl From<ServerProbe> for ServerProbeDto {
@@ -337,6 +427,7 @@ impl From<ServerProbe> for ServerProbeDto {
             info_ms: probe.info_ms,
             range_ms: probe.range_ms,
             range_blocks_received: probe.range_blocks_received,
+            latest_height: probe.latest_height,
         }
     }
 }
@@ -427,7 +518,10 @@ mod tests {
             icon: Some(vec![1, 2, 3]),
             use_internal: false,
             birth: 419_200,
-            folder: Folder { id: 0, name: String::new() },
+            folder: Folder {
+                id: 0,
+                name: String::new(),
+            },
             position: 3,
             hidden: false,
             saved: true,
@@ -458,9 +552,8 @@ mod tests {
     #[test]
     fn broadcast_result_dto_round_trips_a_rejection() {
         let dto = BroadcastResultDto::from(BroadcastOutcome {
-            error_code: -25,
-            message: "missing inputs".to_string(),
             inputs_released: true,
+            ..BroadcastOutcome::verdict(-25, "missing inputs".to_string())
         });
         let json = serde_json::to_string(&dto).unwrap();
 
@@ -469,6 +562,58 @@ mod tests {
         assert_eq!(
             dto,
             serde_json::from_str::<BroadcastResultDto>(&json).unwrap()
+        );
+    }
+
+    #[test]
+    fn broadcast_result_dto_carries_the_status() {
+        for (outcome, status) in [
+            (BroadcastOutcome::verdict(0, "txid".to_string()), "accepted"),
+            (
+                BroadcastOutcome {
+                    status: BroadcastStatus::Queued,
+                    ..BroadcastOutcome::verdict(0, "txid".to_string())
+                },
+                "queued",
+            ),
+            (
+                BroadcastOutcome::verdict(-26, "busy".to_string()),
+                "rejected",
+            ),
+        ] {
+            let json = serde_json::to_string(&BroadcastResultDto::from(outcome)).unwrap();
+
+            assert!(json.contains(&format!("\"status\":\"{status}\"")), "{json}");
+        }
+    }
+
+    #[test]
+    fn broadcast_result_dto_carries_the_sapling_frozen_reason() {
+        for sapling_frozen in [true, false] {
+            let outcome = BroadcastOutcome {
+                sapling_frozen,
+                ..BroadcastOutcome::verdict(-25, "frozen".to_string())
+            };
+            let json = serde_json::to_string(&BroadcastResultDto::from(outcome)).unwrap();
+
+            assert!(
+                json.contains(&format!("\"saplingFrozen\":{sapling_frozen}")),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_summary_dto_parses_into_the_send_summary() {
+        let dto: SendSummaryDto =
+            serde_json::from_str(r#"{"recipients":["t1recipient"],"amount":40000}"#).unwrap();
+
+        assert_eq!(
+            SendSummary::from(dto),
+            SendSummary {
+                recipients: vec!["t1recipient".to_string()],
+                amount: 40_000,
+            }
         );
     }
 
@@ -530,7 +675,10 @@ mod tests {
 
         let json = serde_json::to_string(&dto).unwrap();
         assert!(json.contains(r#""txid":"9f3c""#), "{json}");
-        assert_eq!(dto, serde_json::from_str::<MigrationStepDto>(&json).unwrap());
+        assert_eq!(
+            dto,
+            serde_json::from_str::<MigrationStepDto>(&json).unwrap()
+        );
     }
 
     #[test]
@@ -608,6 +756,7 @@ mod tests {
             info_ms: 30,
             range_ms: 20,
             range_blocks_received: 10,
+            latest_height: 805_800,
         });
 
         assert_eq!(
@@ -621,6 +770,7 @@ mod tests {
                 "infoMs": 30,
                 "rangeMs": 20,
                 "rangeBlocksReceived": 10,
+                "latestHeight": 805_800,
             }),
             serde_json::to_value(&dto).unwrap()
         );
@@ -644,6 +794,48 @@ mod tests {
     }
 
     #[test]
+    fn addresses_dto_unified_is_the_orchard_address_or_what_the_key_has_without_one() {
+        let address = |name: &str| Some(name.to_string());
+        for (orchard, unified) in [(address("u1orchard"), "u1orchard"), (None, "u1full")] {
+            let receivers = Receivers {
+                taddr: address("t1"),
+                saddr: address("zs1"),
+                oaddr: orchard.clone(),
+            };
+            let addresses = Addresses {
+                taddr: address("t1"),
+                saddr: address("zs1"),
+                oaddr: orchard.clone(),
+                ua: address("u1full"),
+                diversifier_index: 3,
+            };
+            let expected = AddressesDto {
+                unified: address(unified),
+                sapling: address("zs1"),
+                orchard,
+                transparent: address("t1"),
+                diversifier_index: 3,
+                post_quantum: None,
+            };
+
+            assert_eq!(
+                AddressesDto::new("u1full".to_string(), receivers, 3),
+                expected
+            );
+            assert_eq!(AddressesDto::from(addresses), expected);
+        }
+
+        let standalone_key = Addresses {
+            taddr: address("t1"),
+            saddr: None,
+            oaddr: None,
+            ua: None,
+            diversifier_index: 0,
+        };
+        assert_eq!(AddressesDto::from(standalone_key).unified, None);
+    }
+
+    #[test]
     fn addresses_dto_round_trips_with_missing_receivers() {
         let receivers = Receivers {
             taddr: None,
@@ -664,6 +856,7 @@ mod tests {
             amount: 100_000,
             pools: Some(6),
             memo: Some("thanks".to_string()),
+            op_return: Some("=:r:t1refund".to_string()),
         };
         let json = serde_json::to_string(&dto).unwrap();
         assert_eq!(dto, serde_json::from_str::<RecipientDto>(&json).unwrap());
@@ -676,11 +869,36 @@ mod tests {
             amount: 100_000,
             pools: None,
             memo: None,
+            op_return: None,
         });
         assert!(recipient.asset_base.is_empty());
         assert_eq!(recipient.asset_name, None);
         assert_eq!(recipient.price, None);
         assert_eq!(recipient.memo_bytes, None);
+    }
+
+    #[test]
+    fn max_sendable_dto_carries_the_source_pools_with_the_pq_bit() {
+        let json = |source_pools| {
+            let dto = MaxSendableDto::from(MaxSendable {
+                amount: 97_000,
+                fee: 3_000,
+                limited_by_size: true,
+                source_pools,
+            });
+            serde_json::to_value(&dto).unwrap()
+        };
+
+        assert_eq!(
+            json(Some(0b11101)),
+            serde_json::json!({
+                "amount": 97_000,
+                "fee": 3_000,
+                "limitedBySize": true,
+                "sourcePools": 29,
+            })
+        );
+        assert!(json(None)["sourcePools"].is_null());
     }
 
     #[test]
@@ -701,15 +919,67 @@ mod tests {
             fee: 10_000,
             can_sign: true,
             can_broadcast: false,
+            steps: 2,
+            op_return: None,
         };
         let json = serde_json::to_string(&dto).unwrap();
 
+        assert!(json.contains("\"steps\":2"));
         assert!(json.contains("\"canSign\":true"));
         assert!(json.contains("\"canBroadcast\":false"));
         assert!(json.contains("\"assetName\":\"ZEC\""));
     }
 
-    /// Kotlin omits `pools`/`memo` entirely when they are null, so serde must accept them absent.
+    #[test]
+    fn tx_plan_dto_from_a_two_step_plan_keeps_its_steps() {
+        let plan = TxPlan {
+            height: 2_500_000,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            fee: 20_000,
+            can_sign: true,
+            can_broadcast: true,
+            steps: 2,
+            op_return: None,
+        };
+
+        assert_eq!(TxPlanDto::from(plan).steps, 2);
+    }
+
+    #[test]
+    fn recipient_dto_op_return_reaches_the_recipient_apart_from_the_memo() {
+        let dto: RecipientDto = serde_json::from_str(
+            r#"{"address":"t1vault","amount":50000,"opReturn":"=:r:t1refund"}"#,
+        )
+        .unwrap();
+
+        let recipient = Recipient::from(dto);
+
+        assert_eq!(recipient.op_return.as_deref(), Some("=:r:t1refund"));
+        assert_eq!(recipient.user_memo, None);
+    }
+
+    #[test]
+    fn tx_plan_dto_op_return_is_serialized_as_the_plan_has_it() {
+        let json = |op_return: Option<&str>| {
+            let plan = TxPlan {
+                height: 2_500_000,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                fee: 4_000,
+                can_sign: true,
+                can_broadcast: true,
+                steps: 1,
+                op_return: op_return.map(str::to_string),
+            };
+            serde_json::to_value(TxPlanDto::from(plan)).unwrap()
+        };
+
+        assert_eq!(json(Some("=:r:t1refund"))["opReturn"], "=:r:t1refund");
+        assert!(json(None)["opReturn"].is_null());
+    }
+
+    /// Kotlin omits the optional fields entirely when they are null, so serde must accept them absent.
     #[test]
     fn recipient_dto_parses_with_optional_fields_absent() {
         let dto: RecipientDto =
@@ -717,6 +987,7 @@ mod tests {
 
         assert_eq!(dto.pools, None);
         assert_eq!(dto.memo, None);
+        assert_eq!(dto.op_return, None);
     }
 
     #[test]
@@ -740,6 +1011,9 @@ mod tests {
             total_received: 1_000,
             is_change: false,
             recipient: Some("u1recipient".to_string()),
+            pool_values: Vec::new(),
+            failed: false,
+            missing_details: None,
         };
 
         let dto = TxDto::from(&tx);
@@ -774,13 +1048,41 @@ mod tests {
             total_received: 1_000,
             is_change: true,
             recipient: None,
+            pool_values: vec![(0, -1_534), (2, 2_534)],
+            failed: true,
+            missing_details: Some(MissingReason::RecipientPublicOnly),
         };
 
         let json = serde_json::to_string(&TxDto::from(&tx)).unwrap();
 
+        assert!(json
+            .contains("\"poolValues\":[{\"pool\":0,\"value\":-1534},{\"pool\":2,\"value\":2534}]"));
         assert!(json.contains("\"totalReceived\":1000"));
         assert!(json.contains("\"isChange\":true"));
         assert!(json.contains("\"recipient\":null"));
+        assert!(json.contains("\"failed\":true"));
+        assert!(json.contains("\"missingDetails\":\"recipientPublicOnly\""));
+    }
+
+    #[test]
+    fn missing_details_dto_every_reason_has_its_own_code() {
+        let codes = [
+            MissingReason::NotFetchedYet,
+            MissingReason::Failed,
+            MissingReason::PublicOnly,
+            MissingReason::RecipientPublicOnly,
+        ]
+        .map(|reason| serde_json::to_value(MissingDetailsDto::from(reason)).unwrap());
+
+        assert_eq!(
+            codes,
+            [
+                "notFetchedYet",
+                "failed",
+                "publicOnly",
+                "recipientPublicOnly"
+            ]
+        );
     }
 
     fn mempool_note(value: i64) -> MempoolNote {

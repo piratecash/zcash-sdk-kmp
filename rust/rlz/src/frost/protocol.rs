@@ -526,6 +526,7 @@ pub async fn publish(
             price: None,
             asset_base: [0u8; 32].to_vec(),
             asset_name: None,
+            op_return: None,
         })
         .collect::<Vec<_>>();
     let pczt = plan_transaction(

@@ -213,6 +213,7 @@ async fn test_orchard_transfer() {
         price: None,
         asset_base: vec![],
         asset_name: None,
+        op_return: None,
     };
 
     let options = PaymentOptions {
@@ -715,6 +716,7 @@ async fn test_zsa_transfer() {
         price: None,
         asset_base: zsa_base.clone(),
         asset_name: Some(asset_name.clone()),
+        op_return: None,
     };
 
     let options = PaymentOptions {

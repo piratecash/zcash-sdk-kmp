@@ -6,12 +6,15 @@ import kotlinx.serialization.Serializable
  * One pool's unspent value in zatoshi, split by whether it can be spent yet.
  *
  * [changePending] is change coming back from own spends, [valuePending] is incoming payments.
+ * [transparentGroups], set on [Pool.TRANSPARENT] only, counts the groups of available funds that
+ * one transaction may not spend together; more than one once released TEX funds sit beside others.
  */
 public data class Balance(
     val available: Long = 0L,
     val changePending: Long = 0L,
     val valuePending: Long = 0L,
     val locked: Long = 0L,
+    val transparentGroups: Int = 0,
 ) {
     public val pending: Long get() = changePending + valuePending
 
@@ -29,7 +32,7 @@ public data class PoolBalance(private val byPool: Map<Pool, Balance>) {
 
     public val total: Long get() = byPool.values.sumOf { it.total }
 
-    public val shielded: Long get() = total - get(Pool.TRANSPARENT).total
+    public val shielded: Long get() = total - get(Pool.TRANSPARENT).total - get(Pool.POST_QUANTUM).total
 }
 
 /**
@@ -37,14 +40,21 @@ public data class PoolBalance(private val byPool: Map<Pool, Balance>) {
  * and transparent never cost separate databases or separate chain scans.
  */
 public data class Addresses(
+    /**
+     * The address to receive on: the Orchard receiver alone, the same as [orchard]. A key without Orchard
+     * keeps the unified address of the pools it has; `null` for a standalone transparent or Sapling key.
+     * Addresses shown by earlier versions also held the transparent and Sapling receivers and stay valid.
+     */
     val unified: String?,
     val sapling: String?,
     val orchard: String?,
     val transparent: String?,
     val diversifierIndex: Int,
+    /** The ZIP 333 post-quantum address; `null` for an account without a seed or before NU8. */
+    val postQuantum: String? = null,
 )
 
-/** The kinds of address the SDK can decode. A UA is [UNIFIED] whatever it holds. */
+/** The kinds of address the SDK can decode. A UA is [UNIFIED] unless PQ-only. */
 public enum class ZcashAddressKind {
     TRANSPARENT,
     SAPLING,
@@ -52,10 +62,17 @@ public enum class ZcashAddressKind {
 
     /** ZIP-320 transparent-source-only address. */
     TEX,
+
+    /** ZIP-273 post-quantum-only unified address with no shielded receiver. */
+    POST_QUANTUM,
 }
 
 /** Which receiver kinds a (possibly unified) address carries. */
-public data class AddressReceivers(val hasTransparent: Boolean)
+public data class AddressReceivers(
+    val hasTransparent: Boolean,
+    val hasSapling: Boolean = false,
+    val hasOrchard: Boolean = false,
+)
 
 public sealed interface SyncState {
     public data object Stopped : SyncState
@@ -93,6 +110,37 @@ public data class ServerConfig(
     val proxy: String = "",
 )
 
+public const val DEFAULT_PRIVATE_LOOKUP_URL: String = "https://rpc.fastz.cash"
+
+/** How the wallet looks up its transparent and post-quantum addresses and the details of its transactions. */
+public enum class PrivateLookupMode(internal val id: Byte) {
+    /** The wallet's server is asked by address and txid, so it learns which ones are the wallet's. */
+    OFF(0),
+
+    /**
+     * The search server is asked, privately. The wallet's server is asked in public only what the user
+     * agrees to: the addresses for one sync ([ZcashWallet.publicLookupConsent]), the details of one
+     * transaction ([ZcashWallet.fetchDetailsPublicly]).
+     */
+    ON(1),
+}
+
+/**
+ * The search server at [url] answers private lookups without learning what was asked. It is reached
+ * over the [Transport] of the wallet's [ServerConfig]. A mode other than [PrivateLookupMode.OFF] is
+ * for [ZcashNetwork.MAIN] only.
+ */
+public data class PrivateLookupConfig(
+    val mode: PrivateLookupMode = PrivateLookupMode.OFF,
+    val url: String = DEFAULT_PRIVATE_LOOKUP_URL,
+)
+
+/**
+ * The user's agreement to show the wallet's server the wallet's addresses during one sync, see
+ * [ZcashWallet.publicLookupConsent]. Void once [ZcashWallet.setPrivateLookup] changes the setting.
+ */
+public class PublicLookupConsent internal constructor(internal val setting: Long)
+
 /** One account as the wallet database holds it. [height] is how far that account has synced. */
 public data class AccountInfo(
     val id: Int,
@@ -113,15 +161,54 @@ public data class AccountInfo(
 /** The last block a running sync reported. */
 public data class SyncProgress(val height: Int, val time: Long)
 
-/** One payment output. [pools] picks which pool receives it; `null` derives that from the address. */
+/**
+ * Limits of a sync's compact-block download over a direct lightwalletd connection: at most
+ * [maxStreams] block streams open at once, and about [bufferMegabytes] MiB of blocks held ahead of
+ * the scan (a target, not a hard cap: blocks that fill a gap at the head are still read). Values
+ * below 1 are treated as 1. Tor and Zebra servers always use one stream.
+ */
+public data class BlockDownload(
+    val maxStreams: Int = 16,
+    val bufferMegabytes: Int = 128,
+)
+
+/**
+ * One payment output. [pools] picks which pool receives it; `null` derives that from the address as ZIP 316
+ * does: from NU8 on a unified address with Sapling and transparent receivers and no Orchard one is paid into
+ * Sapling from Sapling funds and into its public transparent receiver from the others. [PoolSet.SHIELDED], or
+ * [Pool.SAPLING] alone, refuses with [ZcashException.saplingPoolClosed] instead of paying that address publicly.
+ *
+ * A [memo] to the transparent receiver of a unified address fails with [ZcashException.memoNotAllowed]; to a
+ * plain transparent address it is left out.
+ *
+ * [opReturn] is a text of 1 to 80 bytes in UTF-8 that the transaction carries in an OP_RETURN output: everyone
+ * can read it on the chain. Such a payment is the only one of its transaction, is paid from transparent funds
+ * alone and only to a P2PKH or TEX address, else it fails with [ZcashException.opReturnNotAllowed].
+ */
 public data class Recipient(
     val address: String,
     val amount: Long,
     val pools: PoolSet? = null,
     val memo: String? = null,
-)
+    val opReturn: String? = null,
+) {
+    init {
+        val opReturnSize = opReturn?.encodeToByteArray()?.size
+        require(opReturnSize == null || opReturnSize in 1..MAX_OP_RETURN_BYTES) {
+            "An OP_RETURN text takes 1 to $MAX_OP_RETURN_BYTES bytes: $opReturnSize"
+        }
+    }
+}
 
+/** What nodes relay. */
+private const val MAX_OP_RETURN_BYTES = 80
+
+/** A payment with [Recipient.opReturn] is signed in software: [hardwareSigning] and [externalPcztSigning] stay off. */
 public data class PaymentOptions(
+    /**
+     * What the payment may spend. From NU8 on it spends either Sapling alone or only the others (ZIP 219),
+     * and with [Recipient.opReturn] only the transparent pool of these.
+     */
     val sourcePools: PoolSet = PoolSet.ALL,
     val recipientPaysFee: Boolean = false,
     val smartTransparent: Boolean = false,
@@ -167,7 +254,28 @@ public data class Transaction(
     val isChange: Boolean,
     /** First output that is not ours; null until transaction details are fetched. */
     val recipient: String?,
+    /** Net zatoshi per pool this account touched here; the values sum to [value]. */
+    public val poolValues: Map<Pool, Long> = emptyMap(),
+    /** A kept send proven never mined: nothing left the wallet. */
+    val failed: Boolean = false,
+    /** Why [recipient], [memo] and [fee] may be missing; null when they are not, or lookups are public. */
+    val missingDetails: MissingDetails? = null,
 )
+
+/** Why a transaction has no details although lookups are private. */
+public enum class MissingDetails(internal val code: String) {
+    /** The next sync looks them up. */
+    NOT_FETCHED_YET("notFetchedYet"),
+
+    /** The private lookup failed; the next sync tries again. */
+    FAILED("failed"),
+
+    /** Only [ZcashWallet.fetchDetailsPublicly] gets them. */
+    PUBLIC_ONLY("publicOnly"),
+
+    /** As [PUBLIC_ONLY], and only the recipient is missing. */
+    RECIPIENT_PUBLIC_ONLY("recipientPublicOnly"),
+}
 
 /** What [ZcashWallet.plan] reports before a transaction is signed or broadcast. */
 public data class TransactionPlan(
@@ -177,6 +285,10 @@ public data class TransactionPlan(
     val fee: Long,
     val canSign: Boolean,
     val canBroadcast: Boolean,
+    /** 2 for a payment to a TEX address from a shielded pool: it goes through an ephemeral address. */
+    val steps: Int = 1,
+    /** The public text of the transaction's OP_RETURN output, which [outputs] leaves out. */
+    val opReturn: String? = null,
 )
 
 /**
@@ -317,6 +429,42 @@ public enum class ExternalSigningRefusal(internal val code: String) {
 }
 
 /**
+ * Why a private lookup failed; see [ZcashException.privateLookupFailure]. Nothing was asked in public
+ * instead: the user may agree to that for one sync, see [ZcashWallet.publicLookupConsent].
+ */
+public enum class PrivateLookupFailure(internal val code: String) {
+    UNREACHABLE("unreachable"),
+    BUSY("busy"),
+
+    /** The search server has not caught up with the recent blocks. */
+    BEHIND("behind"),
+
+    /** The search server speaks a protocol this SDK does not know. */
+    UPDATE_NEEDED("update-needed"),
+    UNREADABLE("unreadable"),
+
+    /** The search server follows another chain than the wallet's server. */
+    WRONG_CHAIN("wrong-chain"),
+}
+
+/** Why a payment to a TEX address cannot be made now; see [ZcashException.texRefusal]. */
+public enum class TexRefusal(internal val code: String) {
+    /** Still syncing the wallet's own transactions: try again when the sync finishes. */
+    EPHEMERAL_NOT_READY("ephemeral-not-ready"),
+
+    /** Too many payments to TEX addresses wait to be mined: try again once one is. */
+    TOO_MANY_PENDING("too-many-pending"),
+    SINGLE_RECIPIENT("single-recipient"),
+
+    /** A device cannot sign it: send from the transparent pool instead. */
+    SOFTWARE_SIGNING("software-signing"),
+    TRANSPARENT_KEY("transparent-key"),
+
+    /** Another payment took the package's ephemeral address: prepare the payment again. */
+    ADDRESS_TAKEN("address-taken"),
+}
+
+/**
  * The outcome of a finished sync. The native layer reports every failure — cancellation
  * included — through its error channel, so an absent error is the only success signal.
  */
@@ -371,25 +519,65 @@ public enum class MigrationEvent {
 }
 
 /**
- * The node's verdict on a broadcast. [errorCode] `0` means the transaction was accepted and
- * [message] is its txid; anything else is a rejection and [message] is the node's reason.
+ * The node's verdict on a broadcast. [message] is the txid unless [status] is
+ * [BroadcastStatus.REJECTED]; then it is the node's reason and [errorCode] its code.
  */
 public data class BroadcastResult(
     val errorCode: Int,
     val message: String,
     /** The node refused it for good and its inputs are spendable again. */
     val inputsReleased: Boolean = false,
+    val status: BroadcastStatus = verdictStatus(errorCode),
+    /** The node refused it because spends from Sapling are paused; a queued send is still resent. */
+    val saplingFrozen: Boolean = false,
 ) {
-    public val accepted: Boolean get() = errorCode == 0
+    /** The payment is on its way: accepted, or kept and resent by the wallet. */
+    public val accepted: Boolean get() = status != BroadcastStatus.REJECTED
+}
+
+public enum class BroadcastStatus {
+    ACCEPTED,
+
+    /** Not accepted yet, but kept: the wallet resends it until it is mined or proven never mined. */
+    QUEUED,
+    REJECTED,
+}
+
+internal fun verdictStatus(errorCode: Int): BroadcastStatus =
+    if (errorCode == 0) BroadcastStatus.ACCEPTED else BroadcastStatus.REJECTED
+
+/**
+ * Who a send pays and the total they receive as signed (after a recipient-paid fee). With it the
+ * wallet keeps the send and resends it until it is mined or proven never mined.
+ */
+public data class SendSummary(
+    val recipients: List<String>,
+    val amount: Long,
+) {
+    init {
+        require(recipients.isNotEmpty()) { "A send summary needs a recipient" }
+        require(recipients.none(String::isBlank)) { "Recipients must not be blank" }
+        require(amount >= 0) { "Amount must not be negative: $amount" }
+    }
 }
 
 /**
- * What sending the whole balance delivers. To send it, prepare [amount] + [fee] with
- * [PaymentOptions.recipientPaysFee]: a plain plan for [amount] may leave a note behind.
+ * What sending the whole balance delivers. To send it, prepare [amount] + [fee] with the options of
+ * the quote changed to `options.copy(sourcePools = max.sourcePools ?: options.sourcePools,
+ * recipientPaysFee = true, smartTransparent = false)`: a plain plan for [amount] may leave a note
+ * behind.
  */
 public data class MaxSendable(
     val amount: Long,
     val fee: Long,
+    /** The relay size limit, not the balance, bounds [amount]: the rest needs another transaction. */
+    val limitedBySize: Boolean,
+    /**
+     * The pools to prepare with when Max had to choose: from NU8 on one transaction does not spend
+     * Sapling and another pool. It is what the payment may spend from, not a list of the pools it
+     * spends. `null` when there was no choice or nothing can be delivered.
+     */
+    val sourcePools: PoolSet? = null,
 )
 
 /**
@@ -524,6 +712,11 @@ public data class ServerProbe(
     public val infoMs: Long,
     public val rangeMs: Long,
     public val rangeBlocksReceived: Int,
+    /**
+     * What `GetLatestBlock` answered on the same connection. A lagging backend behind a balancer
+     * can report it far below [blockHeight].
+     */
+    public val latestHeight: Int,
 )
 
 @Serializable
@@ -537,6 +730,7 @@ internal data class ServerProbeDto(
     val infoMs: Long,
     val rangeMs: Long,
     val rangeBlocksReceived: Int,
+    val latestHeight: Int,
 ) {
     fun toServerProbe(): ServerProbe = ServerProbe(
         chainName = chainName,
@@ -548,6 +742,7 @@ internal data class ServerProbeDto(
         infoMs = infoMs,
         rangeMs = rangeMs,
         rangeBlocksReceived = rangeBlocksReceived,
+        latestHeight = latestHeight,
     )
 }
 

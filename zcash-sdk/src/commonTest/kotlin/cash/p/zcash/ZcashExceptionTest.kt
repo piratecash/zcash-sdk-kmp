@@ -2,7 +2,9 @@ package cash.p.zcash
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 private const val TONIC_DNS_FAILURE =
     "transport error: dns error: dns error: failed to lookup address information: Name or service not known"
@@ -89,6 +91,95 @@ class ZcashExceptionTest {
     fun externalSigningRefusal_otherFailureOrUnknownCode_isNull() {
         assertNull(ZcashException("No feasible note selection found").externalSigningRefusal)
         assertNull(ZcashException("[external-signing:teleport] no").externalSigningRefusal)
+    }
+
+    @Test
+    fun saplingPoolClosed_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[sapling-closed] Sapling pool deposits are closed after NU8").saplingPoolClosed)
+        assertFalse(ZcashException("No feasible note selection found").saplingPoolClosed)
+    }
+
+    @Test
+    fun memoNotAllowed_detectsMarkerAndIgnoresOtherErrors() {
+        val message = "[memo-not-allowed] A transparent or post-quantum output cannot carry a memo"
+        assertTrue(ZcashException(message).memoNotAllowed)
+        assertFalse(ZcashException("No feasible note selection found").memoNotAllowed)
+    }
+
+    @Test
+    fun opReturnNotAllowed_detectsMarkerAndIgnoresOtherErrors() {
+        val message = "[op-return-not-allowed] Only a payment to a P2PKH or TEX address can carry an OP_RETURN text"
+        assertTrue(ZcashException(message).opReturnNotAllowed)
+        assertFalse(ZcashException("[memo-not-allowed] no").opReturnNotAllowed)
+    }
+
+    @Test
+    fun postQuantumAddress_detectsMarkerAndIgnoresOtherErrors() {
+        val message = "[post-quantum-address] The signing device cannot pay a post-quantum address"
+        val error = ZcashException(message)
+        assertTrue(error.postQuantumAddress)
+        assertFalse("zkool" in message.lowercase())
+        assertFalse(ZcashException("No feasible note selection found").postQuantumAddress)
+    }
+
+    @Test
+    fun seedMismatch_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[seed-mismatch] The seed does not belong to this account").seedMismatch)
+        assertFalse(ZcashException("[post-quantum-key-required] Post-quantum inputs need the seed").seedMismatch)
+    }
+
+    @Test
+    fun postQuantumKeyRequired_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(
+            ZcashException("[post-quantum-key-required] Post-quantum inputs need the seed").postQuantumKeyRequired
+        )
+        assertFalse(ZcashException("[seed-mismatch] The seed does not belong").postQuantumKeyRequired)
+    }
+
+    @Test
+    fun transactionTooLarge_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(
+            ZcashException("[tx-too-large] The transaction would exceed the relay size limit").transactionTooLarge
+        )
+        assertFalse(ZcashException("[dust-output] A post-quantum output is below").transactionTooLarge)
+    }
+
+    @Test
+    fun dustOutput_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[dust-output] A post-quantum output is below the dust threshold").dustOutput)
+        assertFalse(ZcashException("[dust-change] Post-quantum change would be below").dustOutput)
+    }
+
+    @Test
+    fun dustChange_detectsMarkerAndIgnoresOtherErrors() {
+        assertTrue(ZcashException("[dust-change] Post-quantum change would be below the dust threshold").dustChange)
+        assertFalse(ZcashException("[dust-output] A post-quantum output is below").dustChange)
+    }
+
+    @Test
+    fun privateLookupFailure_everyNativeTag_isParsed() {
+        val codes = listOf("unreachable", "busy", "behind", "update-needed", "unreadable", "wrong-chain")
+
+        val failures = codes.map { ZcashException("[private-lookup:$it] detail").privateLookupFailure }
+
+        assertEquals<List<PrivateLookupFailure?>>(PrivateLookupFailure.entries, failures)
+    }
+
+    @Test
+    fun category_privateLookupFailureNamingATimeout_isOther() {
+        listOf("unreachable", "added-later").forEach { code ->
+            val failure = ZcashException("[private-lookup:$code] the request timed out")
+
+            assertEquals(FailureCategory.OTHER, failure.category, code)
+        }
+    }
+
+    @Test
+    fun privateLookupFailure_tagInsideAServersOwnText_isNotBelieved() {
+        val failure = ZcashException("status: Unknown, message: [private-lookup:busy] timed out")
+
+        assertNull(failure.privateLookupFailure)
+        assertEquals(FailureCategory.TIMEOUT, failure.category)
     }
 
     private fun assertCategory(expected: FailureCategory, vararg messages: String) {

@@ -26,15 +26,19 @@ pub fn get(handle: i64) -> Option<Coin> {
     handles().get(&handle).cloned()
 }
 
-/// Changes an open wallet in place, under the registry lock. A closed handle is left closed.
-pub fn update(handle: i64, change: impl FnOnce(&mut Coin)) {
-    if let Some(slot) = handles().get_mut(&handle) {
-        change(slot);
-    }
+/// Changes an open wallet in place, under the registry lock. A closed handle is left closed: `None`.
+pub fn update<T>(handle: i64, change: impl FnOnce(&mut Coin) -> T) -> Option<T> {
+    handles().get_mut(&handle).map(change)
 }
 
 pub fn remove(handle: i64) {
     handles().remove(&handle);
+}
+
+pub fn holds_path(db_filepath: &str) -> bool {
+    handles()
+        .values()
+        .any(|coin| coin.db_filepath == db_filepath)
 }
 
 #[cfg(test)]
@@ -97,6 +101,17 @@ mod tests {
         let coin = get(handle).unwrap();
         assert_eq!(coin.url, "https://b.example");
         assert_eq!(coin.account, account);
+    }
+
+    #[test]
+    fn holds_path_only_while_a_wallet_on_it_is_open() {
+        let handle = insert(coin("i.db"));
+        assert!(holds_path("i.db"));
+        assert!(!holds_path("j.db"));
+
+        remove(handle);
+
+        assert!(!holds_path("i.db"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ use crate::pay::plan::{
     parse_transparent_signature, prove, repackage,
 };
 use crate::pay::pool::ALL_POOLS;
+use crate::pay::zip320;
 
 /// Every pool but Sapling, which the device can neither spend nor pay.
 pub const USABLE_POOLS: u8 = ALL_POOLS & !(1 << 1);
@@ -87,6 +88,10 @@ pub(super) fn check_device_limits(pczt: &Pczt) -> std::result::Result<(), Extern
 
 /// Adds the proofs a device-signed PCZT needs; no spending key is involved.
 pub async fn prove_transaction(package: &PcztPackage) -> Result<PcztPackage> {
+    zip320::ensure_one_step(
+        package,
+        "plan it with externalPcztSigning to sign on a device",
+    )?;
     let pczt = parse(package)?;
     let orchard_pk = get_orchard_pk(*pczt.global().consensus_branch_id())?;
     let pczt = prove(pczt, orchard_pk).await?;
@@ -194,7 +199,7 @@ pub fn external_signing_view(
 
     let mut transparent_inputs = Vec::new();
     let mut transparent_outputs = Vec::new();
-    let verifier = Verifier::new(pczt)
+    let verifier = Verifier::new(pczt)?
         .with_transparent::<anyhow::Error, _>(|bundle| {
             transparent_inputs = bundle
                 .inputs()
@@ -427,7 +432,7 @@ fn key_derivation(
 }
 
 fn view_transparent_input(
-    input: &zcash_transparent::pczt::Input,
+    input: &zcash_transparent::pczt::Input<zcash_protocol::value::Zatoshis>,
     account: &Account,
 ) -> Result<ExternalTransparentInput> {
     let derivation = key_derivation(input.bip32_derivation(), account)?
@@ -444,7 +449,7 @@ fn view_transparent_input(
 }
 
 fn view_transparent_output(
-    output: &zcash_transparent::pczt::Output,
+    output: &zcash_transparent::pczt::Output<zcash_protocol::value::Zatoshis>,
     account: &Account,
 ) -> Result<ExternalTransparentOutput> {
     Ok(ExternalTransparentOutput {
@@ -483,7 +488,12 @@ fn view_action_bundle(
             orchard::value::Sign::Negative => -magnitude,
             orchard::value::Sign::Positive => magnitude,
         },
-        anchor: hex::encode(bundle.anchor().to_bytes()),
+        anchor: hex::encode(
+            bundle
+                .anchor()
+                .ok_or_else(|| anyhow!("orchard bundle has no anchor"))?
+                .to_bytes(),
+        ),
         note_plaintext_version: lead_byte(bundle.bundle_version().note_version())?,
         sign_indices,
     }))
@@ -586,7 +596,7 @@ pub(crate) mod tests {
     use sha2::{Digest as _, Sha256};
     use std::convert::Infallible;
     use zcash_keys::encoding::AddressCodec as _;
-    use zcash_keys::keys::{Era, UnifiedSpendingKey};
+    use zcash_keys::keys::{transparent::AccountPrivKey, Era, UnifiedSpendingKey};
     use zcash_primitives::transaction::{
         builder::{BuildConfig, Builder, BundlePadding},
         fees::zip317::FeeRule,
@@ -601,7 +611,6 @@ pub(crate) mod tests {
         address::TransparentAddress,
         builder::{SpendInfo, TransparentInputInfo},
         bundle::{OutPoint, TxOut},
-        keys::AccountPrivKey,
         pczt::Bip32Derivation,
     };
 
@@ -689,9 +698,9 @@ pub(crate) mod tests {
             .expect("derive");
         let usk = UnifiedSpendingKey::from_bytes(Era::Orchard, &bytes).expect("usk");
         DeviceKeys {
-            fvk: FullViewingKey::from(usk.orchard()),
-            ask: SpendAuthorizingKey::from(usk.orchard()),
-            tsk: usk.transparent().clone(),
+            fvk: FullViewingKey::from(usk.orchard().expect("orchard")),
+            ask: SpendAuthorizingKey::from(usk.orchard().expect("orchard")),
+            tsk: usk.transparent().expect("transparent").clone(),
         }
     }
 
@@ -807,7 +816,6 @@ pub(crate) mod tests {
                     ovk.clone(),
                     to,
                     value,
-                    AssetBase::zatoshi(),
                     MemoBytes::empty(),
                 ),
                 ShieldedPool::Ironwood => builder.add_ironwood_output::<Infallible>(
@@ -824,12 +832,12 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let ironwood_spend = built.ironwood_meta.spend_action_index(0);
         let pczt = Creator::build_from_parts(built.pczt_parts).expect("creator");
         let pczt = Updater::new(pczt)
+            .expect("updater")
             .update_transparent_with(|mut u| {
                 u.update_input_with(0, |mut u| {
                     let path = Bip32Derivation::parse([0u8; 32], vec![0, 0]).expect("path");
@@ -854,7 +862,7 @@ pub(crate) mod tests {
             })
             .expect("update")
             .finish();
-        let (pczt, _) = IoFinalizer::new(pczt)
+        let pczt = IoFinalizer::new(pczt)
             .finalize_io(rand_core::UnwrapErr(rand::rngs::SysRng))
             .expect("finalize_io");
 
@@ -871,6 +879,7 @@ pub(crate) mod tests {
             price: None,
             category: None,
             is_issuance: false,
+            follow_up: None,
             pczt: pczt.serialize().expect("serialize"),
         }
     }
@@ -1267,7 +1276,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         Creator::build_from_parts(built.pczt_parts).expect("creator")
@@ -1331,7 +1339,6 @@ pub(crate) mod tests {
             .build_for_pczt(
                 rand_core::UnwrapErr(rand::rngs::SysRng),
                 &FeeRule::standard(),
-                |_asset: &AssetBase| false,
             )
             .expect("build_for_pczt");
         let pczt = Creator::build_from_parts(built.pczt_parts).expect("creator");

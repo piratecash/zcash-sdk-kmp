@@ -4,9 +4,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import cash.p.zcash.Recipient
+import cash.p.zcash.SendSummary
 import cash.p.zcash.ServerConfig
 import cash.p.zcash.SyncState
+import cash.p.zcash.TexRefusal
 import cash.p.zcash.Transaction
+import cash.p.zcash.ZcashException
 import cash.p.zcash.ZcashNetwork
 import cash.p.zcash.ZcashSdk
 import cash.p.zcash.deriveSpendingKey
@@ -161,8 +164,8 @@ class DemoController(
                 } finally {
                     spendingKey.fill(0)
                 }
-                val raw = wallet.extract(signed)
-                val result = wallet.broadcast(id, raw, planned.plan.height)
+                val summary = SendSummary(listOf(planned.addressSnapshot), planned.amountSnapshot)
+                val result = wallet.broadcast(id, signed, planned.plan.height, summary)
                 if (!result.accepted) {
                     uiState = uiState.copy(send = SendState.Failed(planned, result.message))
                     return@runGuarded
@@ -199,7 +202,7 @@ class DemoController(
             uiState = uiState.copy(
                 phase = failurePhase,
                 error = DemoError.Native(message),
-                send = uiState.send.recovered(message),
+                send = uiState.send.recovered(e, message),
             )
         }
     }
@@ -218,9 +221,17 @@ private fun SendState.plannedOrNull(): SendState.Planned? = when (this) {
 private fun SendState.discardedOnEdit(): SendState =
     if (this is SendState.Preparing || this is SendState.Sending) this else SendState.Idle
 
-/** A failure never leaves the flow busy; a package that was already built survives it. */
-private fun SendState.recovered(message: String): SendState = when (this) {
+/**
+ * A failure never leaves the flow busy; a package that was already built survives it, unless
+ * another payment took its ephemeral address: then only a new Review can send.
+ */
+private fun SendState.recovered(error: Throwable, message: String): SendState = when (this) {
     is SendState.Preparing -> SendState.Idle
-    is SendState.Sending -> SendState.Failed(planned, message)
+    is SendState.Sending ->
+        if ((error as? ZcashException)?.texRefusal == TexRefusal.ADDRESS_TAKEN) {
+            SendState.Idle
+        } else {
+            SendState.Failed(planned, message)
+        }
     else -> this
 }

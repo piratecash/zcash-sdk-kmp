@@ -16,6 +16,56 @@ use warp::Filter;
 
 type Schema = RootNode<Query, Mutation, Subscription>;
 
+/// Formats `raw` URL for startup logging with scheme and host[:port] only, dropping
+/// embedded credentials, paths, queries, and fragments.
+fn sanitize_url_for_log(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return "[redacted]".to_string();
+    };
+    let scheme = url.scheme();
+    let Some(host) = url.host_str() else {
+        return "[redacted]".to_string();
+    };
+    match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+fn format_decoded_tx(
+    tx: &zcash_primitives::transaction::Transaction,
+    branch: zcash_protocol::consensus::BranchId,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let txid = tx.txid();
+    let _ = writeln!(out, "TXID: {}", hex::encode(txid.as_ref()));
+    let _ = writeln!(out, "Branch: {branch:?}");
+    let _ = writeln!(out, "Version: {:?}", tx.version());
+    let _ = writeln!(out, "Consensus branch: {:?}", tx.consensus_branch_id());
+    let _ = writeln!(out, "Transparent: {}", tx.transparent_bundle().is_some());
+    let _ = writeln!(out, "Sapling: {}", tx.sapling_bundle().is_some());
+    let oa = tx.orchard_bundle().map(|b| b.actions().len()).unwrap_or(0);
+    let iw = tx
+        .ironwood_bundle()
+        .map(|b| (b.actions().iter().count(), b.flags().clone()));
+    let _ = writeln!(out, "Orchard actions: {oa}");
+    if let Some((count, flags)) = iw {
+        let _ = writeln!(out, "Ironwood actions: {count}, flags: {flags:?}");
+    } else {
+        let _ = writeln!(out, "Ironwood: none");
+    }
+    if !tx.uninterpreted_bundles().is_empty() {
+        let _ = writeln!(
+            out,
+            "Uninterpreted bundles: {}",
+            tx.uninterpreted_bundles().len()
+        );
+    }
+    out
+}
+
 /// Validate JWT token and return claims, or AuthError if invalid
 fn validate_jwt(token: &str, decoding_key: &DecodingKey) -> Result<Claims, AuthError> {
     let mut validation = Validation::new(jsonwebtoken::Algorithm::ES256);
@@ -90,40 +140,20 @@ async fn main() -> Result<()> {
     } = config;
 
     if let Some(hex) = decode_tx {
-        use zcash_primitives::transaction::OrchardBundle;
         use zcash_primitives::transaction::Transaction;
         use zcash_protocol::consensus::BranchId;
         let bytes = hex::decode(hex.trim())?;
         for branch in [
+            BranchId::Nu8,
+            BranchId::Zsa,
+            BranchId::Nu7,
             BranchId::Nu6_3,
             BranchId::Nu6_2,
             BranchId::Nu6,
             BranchId::Nu5,
         ] {
             if let Ok(tx) = Transaction::read(&mut &bytes[..], branch) {
-                let txid = tx.txid();
-                eprintln!("TXID: {}", hex::encode(txid.as_ref()));
-                eprintln!("Branch: {branch:?}");
-                eprintln!("Version: {:?}", tx.version());
-                eprintln!("Consensus branch: {:?}", tx.consensus_branch_id());
-                eprintln!("Transparent: {}", tx.transparent_bundle().is_some());
-                eprintln!("Sapling: {}", tx.sapling_bundle().is_some());
-                let oa = tx
-                    .orchard_bundle()
-                    .map(|b| match b {
-                        OrchardBundle::OrchardVanilla(b) => b.actions().len(),
-                        OrchardBundle::OrchardZSA(b) => b.actions().len(),
-                    })
-                    .unwrap_or(0);
-                let iw = tx
-                    .ironwood_bundle()
-                    .map(|b| (b.actions().iter().count(), b.flags().clone()));
-                eprintln!("Orchard actions: {oa}");
-                if let Some((count, flags)) = iw {
-                    eprintln!("Ironwood actions: {count}, flags: {flags:?}");
-                } else {
-                    eprintln!("Ironwood: none");
-                }
+                eprint!("{}", format_decoded_tx(&tx, branch));
                 break;
             }
         }
@@ -162,7 +192,10 @@ async fn main() -> Result<()> {
     }
 
     let server_type: u8 = if zebra { 1 } else { 0 };
-    tracing::info!("db_path {db_path} lwd_url {lwd_url} port {port} zebra {zebra}");
+    tracing::info!(
+        "lwd_url {} port {port} zebra {zebra}",
+        sanitize_url_for_log(&lwd_url)
+    );
     let coin = Coin::new(coin)
         .open_database(db_path, None)
         .await?
@@ -241,4 +274,48 @@ async fn main() -> Result<()> {
     warp::serve(routes).run(([0, 0, 0, 0], port)).await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zcash_primitives::transaction::Transaction;
+    use zcash_protocol::consensus::BranchId;
+
+    #[test]
+    fn sanitize_url_for_log_strips_userinfo_path_and_query() {
+        assert_eq!(
+            sanitize_url_for_log(
+                "https://user:secret@lwd.example.com:9067/private/path?token=abc#frag"
+            ),
+            "https://lwd.example.com:9067"
+        );
+        assert_eq!(
+            sanitize_url_for_log("https://zec.rocks/subpath?api_key=123"),
+            "https://zec.rocks"
+        );
+        assert_eq!(
+            sanitize_url_for_log("not a valid url /secret"),
+            "[redacted]"
+        );
+    }
+
+    #[test]
+    fn format_decoded_tx_reports_uninterpreted_bundles_on_opaque_v7() {
+        let mut opaque_v7 = hex::decode(
+            "0700008020a387879230e142c1c62d0000000000ffffffff01008813000000000000010000\
+             8401010101010101010101010101010101010101010101010101010101010101010100000000ffff\
+             ffff00000290010000000000000155555555555555555555555555555555555555555555555555\
+             5555555555555555f401000000000000016666666666666666666666666666666666666666666666\
+             66666666666666666666b6c62d000100000401000151",
+        )
+        .expect("hex");
+        let at = opaque_v7.len() - 3;
+        assert_eq!(opaque_v7[at - 1..], [1, 0, 1, 0x51]);
+        opaque_v7[at] = 1;
+        let tx = Transaction::read(&mut &opaque_v7[..], BranchId::Nu8).expect("opaque v7 parses");
+        let output = format_decoded_tx(&tx, BranchId::Nu8);
+        assert!(output.contains("Transparent: false"), "{output}");
+        assert!(output.contains("Uninterpreted bundles: 1"), "{output}");
+    }
 }

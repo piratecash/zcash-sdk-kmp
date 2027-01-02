@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import cash.p.zcash.Transaction
 import cash.p.zcash.demo.resources.Res
 import cash.p.zcash.demo.resources.transaction_block
+import cash.p.zcash.demo.resources.transaction_failed
 import cash.p.zcash.demo.resources.transaction_in_mempool
 import cash.p.zcash.demo.resources.transactions_empty
 import kotlin.time.Instant
@@ -53,9 +54,17 @@ private fun TransactionRow(transaction: Transaction) {
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            val time = formatTimestamp(transaction.time) ?: stringResource(Res.string.transaction_in_mempool)
             val sign = if (transaction.value > 0) "+" else ""
-            Text(time, style = MaterialTheme.typography.bodyMedium)
+            if (transaction.failed) {
+                Text(
+                    stringResource(Res.string.transaction_failed),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            } else {
+                val time = formatTimestamp(transaction.time) ?: stringResource(Res.string.transaction_in_mempool)
+                Text(time, style = MaterialTheme.typography.bodyMedium)
+            }
             Text(sign + zecAmount(transaction.value), style = MaterialTheme.typography.bodyMedium)
         }
         Text(
